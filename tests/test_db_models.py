@@ -662,7 +662,7 @@ def test_the_constraint_names_come_from_the_naming_convention():
 # --------------------------------------------------------------------------
 
 
-def test_the_enrichment_sweep_has_a_partial_index_matching_its_query():
+def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
     """
     The sweep reads `WHERE enriched_at IS NULL AND generation_id IS NOT NULL
     AND llm_server = 'openrouter' AND (last_enrich_attempt_at IS NULL OR

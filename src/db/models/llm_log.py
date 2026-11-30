@@ -170,7 +170,9 @@ class MetadataHeader(Enum):
 class EnrichmentOutcome(Enum):
     """
     What a **stamping** sweep pass saw (#23). Null exactly when ``enriched_at``
-    is null, which the repository enforces at the only point rows enter.
+    is null — an invariant the repository must enforce at the only point rows
+    enter, and **does not yet**: ``statements.enrich_attempt`` stamps
+    ``enriched_at`` without it, and the sweep step adds the outcome.
 
     ``ABSENT`` is a 404 past the age bound; ``UNREACHABLE`` is a 5xx, a timeout
     or a transport failure past it. Never ``ABSENT`` for a row the sweep did not
@@ -213,10 +215,12 @@ class LlmRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     hostname: Mapped[str] = mapped_column(String, nullable=False)
 
-    # What the socket patch saw over the whole process (#15), written at
+    # What the socket patch saw over the whole process (#15), to be written at
     # `finish_run` beside `finished_at` — so null, like it, on a run that did
-    # not finish normally. `seam_matched` is what the patch *saw* against
-    # `COUNT(llm_attempt)`'s what *landed*: `calls > 0, matched = 0` is blind,
+    # not finish normally. `statements.finish_run` writes `finished_at` only
+    # until the seam is built, so today these are null on every row.
+    # `seam_matched` is what the patch *saw* against `COUNT(llm_attempt)`'s
+    # what *landed*: `calls > 0, matched = 0` is blind,
     # `matched > 0, attempts = 0` is storage loss, `calls = 0` is no traffic.
     # `seam_matched ≥ SUM(llm_call.seam_matched)`; the difference is matches
     # outside any call, whose attempts carry `call_id IS NULL`.
@@ -424,8 +428,9 @@ class LlmAttempt(Base):
     # `model` in the **request** body, read by the socket before the send, and
     # written on every attempt, no-response and raised ones included — where
     # `model_alias` is null. The slug `ai_common` resolved the `ModelNames`
-    # value to (#387). Nullable only because a body the socket cannot parse must
-    # still leave a row: nothing in the call log raises.
+    # value to (#387). Nullable only because a request whose body the socket
+    # cannot parse must still leave its attempt row: under NOT NULL that row
+    # would be refused and counted, and the attempt — billed, perhaps — lost.
     requested_slug: Mapped[str | None] = mapped_column(String)
     # `system_fingerprint` in the response body; null on 15 of 16 captured
     # bodies, and null means not reported. Printed by the acceptance read, never
@@ -495,7 +500,7 @@ class LlmAttempt(Base):
     # partial index is built on.
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # `EnrichmentOutcome.value` — never `sqlalchemy.Enum` (decision 12). Null
-    # exactly when `enriched_at` is null.
+    # exactly when `enriched_at` is null; not yet enforced (see the enum).
     enrichment_outcome: Mapped[str | None] = mapped_column(String)
     # How many passes looked at this row, stamping or deferring. In **no**
     # predicate: the record that a row was looked at N times, which cannot be

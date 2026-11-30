@@ -286,6 +286,20 @@ def test_enrichment_always_writes_the_stamp_even_when_it_found_nothing():
     assert "routing_chain=" in compiled
 
 
+def test_enrichment_never_touches_what_the_socket_wrote():
+    """
+    `native_finish_reason` and `generation_time` are phase 1 since #24: the
+    socket writes them off the response body. The stamping UPDATE binds every
+    finding it names, absent ones as NULL, so a phase-1 column left in it would
+    be erased by the sweep on every row it stamps.
+    """
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
+
+    assert "native_finish_reason" not in compiled
+    assert "generation_time" not in compiled
+    assert "latency=" in compiled
+
+
 def test_the_call_insert_writes_the_metadata_column_by_its_database_name():
     compiled = sql(statements.insert_call(a_call(call_metadata={"panelist": 3})))
 

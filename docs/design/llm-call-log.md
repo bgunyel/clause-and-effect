@@ -980,8 +980,8 @@ a long-lived server is not a script invocation.
 | `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
 | `started_at`, `finished_at` | caller |
 | `hostname` | for when runs come from more than one machine |
-| `seam_matched` | the socket, written at `finish_run` — requests the patch matched over the whole process ([#15](https://github.com/bgunyel/clause-and-effect/issues/15)); null, like `finished_at`, on a run that did not finish |
-| `seam_unmatched` | the socket, written at `finish_run` — requests the patch saw and passed through uncaptured |
+| `seam_matched` | the socket, to be written at `finish_run` by the seam — requests the patch matched over the whole process ([#15](https://github.com/bgunyel/clause-and-effect/issues/15)); null, like `finished_at`, on a run that did not finish |
+| `seam_unmatched` | the socket, to be written at `finish_run` by the seam — requests the patch saw and passed through uncaptured |
 | `created_at`, `updated_at` | **departure 4** — row lifecycle, on every table |
 
 Created lazily by the first call that needs it (`ON CONFLICT DO NOTHING`), so no
@@ -1728,6 +1728,14 @@ match, and no number was spent.
   each must become the call context's value when they do; a row written after
   the socket ships with `seam_matched = 0` beside attempt children is the
   symptom of that step being missed.
+- **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
+  `enriched_at` and writes no `enrichment_outcome`, so the invariant in
+  §*The enrichment sweep* holds of no statement built today; the sweep step adds
+  the outcome and the deferring builder together. It no longer writes
+  `native_finish_reason` or `generation_time`, which are phase 1 and would
+  otherwise be erased by every stamp. `llm_run.seam_matched` and
+  `seam_unmatched` are likewise null on every row until the seam extends
+  `finish_run`.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.

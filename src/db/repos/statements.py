@@ -186,8 +186,6 @@ def enrich_attempt(
     *,
     enriched_at: datetime,
     routing_chain: list | None = None,
-    native_finish_reason: str | None = None,
-    generation_time: float | None = None,
     latency: float | None = None,
 ) -> Update:
     """
@@ -199,9 +197,19 @@ def enrich_attempt(
     nothing there* must stay distinguishable, and they are only distinguishable
     if the empty result still writes the timestamp.
 
-    The four findings are written as ``None`` when absent rather than omitted,
+    The findings are written as ``None`` when absent rather than omitted,
     unlike an insert: this is an UPDATE, and the column being updated to null is
     a statement about what enrichment found. There is nothing to default to.
+
+    **Which is exactly why only phase-2 columns may appear here.**
+    ``native_finish_reason`` and ``generation_time`` were findings of this
+    statement until #24 moved them to phase 1, where the socket writes them off
+    the response body; left in, every stamp would bind them to NULL and erase
+    what the socket recorded. ``generation_record``, ``enrichment_outcome``,
+    ``enrich_attempts`` and ``last_enrich_attempt_at`` are the sweep step's to
+    add, with the second statement builder #23 calls for — so this builder does
+    **not** yet keep ``enrichment_outcome IS NULL`` exactly when ``enriched_at
+    IS NULL``, and the sweep must not be built on it as it stands.
     """
     return (
         update(LlmAttempt.__table__)
@@ -209,8 +217,6 @@ def enrich_attempt(
         .values(
             enriched_at=enriched_at,
             routing_chain=routing_chain,
-            native_finish_reason=native_finish_reason,
-            generation_time=generation_time,
             latency=latency,
         )
     )
