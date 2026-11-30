@@ -100,20 +100,26 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
         # Strict where `load_tier1` is lenient. It defaults a missing quote to
         # "" and missing cases to [], and here "" would be measured as a quote
         # of 0 tokens: a missing value read as zero. A file the tree holds
-        # that lacks either is refused instead.
+        # that lacks either is refused instead, and so is one whose value is
+        # there but null or not text (#441 round 2, W7): a null quote reaches
+        # the tokenizer as surely as a missing one, and a null article number
+        # would build the id `gdpr_artNone_case1`.
         try:
-            number = str(payload["article_number"])
+            number = payload["article_number"]
+            if isinstance(number, bool) or not isinstance(number, (str, int)):
+                raise TypeError(f"article_number is {number!r}")
             raws = payload["test_cases"]
             for i, raw in enumerate(raws, start=1):
                 case_id = f"gdpr_art{number}_case{i}"
-                cases[case_id] = PinnedCase(
-                    case_id=case_id,
-                    question=raw["question"],
-                    answer=raw["answer"],
-                    supporting_quote=raw["supporting_quote"],
-                )
-        except (KeyError, TypeError) as exc:
+                fields = {key: raw[key] for key in ("question", "answer", "supporting_quote")}
+                for key, value in fields.items():
+                    if not isinstance(value, str):
+                        raise TypeError(f"{key} of case {i} is {value!r}")
+                cases[case_id] = PinnedCase(case_id=case_id, **fields)
+        except KeyError as exc:
             raise ValueError(f"{_name} at tree {tree} is not a case file: missing {exc}") from exc
+        except TypeError as exc:
+            raise ValueError(f"{_name} at tree {tree} is not a case file: {exc}") from exc
     return PinnedCases(tree=tree, cases=MappingProxyType(cases))
 
 

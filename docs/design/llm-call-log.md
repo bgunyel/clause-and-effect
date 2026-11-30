@@ -1539,7 +1539,9 @@ Built in `src/db/repos/pin_read.py` (#430), beside the descriptive reads and in
 their shape: a statement builder, a pure shaping function, and one method on
 each repository. Four reads live there. The **pin read** judges one acceptance
 cell. The **positive control** is the pre-registration's §7 reproduction. The
-**acceptable set** is R-d's read over a family's pin reads. **Failure rate
+**acceptable set** is R-d's read over a family's pin reads, one read per
+cell: two reads of one cell are refused, since which is current is the
+caller's to say. **Failure rate
 against difficulty** is #7's read 7. Each implements the provider-acceptance
 pre-registration **as amended through its latest dated append, 2026-11-25**
 (#425), and cites it. None restates its numerals.
@@ -1607,13 +1609,19 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
   and a cause's place against the rows, are read by
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
-  tell* as *does not descend*. A git that cannot answer costs the read. A row
-  whose run has no `commit_sha`, which a failed `llm_run` write leaves, has
-  nothing to ask git of: it is counted in `n_descent_unknown`, placed neither
-  before nor after the cause, and fails `commits_known`.
+  tell* as *does not descend*. A git that cannot answer about a full hash
+  costs the read. A row whose run names no full hash has nothing to ask git
+  of. That is a null `commit_sha`, which a failed `llm_run` write leaves, or
+  the `"unknown"` that `git_state` writes into the `NOT NULL` column when git
+  is unavailable. Such a row is counted in `n_no_commit` and, where a cause
+  had to be placed, in `n_descent_unknown`. It is placed neither before nor
+  after the cause, and it fails `commits_known`.
 - **Case text comes from a tree, by hash.** `src.eval.pinned.load_pinned_cases`
   reads `data/tier-1`'s blobs at a full tree hash, with no path to the working
-  copy, and builds case ids exactly as `load_tier1` does.
+  copy, and builds case ids exactly as `load_tier1` does. It is stricter than
+  `load_tier1`: a question, answer or quote that is missing, null or not text
+  is refused, and so is an article number that is not a string or an integer,
+  so that no missing value is ever measured as a quote of 0 tokens.
 
 Decided here, and flagged on the pull request rather than settled silently:
 

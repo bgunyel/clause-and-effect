@@ -1087,9 +1087,18 @@ def test_malformed_comparisons_are_refused(comparisons):
 
 
 def test_the_acceptable_set_admits_passing_cells_and_prints_the_distinct_provider_count():
+    """Venice's cell passes and Parasail's fails, one read each."""
     routed = organic(PARASAIL, 1)
+    on_parasail = dict(
+        requested_provider={"only": [PARASAIL], "allow_fallbacks": False},
+        served_provider=PARASAIL, routing_chain=chain((PARASAIL, 200)),
+    )
     member = read(cell() + routed)
-    failed = read(cell(N - 1) + [attempt(case_id=CASES[N - 1], status="STRUCTURE_PROBLEM")] + routed)
+    failed = read(
+        cell(N - 1, **on_parasail) + [attempt(case_id=CASES[N - 1], status="STRUCTURE_PROBLEM", **on_parasail)] + routed,
+        provider=PARASAIL,
+    )
+    assert (member.outcome, failed.outcome) == (pr.Outcome.MEMBER, pr.Outcome.FAILED)
 
     result = pr.acceptable_set([member, failed])
 
@@ -1117,6 +1126,26 @@ def test_an_acceptable_set_is_one_family():
         pr.acceptable_set([read(cell()), read(cell(channel="json_schema"), channel="json_schema")])
     with pytest.raises(ValueError, match="at least one"):
         pr.acceptable_set([])
+
+
+def test_two_reads_of_one_cell_are_refused_rather_than_listed_twice():
+    """
+    A slot-0 read and its re-test, both passed, listed Venice twice among the
+    members (#441 round 2, W8). Which read is current is the caller's to say.
+    """
+    first, again = read(cell()), read(cell())
+    assert first.passed and again.passed
+
+    with pytest.raises(ValueError, match=r"more than one pin read of one cell, for provider\(s\) \['Venice'\]"):
+        pr.acceptable_set([first, again])
+
+
+def test_a_forced_and_an_organic_read_of_one_cell_are_two_reads_of_it():
+    forced = read(cell())
+    organic_read = read(cell(requested_provider=ORGANIC), regime=pr.Regime.ORGANIC)
+
+    with pytest.raises(ValueError, match="more than one pin read of one cell"):
+        pr.acceptable_set([forced, organic_read])
 
 
 # --------------------------------------------------------------------------
@@ -1971,3 +2000,54 @@ def test_the_shapings_refuse_a_parameter_that_cannot_be_called():
         pr.shape_pin_read(cell(), (), declaration=declaration(), regime=pr.Regime.FORCED, ancestry=None)
     with pytest.raises(ValueError, match="count_tokens must be callable"):
         pr.shape_failure_by_difficulty([], regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=None)
+
+
+# --------------------------------------------------------------------------
+# git's "unknown" is no commit either (#441 round 2, W6)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sha",
+    ["unknown", "abc1234", "3" * 39, "3" * 41],
+    ids=["git_state's sentinel", "an abbreviation", "39 hex", "41 hex"],
+)
+def test_a_run_that_names_no_full_hash_is_unknown_descent_and_git_is_not_asked(sha):
+    """
+    ``git_state`` writes ``"unknown"`` into the ``NOT NULL`` column when git is
+    unavailable. The fixture's ancestry raises on any commit outside HISTORY,
+    so a pass here also shows the value never reached it.
+    """
+    result = read(cell(commit_sha=sha), causes=(pr.Cause(sha=CAUSE, reaches=None),))
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert (result.n_no_commit, result.n_descent_unknown) == (29, 29)
+    assert result.admissibility == holding_all_but("commits_known")
+    assert result.passed is False
+
+
+def test_a_re_test_row_with_git_s_sentinel_is_neither_before_nor_after_its_cause():
+    rows = cell(36, commit_sha=AFTER) + [attempt(case_id=CASES[0], commit_sha="unknown")]
+
+    result = read(rows, j=1, n=36, re_test_cause=CAUSE, causes=())
+
+    assert (result.n_before_cause, result.n_descent_unknown) == (0, 1)
+    assert result.admissibility.commits_known is False
+
+
+def test_git_s_sentinel_is_counted_as_no_commit_where_nothing_is_asked():
+    result = read(cell(commit_sha="unknown"))
+
+    assert (result.n_no_commit, result.n_descent_unknown) == (29, 0)
+    assert result.passed is True
+
+
+def test_a_full_hash_git_cannot_place_still_costs_the_read():
+    """*Cannot tell* about a well-formed hash raises, as ``git_is_ancestor`` was designed to."""
+    from src.eval.pinned import git_is_ancestor
+
+    with pytest.raises(ValueError, match="git cannot read the ancestry"):
+        pr.shape_pin_read(
+            cell(commit_sha="4" * 40), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, ancestry=git_is_ancestor,
+        )

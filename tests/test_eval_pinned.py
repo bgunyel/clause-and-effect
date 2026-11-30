@@ -156,3 +156,36 @@ def test_a_case_file_with_no_cases_key_is_refused(repo):
 
     with pytest.raises(ValueError, match="test_cases"):
         pinned.load_pinned_cases(tree, repo=repo)
+
+
+@pytest.mark.parametrize("field", ["question", "answer", "supporting_quote"])
+@pytest.mark.parametrize("value", [None, 5, ["a quote"]], ids=["null", "a number", "a list"])
+def test_a_case_field_that_is_there_but_not_text_is_refused(repo, field, value):
+    """
+    A null quote reaches the tokenizer as surely as a missing one, so present
+    is not enough: each of the three fields must be text (#441 round 2, W7).
+    """
+    case = {"question": "q", "answer": "a", "supporting_quote": "a quote", field: value}
+    body = json.dumps({"article_number": "5", "test_cases": [case]})
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": body})
+
+    with pytest.raises(ValueError, match=f"{field} of case 1 is"):
+        pinned.load_pinned_cases(tree, repo=repo)
+
+
+@pytest.mark.parametrize("number", [None, True, 5.0], ids=["null", "a bool", "a float"])
+def test_an_article_number_that_would_misname_its_cases_is_refused(repo, number):
+    """``str(None)`` would build ``gdpr_artNone_case1``, and 5.0 ``gdpr_art5.0_case1``."""
+    body = json.dumps({"article_number": number, "test_cases": [{"question": "q", "answer": "a", "supporting_quote": "x"}]})
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": body})
+
+    with pytest.raises(ValueError, match="article_number is"):
+        pinned.load_pinned_cases(tree, repo=repo)
+
+
+def test_an_article_number_as_the_golden_set_writes_it_names_the_same_case(repo):
+    """The control for the refusals above: the tree's own `"5"` and an int 5 both give `gdpr_art5_case1`."""
+    as_text = json.dumps({"article_number": "5", "test_cases": [{"question": "q", "answer": "a", "supporting_quote": "x"}]})
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": as_text})
+
+    assert list(pinned.load_pinned_cases(tree, repo=repo).cases) == ["gdpr_art5_case1"]

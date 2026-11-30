@@ -265,6 +265,20 @@ class _Attempt(NamedTuple):
     system_fingerprint: str | None
 
 
+def _has_commit(a: _Attempt) -> bool:
+    """
+    Whether the attempt's run names a commit that git can be asked about.
+
+    Two writers leave a run with none. A failed ``llm_run`` write leaves the
+    outer join's null, and ``git_state`` writes ``"unknown"`` into the
+    ``NOT NULL`` column when git is unavailable (``chunk_store.git_state``).
+    Anything that is not a full 40-hex hash is read as the second, rather than
+    handed to git to fail on (#441 round 2, W6). A well-formed hash that git
+    cannot place still raises, in :func:`src.eval.pinned.git_is_ancestor`.
+    """
+    return isinstance(a.commit_sha, str) and _FULL_SHA.fullmatch(a.commit_sha) is not None
+
+
 def _last_seqs(rows: Iterable[_Attempt]) -> dict[uuid.UUID, int]:
     last: dict[uuid.UUID, int] = {}
     for a in rows:
@@ -755,8 +769,9 @@ class Admissibility:
     - ``header_carried``: every attempt read carried the routing-metadata header.
     - ``commits_known``: every row whose descent from a cause the read asked
       had a commit to ask it of. A run with no ``commit_sha`` (a failed
-      ``llm_run`` write) cannot be placed before or after a cause, and that is
-      counted in ``n_descent_unknown`` rather than read as either.
+      ``llm_run`` write) or with git's ``"unknown"`` in it (:func:`_has_commit`)
+      cannot be placed before or after a cause, and that is counted in
+      ``n_descent_unknown`` rather than read as either.
     """
 
     regime_uniform: bool
@@ -1072,13 +1087,12 @@ def shape_pin_read(
     last_seq = _last_seqs(rows)
 
     # Rows whose descent was asked and could not be told: their run has no
-    # commit, which a failed llm_run write leaves (#441 round 1, W2). Not
-    # knowing is never read as *does not descend*; it is counted, and it
-    # blocks a pass through ``commits_known``.
+    # commit (#441 round 1, W2). Not knowing is never read as *does not
+    # descend*; it is counted, and it blocks a pass through ``commits_known``.
     unknown_descent: set[uuid.UUID] = set()
 
     def descends(cause: str, a: _Attempt) -> bool | None:
-        if a.commit_sha is None:
+        if not _has_commit(a):
             unknown_descent.add(a.attempt_id)
             return None
         return ancestry(cause, a.commit_sha)
@@ -1326,7 +1340,7 @@ def shape_pin_read(
         n_other_regime=n_other_regime,
         n_before_cause=n_before_cause,
         n_after_rule_in_point=n_after_rule_in_point,
-        n_no_commit=sum(a.commit_sha is None for a in rows),
+        n_no_commit=sum(not _has_commit(a) for a in rows),
         n_descent_unknown=len(unknown_descent),
     )
 
@@ -1480,13 +1494,24 @@ class AcceptableSet:
 
 
 def acceptable_set(pin_reads: Iterable[PinRead]) -> AcceptableSet:
-    """The acceptable set of one ``(model, channel)``, from its cells' pin reads."""
+    """
+    The acceptable set of one ``(model, channel)``, from its cells' pin reads,
+    one read per cell, or ``ValueError``.
+    """
     reads = list(pin_reads)
     if not reads:
         raise ValueError("an acceptable set is read over at least one pin read")
     families = {r.cell[:2] for r in reads}
     if len(families) != 1:
         raise ValueError(f"pin reads span more than one (model, channel): {sorted(families, key=str)}")
+    # One read per cell. Two reads of one cell, a slot-0 read and its re-test
+    # or a forced and an organic read, would list one provider twice among the
+    # members, or let the set rest on whichever read came last. Which read is
+    # the cell's current one is the caller's to say (#441 round 2, W8).
+    cells = Counter(r.cell for r in reads)
+    twice = sorted(cell[2] for cell, count in cells.items() if count > 1)
+    if twice:
+        raise ValueError(f"more than one pin read of one cell, for provider(s) {twice}; pass each cell's current read once")
     providers = {p for r in reads for p in r.pool.providers}
     return AcceptableSet(
         family=reads[0].cell[:2],
