@@ -1551,7 +1551,10 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   rule's n, a float tolerance, a case list that does not name exactly the
   pinned tree's cases or does not reproduce its declared digest, and an n
   beyond the list (the stop rule) are all refused with `ValueError` before any
-  query.
+  query. So is a cause's reach that is not a non-empty set of
+  `(channel, provider)` pairs, each name canonicalised as the cell's is,
+  because a reach that missed its cell on spelling would leave a pass standing
+  that the cause should lapse.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions
@@ -1579,24 +1582,35 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   unresolved* (a forced run after an organic rule-in), ended by cause (two
   permaslugs with a recorded cause between them land here, not under mixed),
   incomplete,
-  `NOT_IN_POOL` and `OFFERED_NOT_SERVED`. *No alternative observed* (R-d) is a
+  `NOT_IN_POOL` and `OFFERED_NOT_SERVED`. One label is not the
+  pre-registration's: *served nothing, pool unread*, for an organic cell that
+  served nothing at exposure 0 while some of the regime's pools were never
+  written, where R-b's table cannot say which of its two zero states holds.
+  *No alternative observed* (R-d) is a
   qualifier on the label and not an outcome, because the rate stays. R-d reads
   only the pools the router chose from, never a pool under a measurement pin,
   which our own `only` shaped. The control's *not run* is its own outcome,
   beside *attribution broken* and *attribution not checked*, and the control
-  counts structure failures only, §7's quantity.
+  counts structure failures only, §7's quantity, per **call** on both sides
+  of its rate: a call counts under the provider that served its last attempt,
+  so a provider's transport retries cannot dilute its rate.
 - **Nothing is reported only on a pass.** R-g's non-served count, by bucket, and
   R-b's served total are on every read, whatever its outcome.
 - **The pass is `PinRead.passed`**: a member, with every admissibility
   predicate holding. Those are #430's five, regime uniform and no unknown
   regime, bypass clean, n exactly the declared n (and under a pin, no further),
   cases matching the case list, and both invariants passed. Two more come from
-  R-g and #34: one declared deadline, and the header carried.
+  R-g and #34: one declared deadline, and the header carried. The last is
+  `commits_known`: every row the read had to place against a cause has a
+  commit to place it by.
 - **Scope is the caller's runs, and ancestry is git's.** Each read takes
   `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
   and a cause's place against the rows, are read by
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
-  tell* as *does not descend*. A git that cannot answer costs the read.
+  tell* as *does not descend*. A git that cannot answer costs the read. A row
+  whose run has no `commit_sha`, which a failed `llm_run` write leaves, has
+  nothing to ask git of: it is counted in `n_descent_unknown`, placed neither
+  before nor after the cause, and fails `commits_known`.
 - **Case text comes from a tree, by hash.** `src.eval.pinned.load_pinned_cases`
   reads `data/tier-1`'s blobs at a full tree hash, with no path to the working
   copy, and builds case ids exactly as `load_tier1` does.
@@ -1612,8 +1626,16 @@ Decided here, and flagged on the pull request rather than settled silently:
 - **Which tokenizer measures *quote token count*** is not named by the
   pre-registration. The difficulty read takes a `count_tokens` callable and
   chooses none.
-- **The positive control is not run when any named provider was never
-  served**, not only the reference. A comparison that never appeared did not
+- **An unread pool is not an exposure of 0.** R-b's table separates its two
+  zero states by exposure, and says nothing of a pool never written. The read
+  reports *served nothing, pool unread* there rather than choose one of them,
+  the one outcome the pre-registration does not name.
+- **A run with no commit blocks only where a cause had to be placed.**
+  `commits_known` fails when the read asked a row's descent and the row had
+  no commit. With no cause and no re-test, nothing is asked, and the row is
+  counted in `n_no_commit` and blocks nothing.
+- **The positive control is not run when no organic call ended on one of the
+  named providers**, not only the reference. A comparison that never appeared did not
   create the condition either.
 - **Handoff is not bounded.** The lapsed-pass amendment lapses a pass on a cause
   recorded *before the acceptance read is handed off*, and where handoff falls is

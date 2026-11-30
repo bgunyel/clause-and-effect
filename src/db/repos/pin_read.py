@@ -357,6 +357,9 @@ class Cause:
     ``reaches`` is the set of ``(channel, provider)`` the commit declares. A
     commit that declares none reaches **every cell of its model, on every
     channel** (the lapsed-pass amendment), and that is ``None`` here.
+    :func:`validate_declaration` canonicalises each pair and refuses anything
+    else, an empty set among it: a cause that missed its cell only because of
+    how a name was spelt would leave standing a pass it should lapse.
     """
 
     sha: str
@@ -419,6 +422,39 @@ def _sha(value: Any, *, what: str) -> str:
     return value
 
 
+def _reaches(value: Any) -> frozenset[tuple[str | None, str]] | None:
+    """
+    A cause's reach with every name canonical, or ``ValueError``.
+
+    The causes loop tests the cell's canonical ``(channel, provider)`` for
+    membership, and a miss is silent by design: it means the cause reaches
+    another cell. So an enum member, a bare provider or a pair spelt as a list
+    would each miss and leave a pass standing that the cause should lapse
+    (#441 round 1, W1). Each pair is a ``tuple`` of two, the channel ``None``
+    or canonical, the provider canonical. Empty is refused, because a commit
+    that declares no cells is ``None`` (every cell), and an empty set would
+    read as the opposite.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Collection):
+        raise ValueError(f"a cause's reaches is None or a collection of (channel, provider): {value!r}")
+    pairs = set()
+    for pair in value:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError(f"a cause's reaches holds (channel, provider) tuples, not {pair!r}")
+        channel, provider = pair
+        pairs.add(
+            (
+                None if channel is None else canonical_name(channel, what="a cause's channel"),
+                canonical_name(provider, what="a cause's provider"),
+            )
+        )
+    if not pairs:
+        raise ValueError("a cause's reaches is empty; a cause that declares no cells is None")
+    return frozenset(pairs)
+
+
 def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     """
     The declaration with its names canonical, or ``ValueError``.
@@ -467,11 +503,13 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
             raise ValueError(f"re_test_permaslug is not a string: {d.re_test_permaslug!r}")
     if not isinstance(d.after_organic_rule_in, bool):
         raise ValueError(f"after_organic_rule_in must be a bool: {d.after_organic_rule_in!r}")
-    causes = tuple(d.causes)
-    for cause in causes:
+    if isinstance(d.causes, (str, bytes)) or not isinstance(d.causes, Collection):
+        raise ValueError(f"causes is not a collection of Cause: {d.causes!r}")
+    causes = []
+    for cause in d.causes:
         if not isinstance(cause, Cause):
             raise ValueError(f"not a Cause: {cause!r}")
-        _sha(cause.sha, what="a cause")
+        causes.append(Cause(sha=_sha(cause.sha, what="a cause"), reaches=_reaches(cause.reaches)))
     return replace(
         d,
         model=model,
@@ -479,7 +517,7 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
         provider=provider,
         case_list=case_list,
         re_test_cause=re_test_cause,
-        causes=causes,
+        causes=tuple(causes),
     )
 
 
@@ -496,6 +534,18 @@ def require_pinned_cases(cases: Any) -> Any:
     if not isinstance(cases, PinnedCases):
         raise ValueError("cases must be read from a pinned tree (src.eval.pinned.load_pinned_cases)")
     return cases
+
+
+def require_callable(value: Any, *, what: str) -> Callable[..., Any]:
+    """
+    ``value`` if it can be called, or ``ValueError`` before any query. Called
+    inside the shaping, a non-callable would raise in the read's ``try`` and
+    come back as a failed read, a caller's bug dressed as the database's
+    (#441 round 1, C9).
+    """
+    if not callable(value):
+        raise ValueError(f"{what} must be callable: {value!r}")
+    return value
 
 
 def require_regime(regime: Any) -> Regime:
@@ -595,7 +645,8 @@ def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
 
 class Outcome(Enum):
     """
-    What a cell's acquisition reads as, each label the pre-registration's.
+    What a cell's acquisition reads as, each label the pre-registration's but
+    one, which says that two of them cannot be told apart.
 
     Only ``MEMBER`` licenses anything, and only when every admissibility
     predicate holds (:attr:`PinRead.passed`). The rest are distinct on
@@ -628,6 +679,10 @@ class Outcome(Enum):
     # R-b as amended: served nothing, so undefined and never 0/n.
     NOT_IN_POOL = "NOT_IN_POOL"
     OFFERED_NOT_SERVED = "OFFERED_NOT_SERVED"
+    # The one label that is not the pre-registration's, and it is the absence
+    # of one: served nothing, exposure 0, but some of the regime's pools were
+    # never written, so R-b's table cannot say which zero state this is.
+    SERVED_NOTHING_POOL_UNREAD = "served nothing, pool unread"
 
 
 class Invariant(Enum):
@@ -678,10 +733,12 @@ class Admissibility:
     """
     The predicates a pass needs, each reported, none folded into another.
 
-    The first five are #430's. The next two are the condition R-g and #34 add,
-    kept as their own predicates rather than read into *regime*: a deadline
-    and a header condition are each part of what a cell's rows were measured
-    under, and a pass taken across two of either is two conditions pooled.
+    The first six are #430's five, its first split in two: regime uniform and
+    no unknown regime. The next two are the condition R-g and #34 add, kept as
+    their own predicates rather than read into *regime*: a deadline and a
+    header condition are each part of what a cell's rows were measured under,
+    and a pass taken across two of either is two conditions pooled. The last
+    says that every cause the read had to place could be placed.
 
     - ``regime_uniform``: no attempt that touches the cell in scope was under
       the other regime or another routing.
@@ -696,6 +753,10 @@ class Admissibility:
     - ``invariants_passed``: both of §6's checks passed.
     - ``deadline_uniform``: every attempt read declared one deadline.
     - ``header_carried``: every attempt read carried the routing-metadata header.
+    - ``commits_known``: every row whose descent from a cause the read asked
+      had a commit to ask it of. A run with no ``commit_sha`` (a failed
+      ``llm_run`` write) cannot be placed before or after a cause, and that is
+      counted in ``n_descent_unknown`` rather than read as either.
     """
 
     regime_uniform: bool
@@ -706,6 +767,7 @@ class Admissibility:
     invariants_passed: bool
     deadline_uniform: bool
     header_carried: bool
+    commits_known: bool
 
     @property
     def holds(self) -> bool:
@@ -791,11 +853,14 @@ class Pool:
     ``providers`` is every distinct provider across every pool in scope,
     counting providers and not endpoints; ``exposure`` is the attempts of the
     read's regime whose pool offered the cell's provider (R-b as amended).
+    ``n_unread`` is the attempts of the read's regime with no pool written, so
+    an exposure of 0 is a known 0 only while it is 0 too.
     """
 
     providers: tuple[str, ...]
     n_pools: int
     exposure: int
+    n_unread: int
 
     @property
     def no_alternative_observed(self) -> bool:
@@ -842,6 +907,7 @@ class PinRead:
     n_before_cause: int
     n_after_rule_in_point: int
     n_no_commit: int
+    n_descent_unknown: int
 
     @property
     def passed(self) -> bool:
@@ -979,20 +1045,24 @@ def shape_pin_read(
 
     1. **Scope.** Rows on the cell's channel are the family (R-e). Under a
        re-test only rows descending from its cause count (R-i); the rest are
-       ``n_before_cause``. A row whose run has no commit cannot descend.
+       ``n_before_cause``. A row whose run has no commit cannot be placed
+       either side, so it is in neither, it is ``n_descent_unknown``, and it
+       fails ``commits_known``.
     2. **Regime**, from ``only``'s contents (:class:`Regime`).
     3. **The walk**, in time order. Served attempts count until the n-th, the
        rule-in point. Under the forced regime a non-served attempt before that
        point adds to A, and the attempt that brings A to k\\* is the early stop.
     4. **Rule-out**, unrestricted, over every served attempt of the cell (R5).
-    5. **The outcome**, by precedence: ruled out, then mixed, then the early
-       stop, then a cell that served nothing, then a cause during the
-       acquisition, then incomplete, then R3 at the declared n, at the level
+    5. **The outcome**, by precedence: ruled out; then a cause between the
+       acquisition's rows; then mixed; then the early stop; then an organic
+       cell that served nothing; then a cause after an acquisition that had
+       not reached n; then incomplete; then R3 at the declared n, at the level
        α/(m·2ʲ). A forced pass is a member if its share clears, an organic
        pass is an organic rule-in. A pass a cause reaches afterwards lapses.
     """
     regime = require_regime(regime)
     d = validate_declaration(declaration)
+    require_callable(ancestry, what="ancestry")
     if d.after_organic_rule_in and regime is Regime.ORGANIC:
         raise ValueError("after_organic_rule_in describes a forced acquisition, not an organic read")
     tolerance = _probability(d.tolerance, what="tolerance")
@@ -1001,16 +1071,27 @@ def shape_pin_read(
     position = {a.attempt_id: i for i, a in enumerate(rows)}
     last_seq = _last_seqs(rows)
 
-    def descends(cause: str, a: _Attempt) -> bool:
-        return a.commit_sha is not None and ancestry(cause, a.commit_sha)
+    # Rows whose descent was asked and could not be told: their run has no
+    # commit, which a failed llm_run write leaves (#441 round 1, W2). Not
+    # knowing is never read as *does not descend*; it is counted, and it
+    # blocks a pass through ``commits_known``.
+    unknown_descent: set[uuid.UUID] = set()
+
+    def descends(cause: str, a: _Attempt) -> bool | None:
+        if a.commit_sha is None:
+            unknown_descent.add(a.attempt_id)
+            return None
+        return ancestry(cause, a.commit_sha)
 
     # 1. Scope.
     on_channel = [a for a in rows if a.channel == d.channel]
     if d.re_test_cause is not None:
-        family_rows = [a for a in on_channel if descends(d.re_test_cause, a)]
+        in_scope = [(a, descends(d.re_test_cause, a)) for a in on_channel]
+        family_rows = [a for a, flag in in_scope if flag is True]
+        n_before_cause = sum(flag is False for _, flag in in_scope)
     else:
         family_rows = on_channel
-    n_before_cause = len(on_channel) - len(family_rows)
+        n_before_cause = 0
     family = [(a, *_routing(a.requested_provider)) for a in family_rows]
 
     # 2. Regime.
@@ -1104,6 +1185,7 @@ def shape_pin_read(
         providers=tuple(sorted({name for p in routed for name in p})),
         n_pools=len(routed),
         exposure=sum(kind is wanted and pool is not None and d.provider in pool for _, kind, pool in pools),
+        n_unread=sum(kind is wanted and pool is None for _, kind, pool in pools),
     )
 
     # Causes the declaration records, against the attempts read so far.
@@ -1116,11 +1198,11 @@ def shape_pin_read(
         # the rows descending from it, so it reads as recorded before.
         if cause.reaches is not None and (d.channel, d.provider) not in cause.reaches:
             continue
-        if not acquisition:
-            continue
-        flags = [descends(cause.sha, a) for a in acquisition]
-        if all(flags):
-            continue  # recorded before this acquisition began
+        # Decided over the rows whose descent is known. A row that cannot be
+        # told is counted, and blocks the pass, rather than placing the cause.
+        flags = [f for f in (descends(cause.sha, a) for a in acquisition) if f is not None]
+        if not flags or all(flags):
+            continue  # recorded before this acquisition began, or nothing to tell
         if any(flags):
             between = between or cause.sha
         elif point is None:
@@ -1154,7 +1236,15 @@ def shape_pin_read(
             else Outcome.NO_RESPONSE_UNRESOLVED
         )
     elif not served_cell and regime is Regime.ORGANIC:
-        outcome = Outcome.NOT_IN_POOL if pool.exposure == 0 else Outcome.OFFERED_NOT_SERVED
+        # R-b's table tells the two zero states apart by exposure. Exposure 0
+        # over pools some of which were never written is not a known 0, so
+        # neither registered state can be asserted (#441 round 1, W4).
+        if pool.exposure > 0:
+            outcome = Outcome.OFFERED_NOT_SERVED
+        elif pool.n_unread:
+            outcome = Outcome.SERVED_NOTHING_POOL_UNREAD
+        else:
+            outcome = Outcome.NOT_IN_POOL
     elif ended_by is not None:
         outcome = Outcome.ENDED_BY_CAUSE
     elif point is None:
@@ -1210,6 +1300,7 @@ def shape_pin_read(
         invariants_passed=invariants.passed,
         deadline_uniform=len(deadlines) <= 1 and all(declared for declared, _ in deadlines),
         header_carried=all(a.metadata_header in HEADER_CARRIED for a in read),
+        commits_known=not unknown_descent,
     )
     return PinRead(
         cell=(d.model, d.channel, d.provider),
@@ -1236,6 +1327,7 @@ def shape_pin_read(
         n_before_cause=n_before_cause,
         n_after_rule_in_point=n_after_rule_in_point,
         n_no_commit=sum(a.commit_sha is None for a in rows),
+        n_descent_unknown=len(unknown_descent),
     )
 
 
@@ -1265,8 +1357,9 @@ class ControlOutcome(Enum):
 class PositiveControl:
     """
     The control's rows and verdict. ``rates`` maps each named provider to
-    ``(failed, served)`` over its organic served attempts. ``unserved`` names
-    the providers organic routing never reached. Agreement is in rank and
+    ``(failed, calls)`` over the organic calls whose last attempt it served:
+    calls on both sides, never attempts, so a retry weighs nothing. ``unserved``
+    names the providers no organic call ended on. Agreement is in rank and
     direction only, never in equality of rates (§7), so nothing here compares
     a rate with a number.
     """
@@ -1303,9 +1396,9 @@ def shape_positive_control(
     §7's control over :func:`pin_read_attempts`'s rows: on **organic** routing,
     the reference provider's failure rate is worse than every comparison's.
 
-    **Not run** is an outcome distinct from a failed reproduction (§8): if
-    organic routing never served one of the named providers, the condition was
-    never created, and the control neither passes nor fails. It is never
+    **Not run** is an outcome distinct from a failed reproduction (§8): if no
+    organic call ended on one of the named providers, the condition was never
+    created, and the control neither passes nor fails. It is never
     retried until the provider shows up, which is the failure mode the table
     exists to close. Failures are structure failures, §7's quantity.
     """
@@ -1319,14 +1412,19 @@ def shape_positive_control(
     # §7's finding is a structure-failure rate, so the control counts only
     # STRUCTURE_PROBLEM, charged to its call's last attempt. A transport
     # failure is the pin read's to count, and not what 2026-08-25 observed.
+    # Both sides count calls, each under the provider that served its last
+    # attempt: STRUCTURE_PROBLEM never retries, so it can only be a call's
+    # last attempt, and a denominator of attempts would let a provider's
+    # transport retries deflate its rate (#441 round 1, W3).
+    finals = [a for a in organic if a.seq == last_seq[a.call_id]]
     rates = {
         name: (
             sum(
-                a.seq == last_seq[a.call_id] and a.status == CallStatus.STRUCTURE_PROBLEM.value
-                for a in organic
+                a.status == CallStatus.STRUCTURE_PROBLEM.value
+                for a in finals
                 if a.served_provider == name
             ),
-            sum(a.served_provider == name for a in organic),
+            sum(a.served_provider == name for a in finals),
         )
         for name in named
     }
@@ -1499,6 +1597,7 @@ def shape_failure_by_difficulty(
     """
     regime = require_regime(regime)
     require_pinned_cases(cases)
+    require_callable(count_tokens, what="count_tokens")
     wanted = _wanted(regime)
     rows = [_Served(*row) for row in rows]
     attempts = [a for a in rows if a.call_id is not None]

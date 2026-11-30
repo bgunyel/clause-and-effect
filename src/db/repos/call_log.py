@@ -246,7 +246,9 @@ class AsyncCallLog:
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)
         scope = pins.require_run_ids(run_ids)
-        is_ancestor = ancestry or _git_is_ancestor
+        is_ancestor = (
+            _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
+        )
         return await self._read(
             lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
             lambda attempts, bypass: pins.shape_pin_read(
@@ -291,6 +293,7 @@ class AsyncCallLog:
         regime = pins.require_regime(regime)
         scope = pins.require_run_ids(run_ids)
         pins.require_pinned_cases(cases)
+        pins.require_callable(count_tokens, what="count_tokens")
         return await self._read(
             lambda: [pins.difficulty_attempts(scope)],
             lambda rows: pins.shape_failure_by_difficulty(
@@ -481,7 +484,9 @@ class SyncCallLog:
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)
         scope = pins.require_run_ids(run_ids)
-        is_ancestor = ancestry or _git_is_ancestor
+        is_ancestor = (
+            _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
+        )
         return self._read(
             lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
             lambda attempts, bypass: pins.shape_pin_read(
@@ -526,6 +531,7 @@ class SyncCallLog:
         regime = pins.require_regime(regime)
         scope = pins.require_run_ids(run_ids)
         pins.require_pinned_cases(cases)
+        pins.require_callable(count_tokens, what="count_tokens")
         return self._read(
             lambda: [pins.difficulty_attempts(scope)],
             lambda rows: pins.shape_failure_by_difficulty(

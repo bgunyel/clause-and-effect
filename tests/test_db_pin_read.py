@@ -17,11 +17,11 @@ green. The code under test takes every one of them as a parameter.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import itertools
 import uuid
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -185,9 +185,14 @@ PINNED = PinnedCases(
     tree="f" * 40,
     cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in CASES}),
 )
-# The digest a declaration carries for CASES, taken here with hashlib over the
-# ids joined with "\n", as the pre-registration takes its own.
-CASES_SHA256 = hashlib.sha256("\n".join(CASES).encode("utf-8")).hexdigest()
+# The digest a declaration carries for CASES: its ids joined with "\n" and no
+# trailing newline, as the pre-registration takes its own. A literal, taken
+# outside Python with `printf '%s' "$(printf 'gdpr_art%s_case1\n' $(seq 1 40))"
+# | sha256sum`, so a mistake in the code's formula cannot be shared here; the
+# formula itself is pinned against a registered digest below.
+CASES_SHA256 = "3514b8848430f43104f66cf07dd920abf63178c0d8e54a1b808dcea842b720f6"
+# The same over CASES[:10], `seq 1 10`.
+CASES_10_SHA256 = "a67ddc05bce2971cf5b0ec7066691b4d432b8740e174758e08f63fb7d603f1b2"
 # m = 1 at 10%: the registered n.
 N = int(registered("| 1 | 29 | 59 |", "29"))
 FORCED_PIN = {"only": [VENICE], "allow_fallbacks": False, "require_parameters": True}
@@ -286,6 +291,7 @@ def read(rows, bypass=(), *, regime=pr.Regime.FORCED, **fields) -> pr.PinRead:
 ALL_HOLD = pr.Admissibility(
     regime_uniform=True, no_unknown_regime=True, bypass_clean=True, n_declared=True,
     cases_match=True, invariants_passed=True, deadline_uniform=True, header_carried=True,
+    commits_known=True,
 )
 
 
@@ -862,7 +868,7 @@ def test_a_one_provider_pool_reads_no_alternative_observed_and_keeps_its_rate():
     result = read(cell(requested_provider=ORGANIC, endpoints=ONLY_VENICE), regime=pr.Regime.ORGANIC)
 
     assert result.outcome is pr.Outcome.ORGANIC_RULE_IN
-    assert result.pool == pr.Pool(providers=(VENICE,), n_pools=29, exposure=29)
+    assert result.pool == pr.Pool(providers=(VENICE,), n_pools=29, exposure=29, n_unread=0)
     assert result.pool.no_alternative_observed is True
     assert (result.rate, result.n) == (Fraction(0), 29)
     assert result.label == "organic rule-in, not a member; no alternative observed"
@@ -875,7 +881,7 @@ def test_a_pinned_pool_is_not_an_observed_alternative_or_its_absence():
     """
     result = read(cell(endpoints=ONLY_VENICE))
 
-    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=29)
+    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=29, n_unread=0)
     assert result.pool.no_alternative_observed is False
     assert result.label == "member"
 
@@ -926,13 +932,24 @@ def test_a_re_test_counts_only_rows_descending_from_its_cause_at_the_reserve_lev
     assert result.passed is True
 
 
-def test_a_re_test_row_with_no_run_row_cannot_descend_and_is_not_counted():
+def test_a_pass_is_declined_when_only_a_re_test_row_has_no_commit():
+    """
+    A run with no commit cannot be placed against the cause. It is not counted
+    in the re-test, it is not called *before the cause* either, and the pass
+    is declined on ``commits_known`` (#441 round 1, W2).
+    """
     rows = cell(36, commit_sha=AFTER) + [attempt(case_id=CASES[0], commit_sha=None)]
 
     result = read(rows, j=1, n=36, re_test_cause=CAUSE, causes=())
 
-    assert result.n_before_cause == 1
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.n == 36
+    assert result.n_before_cause == 0
+    assert result.n_descent_unknown == 1
     assert result.n_no_commit == 1
+    assert result.admissibility == holding_all_but("commits_known")
+    assert result.passed is False
+    assert result.label == "member; pass declined: commits_known"
 
 
 def test_the_identity_print_counts_each_value_with_its_first_and_last_sighting():
@@ -984,7 +1001,7 @@ def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
     with pytest.raises(ValueError, match="stop rule"):
         pr.validate_declaration(declaration(
             case_list=CASES[:10],
-            case_list_sha256=hashlib.sha256("\n".join(CASES[:10]).encode("utf-8")).hexdigest(),
+            case_list_sha256=CASES_10_SHA256,
             cases=short,
         ))
 
@@ -1400,7 +1417,7 @@ def test_no_pool_observed_is_not_no_alternative_observed():
     """R-d is a statement about observed pools; with none there is no one provider."""
     result = read(cell(endpoints=None, routing_chain=chain((VENICE, 200))))
 
-    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=0)
+    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=0, n_unread=29)
     assert result.pool.no_alternative_observed is False
     assert "no alternative observed" not in result.label
 
@@ -1631,3 +1648,326 @@ def test_a_control_whose_chain_could_not_be_read_is_unchecked():
     rows = PLANTED + organic(PARASAIL, 1, routing_chain=None) + organic(PARASAIL, 1) + organic(VENICE, 2) + organic(CORE, 2)
 
     assert control(rows).outcome is pr.ControlOutcome.ATTRIBUTION_UNCHECKED
+
+
+# --------------------------------------------------------------------------
+# A cause's reach is canonical, or refused (#441 round 1, W1)
+# --------------------------------------------------------------------------
+
+
+class _Server(Enum):
+    VENICE = "Venice"
+
+
+class _Channel(Enum):
+    FC = "function_calling"
+
+
+@pytest.mark.parametrize(
+    "reaches",
+    [
+        frozenset({(CHANNEL, _Server.VENICE)}),
+        frozenset({(_Channel.FC, VENICE)}),
+        [(CHANNEL, VENICE)],
+    ],
+    ids=["enum provider", "enum channel", "a list of pairs"],
+)
+def test_a_cause_that_reaches_the_cell_by_any_spelling_lapses_its_pass(reaches):
+    """A miss in the causes loop is silent by design, so a spelling must not cause one."""
+    result = read(cell(), causes=(pr.Cause(sha=CAUSE, reaches=reaches),))
+
+    assert result.outcome is pr.Outcome.LAPSED
+    assert result.lapse == pr.Lapse(cause=CAUSE, permaslug=None)
+    assert result.passed is False
+
+
+def test_a_cause_s_reach_is_returned_canonical():
+    declared = pr.validate_declaration(
+        declaration(causes=(pr.Cause(sha=CAUSE, reaches=[(_Channel.FC, _Server.VENICE), (None, "Parasail")]),))
+    )
+
+    assert declared.causes == (
+        pr.Cause(sha=CAUSE, reaches=frozenset({("function_calling", "Venice"), (None, "Parasail")})),
+    )
+
+
+def test_a_cause_that_reaches_another_cell_leaves_the_pass_standing():
+    """The control for the three above: the loop's miss is still a miss when it should be."""
+    result = read(cell(), causes=(pr.Cause(sha=CAUSE, reaches=frozenset({(CHANNEL, PARASAIL), (None, VENICE)})),))
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.passed is True
+
+
+@pytest.mark.parametrize(
+    "reaches, message",
+    [
+        (frozenset({VENICE}), r"\(channel, provider\) tuples"),
+        ([[CHANNEL, VENICE]], r"\(channel, provider\) tuples"),
+        (frozenset({(CHANNEL, VENICE, "extra")}), r"\(channel, provider\) tuples"),
+        (frozenset(), "is empty"),
+        ("Venice", "None or a collection"),
+        (frozenset({(CHANNEL, 3)}), "a cause's provider is not a string"),
+        (frozenset({(3, VENICE)}), "a cause's channel is not a string"),
+    ],
+    ids=["bare provider", "pair as a list", "three-tuple", "empty", "a string", "provider not a name", "channel not a name"],
+)
+def test_a_malformed_reach_is_refused(reaches, message):
+    with pytest.raises(ValueError, match=message):
+        pr.validate_declaration(declaration(causes=(pr.Cause(sha=CAUSE, reaches=reaches),)))
+
+
+def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled):
+    bad = declaration(causes=(pr.Cause(sha=CAUSE, reaches=frozenset({VENICE})),))
+
+    with pytest.raises(ValueError, match="tuples"):
+        resolve(flavour().pin_read(declaration=bad, regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ancestry))
+    assert LEDGER.attempted == 0
+
+
+# --------------------------------------------------------------------------
+# A row with no commit is not placed against a cause (#441 round 1, W2)
+# --------------------------------------------------------------------------
+
+
+def test_rows_with_no_commit_do_not_place_a_cause_after_the_acquisition():
+    """
+    Ten rows descend from the cause, nineteen cannot be told. The cause was
+    recorded before every row that can be placed, so it ended nothing, and the
+    unknown rows decline the pass rather than blame it.
+    """
+    rows = cell(10, commit_sha=AFTER) + cell(N - 10, start=10, commit_sha=None)
+
+    result = read(rows, causes=(pr.Cause(sha=CAUSE, reaches=None),))
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.ended_by is None
+    assert result.n_descent_unknown == 19
+    assert result.admissibility == holding_all_but("commits_known")
+    assert result.passed is False
+
+
+def test_rows_that_all_have_no_commit_neither_lapse_a_pass_nor_license_it():
+    result = read(cell(commit_sha=None), causes=(pr.Cause(sha=CAUSE, reaches=None),))
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.lapse is None
+    assert result.n_descent_unknown == 29
+    assert result.passed is False
+
+
+def test_rows_that_can_be_placed_still_place_a_cause_beside_rows_that_cannot():
+    """Every placeable row predates the cause, so it lapses the pass as before."""
+    rows = cell(10, commit_sha=BEFORE) + cell(N - 10, start=10, commit_sha=None)
+
+    result = read(rows, causes=(pr.Cause(sha=CAUSE, reaches=None),))
+
+    assert result.outcome is pr.Outcome.LAPSED
+    assert result.lapse == pr.Lapse(cause=CAUSE, permaslug=None)
+
+
+def test_no_commit_blocks_nothing_where_no_cause_had_to_be_placed():
+    """
+    ``commits_known`` is about the causes the read had to place. With none
+    declared, a run with no commit is counted in ``n_no_commit`` and asked
+    nothing, so it neither blocks nor licenses anything.
+    """
+    result = read(cell(commit_sha=None))
+
+    assert result.n_no_commit == 29
+    assert result.n_descent_unknown == 0
+    assert result.passed is True
+
+
+# --------------------------------------------------------------------------
+# The control counts calls on both sides of its rate (#441 round 1, W3)
+# --------------------------------------------------------------------------
+
+
+def _organic_call(provider: str, status: str, retries: int, *, retried_on: str | None = None) -> list[tuple]:
+    """One organic call: ``retries`` served 502s, then a final 200 by ``provider``."""
+    call_id = uuid.uuid4()
+    earlier = retried_on or provider
+    rows = [
+        attempt(
+            call_id=call_id, seq=s, requested_provider=ORGANIC, served_provider=earlier,
+            routing_chain=chain((earlier, 502)), http_status=502, status=status,
+        )
+        for s in range(1, retries + 1)
+    ]
+    rows.append(attempt(
+        call_id=call_id, seq=retries + 1, requested_provider=ORGANIC, served_provider=provider,
+        routing_chain=chain((provider, 200)), status=status,
+    ))
+    return rows
+
+
+def _calls(provider: str, failing: int, total: int, retries: int) -> list[tuple]:
+    return [
+        row
+        for i in range(total)
+        for row in _organic_call(provider, "STRUCTURE_PROBLEM" if i < failing else "OK", retries)
+    ]
+
+
+def test_retries_on_the_reference_cannot_hide_that_it_is_worse():
+    """2/10 calls against 1/10: per attempt the reference read 2/30 and lost its rank."""
+    rows = PLANTED + _calls(PARASAIL, 2, 10, retries=2) + _calls(VENICE, 1, 10, 0) + _calls(CORE, 1, 10, 0)
+
+    result = control(rows)
+
+    assert result.rates == {PARASAIL: (2, 10), VENICE: (1, 10), CORE: (1, 10)}
+    assert result.outcome is pr.ControlOutcome.AGREES
+
+
+def test_retries_on_the_comparisons_cannot_make_the_control_agree():
+    """1/10 calls each: per attempt the comparisons read 1/30, a false *agrees*."""
+    rows = PLANTED + _calls(PARASAIL, 1, 10, 0) + _calls(VENICE, 1, 10, retries=2) + _calls(CORE, 1, 10, retries=2)
+
+    result = control(rows)
+
+    assert result.rates == {PARASAIL: (1, 10), VENICE: (1, 10), CORE: (1, 10)}
+    assert result.outcome is pr.ControlOutcome.DISAGREES
+
+
+def test_a_provider_that_ended_no_call_leaves_the_control_not_run():
+    """Parasail served only attempts that were retried onto Venice, so it has no rate."""
+    rows = PLANTED + [
+        row for _ in range(3) for row in _organic_call(VENICE, "OK", 1, retried_on=PARASAIL)
+    ] + _calls(CORE, 0, 3, 0)
+
+    result = control(rows)
+
+    assert result.outcome is pr.ControlOutcome.NOT_RUN
+    assert result.unserved == (PARASAIL,)
+    assert result.rates == {PARASAIL: (0, 0), VENICE: (0, 3), CORE: (0, 3)}
+
+
+# --------------------------------------------------------------------------
+# An unread pool is not an exposure of 0 (#441 round 1, W4)
+# --------------------------------------------------------------------------
+
+
+def test_exposure_zero_over_unread_pools_is_neither_zero_state():
+    rows = cell(5, requested_provider=ORGANIC, served_provider=PARASAIL, endpoints=None,
+                routing_chain=chain((PARASAIL, 200)))
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert result.outcome is pr.Outcome.SERVED_NOTHING_POOL_UNREAD
+    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=0, n_unread=5)
+    assert result.rate is None
+    assert result.label == "served nothing, pool unread"
+
+
+def test_an_exposure_seen_in_some_pools_is_offered_whatever_the_others_were():
+    rows = cell(3, requested_provider=ORGANIC, served_provider=PARASAIL) + cell(
+        2, start=3, requested_provider=ORGANIC, served_provider=PARASAIL, endpoints=None
+    )
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert result.outcome is pr.Outcome.OFFERED_NOT_SERVED
+    assert (result.pool.exposure, result.pool.n_unread) == (3, 2)
+
+
+def test_a_pinned_rows_unread_pool_does_not_unsettle_an_organic_zero():
+    """Exposure and its unread count are both within the read's regime."""
+    only_parasail = {"model": PERMA, "available": [{"provider": PARASAIL, "model": PERMA, "selected": True}]}
+    rows = cell(2, endpoints=None) + cell(
+        3, start=2, requested_provider=ORGANIC, served_provider=PARASAIL, endpoints=only_parasail
+    )
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert result.outcome is pr.Outcome.NOT_IN_POOL
+    assert result.pool.n_unread == 0
+
+
+# --------------------------------------------------------------------------
+# The case list's digest formula, against a registered digest (#441 round 1, C7)
+# --------------------------------------------------------------------------
+
+# §4's frozen draw of the pre-registration, transcribed from its printed block
+# and sorted, and the digest it registers for the newline-joined sorted draw.
+REGISTERED_DRAW = (
+    "gdpr_art10_case4",
+    "gdpr_art13_case6",
+    "gdpr_art13_case8",
+    "gdpr_art15_case2",
+    "gdpr_art17_case5",
+    "gdpr_art20_case2",
+    "gdpr_art23_case1",
+    "gdpr_art27_case4",
+    "gdpr_art32_case1",
+    "gdpr_art33_case2",
+    "gdpr_art33_case5",
+    "gdpr_art34_case1",
+    "gdpr_art39_case2",
+    "gdpr_art41_case1",
+    "gdpr_art42_case4",
+    "gdpr_art58_case3",
+    "gdpr_art60_case5",
+    "gdpr_art66_case5",
+    "gdpr_art69_case1",
+    "gdpr_art69_case2",
+    "gdpr_art6_case2",
+    "gdpr_art6_case4",
+    "gdpr_art78_case2",
+    "gdpr_art80_case2",
+    "gdpr_art81_case1",
+    "gdpr_art84_case3",
+    "gdpr_art86_case3",
+    "gdpr_art92_case2",
+    "gdpr_art93_case2",
+)
+REGISTERED_DRAW_SHA256 = "26cdec8e9ab8a5b3bfa15f76a88d136516066acc548a971bb402e07019638d84"
+
+
+def test_the_case_list_digest_reproduces_a_digest_the_pre_registration_registers():
+    """
+    The fixtures' digests are literals taken outside Python; this pins the
+    formula itself. A trailing newline, another join or another encoding
+    would each refuse the registered draw at its registered digest.
+    """
+    pinned = PinnedCases(
+        tree="f" * 40,
+        cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in REGISTERED_DRAW}),
+    )
+
+    declared = pr.validate_declaration(
+        declaration(case_list=REGISTERED_DRAW, case_list_sha256=REGISTERED_DRAW_SHA256, cases=pinned)
+    )
+
+    assert len(REGISTERED_DRAW) == 29
+    assert declared.case_list == REGISTERED_DRAW
+
+
+# --------------------------------------------------------------------------
+# A callable parameter is checked before any query (#441 round 1, C9)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method, field, value",
+    [
+        ("pin_read", "ancestry", "git"),
+        # Falsy and not None: `ancestry or git` once read this as "use git".
+        ("pin_read", "ancestry", 0),
+        ("failure_rate_against_difficulty", "count_tokens", None),
+        ("failure_rate_against_difficulty", "count_tokens", "cl100k_base"),
+    ],
+)
+def test_a_parameter_that_cannot_be_called_is_refused_before_any_query(flavour, enabled, method, field, value):
+    kwargs = {**dict(METHODS)[method](), field: value}
+
+    with pytest.raises(ValueError, match=f"{field} must be callable"):
+        resolve(getattr(flavour(), method)(**kwargs))
+    assert LEDGER.attempted == 0
+
+
+def test_the_shapings_refuse_a_parameter_that_cannot_be_called():
+    with pytest.raises(ValueError, match="ancestry must be callable"):
+        pr.shape_pin_read(cell(), (), declaration=declaration(), regime=pr.Regime.FORCED, ancestry=None)
+    with pytest.raises(ValueError, match="count_tokens must be callable"):
+        pr.shape_failure_by_difficulty([], regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=None)
