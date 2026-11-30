@@ -6,7 +6,7 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
+> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set, **no rows** — every probe has deleted its own, and the count before the second revision's apply, 2026-11-30 (#431), was 0 in all three |
 > | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
@@ -876,7 +876,7 @@ retrofitting Alembic onto a table with rows in it is worse than starting with it
 
 **Built 2026-08-26**: `alembic.ini`, `migrations/env.py`, and one revision,
 `f5c1763874f3`, applied to the live instance. A second, `6c0e1d2a9b47`, brings
-the tables to the map's column set and is written but **not applied** (#428).
+the tables to the map's column set (#428), and was applied on 2026-11-30 (#431).
 Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
@@ -1901,17 +1901,6 @@ match, and no number was spent.
   spurious diffs from Postgres rewriting default expressions. A change to
   `created_at`/`updated_at`'s `server_default=func.now()` will pass the
   empty-diff check silently, and its migration has to be written by hand.
-- **The schema is ahead of the live instance.** Revision `6c0e1d2a9b47` brings
-  the models to the column set above and is **not applied** to the live
-  database; that is its own step, blocked on the acceptance reads, so that a
-  schema gap surfaces before rows accumulate under it. Until it is applied, a
-  judged run with `DB_URL` set has its `llm_call` writes refused by the database
-  — the insert names `seam_matched`, which the live table lacks — and counted in
-  `LEDGER`; nothing raises. The tables held 0 rows when last counted, on
-  2026-11-30, so this is accepted. The run row is not refused: `record_call`
-  writes it first, through `record_run`, and its insert names none of the new
-  `llm_run` columns, which are null and dropped. So each such run leaves an
-  `llm_run` row with no `llm_call` children.
 - **The wrapper writes the three new `llm_call` columns as constants** —
   `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
   Each is the true value while no socket and no `deadline_in_force` exist, and
@@ -1958,8 +1947,15 @@ using ix_llm_attempt_pending_enrichment` (empty table, `enable_seqscan` off), an
 a wrapper-built `llm_call` row and an `llm_attempt` row landing at head and the
 call row refused at `f5c1763874f3`. The unedited autogenerate output was also
 applied once, and refused: `routing_chain` cannot be cast to JSONB without a
-`USING` clause. The live `upgrade`, its empty autogenerate and its `EXPLAIN` are
-the live-apply step's to record.
+`USING` clause.
+
+**The live apply, 2026-11-30, on
+[#431](https://github.com/bgunyel/clause-and-effect/issues/431).**
+- All three tables, and the `llm_run` rows with no `llm_call`, were counted at 0 immediately before `upgrade head`. The window in which a judged run's `llm_call` inserts were refused for lacking `seam_matched` left nothing behind.
+- `upgrade head` ran from `f5c1763874f3`, and `alembic check` came back empty.
+- `EXPLAIN` of `pending_enrichment` chose `Index Scan using ix_llm_attempt_pending_enrichment` under the planner's defaults, as well as with `enable_seqscan` off, with the 60 s floor applied as a `Filter`.
+
+The table was empty, so that plan shows the index is eligible. It does not show what the planner will choose once `llm_attempt` holds rows and statistics, which wants re-reading once the socket has written a working set. The commands and their output are on the ticket.
 
 **Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
 storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
