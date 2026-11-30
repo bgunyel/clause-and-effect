@@ -95,8 +95,8 @@ logical call) / `llm_attempt` (per upstream HTTP request). It sits directly unde
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage. See `docs/design/llm-call-log.md` for what is built and
 what is still specification — `llm_call_sync()`, the socket patch, the seam
-that installs it and the enrichment sweep do not exist yet, so `llm_attempt` is
-never written.
+that installs it, a caller of `finish_run` and the enrichment sweep do not exist
+yet, so `llm_attempt` is never written and no `llm_run` row is stamped finished.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so
