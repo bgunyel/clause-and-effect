@@ -176,8 +176,14 @@ def insert_attempt(attempt: LlmAttempt) -> PostgresInsert:
 
     ``call_id`` is deliberately not required: a null one means a request made
     outside any wrapper, which is how trap 8 reports itself instead of hiding.
+    ``run_id`` **is** required, though it is no primary key: it is ``NOT NULL``
+    with no default, and ``values_of`` drops a ``None``, so a writer that forgot
+    it would compile and be refused only by the database — the row lost, with
+    what may be a billed cost on it. Refused here it is the same counted miss,
+    found by a test instead of a run (#432).
     """
     _require_id(attempt.attempt_id, "attempt_id")
+    _require_id(attempt.run_id, "run_id")
     return insert(LlmAttempt.__table__).values(values_of(attempt))
 
 

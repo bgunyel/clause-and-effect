@@ -1,0 +1,503 @@
+"""
+The socket patch: one ``llm_attempt`` row per OpenRouter completion request.
+
+The wrapper (:func:`src.llm.call.llm_call`) knows *why* a call was made and
+nothing about what it cost; this knows exactly what each upstream request cost,
+who served it and how it ended, and nothing about why. It wraps plain
+``httpx``'s ``Client.send`` and ``AsyncClient.send``, reads the call in flight
+off the ``contextvar`` the wrapper publishes, and writes one row per captured
+request **inline**, before the response or the exception reaches the caller.
+
+**Which requests it reaches is decided by distribution, before any predicate.**
+Measured 2026-11-30 by reading which module each client's own code binds:
+
+    openrouter 0.11.46 -> httpx 0.28.1
+    groq       0.37.1  -> httpx 0.28.1
+    openai     3.27.0  -> httpx2 2.13.1
+    anthropic  1.12.1  -> httpx2 2.13.1
+
+(#15 measured the same split on 2026-09-05 at openai 3.8.0, anthropic 1.3.0
+and httpx2 2.12.0; the versions moved and the split did not.) So a patch on
+``httpx`` never sees ``openai`` or ``anthropic``, whatever URL they call, and
+that is by design: OpenRouter is reached through ``openrouter``. What would
+break this silently is a lock that moves ``openrouter`` onto ``httpx2``, which
+is why ``test_the_openrouter_client_resolves_the_httpx_the_patch_wraps`` exists:
+``make upgrade-safe`` runs no tests, and that test goes red in the pull request
+that changes the lock rather than months later in an empty table.
+
+**Rejected: patching both distributions.** It would make the reach total and
+would put a monkey-patch on a second HTTP library's internals for traffic this
+log has no use for — embeddings and the `openai` SDK, which the destination
+excludes (#427, *Out of scope*). Every request it saw there would be unmatched,
+counted and passed through, so it would add a breakage surface and buy a
+counter.
+
+**Rejected: merging the probes' local wrappers into this one.**
+``scripts/probe_wire_params.py``, ``probe_retry_visibility.py`` and the other
+probes patch ``httpx`` for their own run with their own predicates — one
+records bodies, one injects 500s after forwarding. They stay separate patches
+with deliberately different predicates, and they sit *outside* this one, so a
+probe's fault injector is invisible here: its attempt rows record the true
+upstream status while its report shows the injected one. A single patch with a
+mode per probe would put fault injection on the path every judged call takes.
+
+How the patch behaves, in the order #385 fixes for one matched send:
+
+1. **Capture predicate.** An exact table with one row, ``openrouter.ai`` +
+   ``/api/v1/chat/completions``, the host compared by ``url.host`` equality —
+   never a substring, so ``openrouter.ai.evil.com`` is not OpenRouter — and no
+   exemption list. Matching *is* classifying: the row's ``llm_server`` comes
+   from the table, because the column is ``NOT NULL``. An unmatched request is
+   passed to the original ``send`` untouched and counted in
+   ``RUN.seam_unmatched``; nothing else happens to it.
+2. **Count**, on the call's tally and on the run, before anything can fail, so
+   a raised send is counted like any other.
+3. **Mutate**, under a predicate of its own (#14): add
+   ``X-OpenRouter-Metadata: enabled`` when neither that header nor the legacy
+   ``X-OpenRouter-Experimental-Metadata`` is present, and never overwrite one a
+   caller set (#34, #92). Capture fails open and mutation fails closed, which
+   is why they are two predicates even while they select the same requests.
+4. **Read** ``metadata_header`` and ``requested_slug`` off the request *as
+   sent*.
+5. **Send with ``stream=True``** and take the headers, then read the body
+   ourselves if the caller asked for ``stream=False``, with the same
+   close-on-``BaseException`` httpx's own ``send`` performs. This is the only
+   way to see headers when the body read raises: httpx closes the response and
+   re-raises, so the ``Response`` never reaches a plain wrapper (#385, *Headers
+   on a raised body read*). Only public API is used.
+6. **Parse, write the row inline, then return — or re-raise with a bare
+   ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
+   outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is
+   re-raised unchanged, never wrapped and never ``uncancel()``-ed, so the
+   timeout still turns it back into ``TimeoutError`` above.
+
+**Nothing here raises on a judged call.** A failure to build or write the row is
+caught, counted in ``LEDGER`` and logged once per kind. The one exception is a
+*second* ``BaseException`` arriving during the write itself — a further
+cancellation, a Ctrl-C: it is counted as a failed write and allowed to
+propagate, because swallowing a cancellation is worse than losing the row. The
+original rides as its ``__context__``.
+
+**Installed only by an explicit call, never on import**, and at most once:
+:func:`install` checks for its own mark on the methods it would wrap, so two
+installs leave one wrapping and every attempt is written once. It never
+uninstalls.
+
+Import cost: ``httpx`` (0.08 s) and the stdlib-only capture modules. The models
+and repositories — SQLAlchemy — are imported inside the functions that write,
+so a process that imports this and never installs it pays nothing for storage.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from src.db.capture import response as wire
+from src.db.capture.context import RUN, CallContext, current_call
+
+logger = logging.getLogger(__name__)
+
+# The capture table: (host, path) -> llm_server. One row (#15).
+CAPTURE: dict[tuple[str, str], str] = {
+    ("openrouter.ai", "/api/v1/chat/completions"): "openrouter",
+}
+
+METADATA_HEADER = "X-OpenRouter-Metadata"
+LEGACY_METADATA_HEADER = "X-OpenRouter-Experimental-Metadata"
+ENABLED = "enabled"
+
+# Set on the replacement functions, so an install can recognise its own work.
+_MARK = "__clause_and_effect_socket_patch__"
+
+
+def capture(request: httpx.Request) -> str | None:
+    """The ``llm_server`` a request is captured as, or ``None`` to pass it through."""
+    return CAPTURE.get((request.url.host, request.url.path))
+
+
+def mutate(llm_server: str) -> bool:
+    """
+    ``mutate(r) ⟺ capture(r) ∧ openrouter(r)`` — the second half, since this is
+    only ever asked of a captured request. Separate from :func:`capture` so a
+    future captured server that is not OpenRouter is never sent its header.
+    """
+    return llm_server == "openrouter"
+
+
+def metadata_header_state(headers: httpx.Headers, *, injected: bool) -> str:
+    """
+    The header condition of a request **as sent** (#34): ``MetadataHeader.value``.
+
+    *Present* means under either name. ``caller_enabled`` only when every value
+    present is exactly ``enabled``; anything else a caller set — ``disabled``,
+    an unrecognised value, or two names that disagree — is ``caller_other``.
+    That errs toward *header not carried*, which every read that depends on the
+    header excludes and counts, rather than toward a pool that may not exist.
+    """
+    from src.db.models import MetadataHeader
+
+    if injected:
+        return MetadataHeader.INJECTED.value
+    values = headers.get_list(METADATA_HEADER) + headers.get_list(LEGACY_METADATA_HEADER)
+    if not values:
+        return MetadataHeader.ABSENT.value
+    if all(v == ENABLED for v in values):
+        return MetadataHeader.CALLER_ENABLED.value
+    return MetadataHeader.CALLER_OTHER.value
+
+
+def qualified_name(exc: BaseException) -> str:
+    """
+    ``module.QualName`` of the exception's class, verbatim, never classified.
+
+    httpx sets its public exceptions' ``__module__`` to ``httpx``, so a read
+    timeout is ``httpx.ReadTimeout``; asyncio does not, so a cancellation is
+    ``asyncio.exceptions.CancelledError``. No shortening is applied to either:
+    a mapping applied at write time cannot be revised (#385).
+    """
+    cls = type(exc)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _json(content: bytes | None) -> Any:
+    if not content:
+        return None
+    try:
+        return json.loads(content)
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _request_body(request: httpx.Request) -> Any:
+    """The request body as JSON, or ``None`` — a streamed body has no ``.content``."""
+    try:
+        return _json(request.content)
+    except httpx.RequestNotRead:
+        return None
+
+
+def resolve_served_provider(body: Any) -> tuple[str | None, str | None, str | None]:
+    """
+    ``(served_provider, served_provider_source, served_provider_alt)`` (#14).
+
+    Resolved by :data:`~src.db.capture.response.SERVED_PROVIDER_PRECEDENCE`, and
+    **resolved is not tidied**: the winning string is written exactly as spelled,
+    with no strip, no case-fold and no mapping onto ``LlmServers``. The two
+    readings are compared byte for byte, so ``Baidu`` and ``baidu`` *differ*.
+    More than one distinct ``selected`` provider is not a reading at all: it is
+    warned about and treated as absent, since picking one would be our opinion.
+    """
+    from src.db.models import ServedProviderSource
+
+    selected = wire.selected_providers(wire.endpoints_of_body(body))
+    if len(selected) > 1:
+        logger.warning(
+            "OpenRouter pool marks %d providers selected (%s); "
+            "served_provider is read from the body alone.",
+            len(selected), ", ".join(selected),
+        )
+    pool = selected[0] if len(selected) == 1 else None
+    top = wire.provider_of_body(body)
+    if pool is not None and top is not None:
+        if pool == top:
+            return pool, ServedProviderSource.BOTH_AGREE.value, None
+        return pool, ServedProviderSource.BOTH_DIFFER.value, top
+    if pool is not None:
+        return pool, ServedProviderSource.ENDPOINTS_ONLY.value, None
+    if top is not None:
+        return top, ServedProviderSource.BODY_ONLY.value, None
+    return None, None, None
+
+
+def pool_of(body: Any) -> dict | None:
+    """
+    ``llm_attempt.endpoints``: the pool, with the permaslug hoisted when constant.
+
+    Hoisted to the sibling key :data:`~src.db.capture.response.HOISTED_PERMASLUG`
+    only when every entry carries the same ``model`` (#20). Otherwise the
+    entries are kept verbatim with their own ``model`` and the sibling is absent,
+    so the anomaly is carried in the data — and a ``logger.warning`` names it.
+    **Never an assertion**: this runs on a judged call. Every other key, on the
+    pool and on each entry, is kept as sent; ``available``'s order is preserved
+    and is not a ranking.
+    """
+    endpoints = wire.endpoints_of_body(body)
+    if endpoints is None:
+        return None
+    pool = dict(endpoints)
+    available = pool.get("available")
+    if not isinstance(available, list) or not available:
+        return pool
+    if not all(isinstance(e, dict) for e in available):
+        return pool
+    slugs = {e.get(wire.HOISTED_PERMASLUG, _MISSING) for e in available}
+    hoistable = (
+        len(slugs) == 1
+        and _MISSING not in slugs
+        and wire.HOISTED_PERMASLUG not in pool
+    )
+    if not hoistable:
+        present = sorted(str(s) for s in slugs if s is not _MISSING)
+        if len(slugs) > 1:
+            logger.warning(
+                "OpenRouter pool entries disagree on the permaslug (%s); "
+                "endpoints is stored with each entry's own model.",
+                ", ".join(present),
+            )
+        return pool
+    (slug,) = slugs
+    pool[wire.HOISTED_PERMASLUG] = slug
+    pool["available"] = [
+        {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in available
+    ]
+    return pool
+
+
+_MISSING = object()
+
+
+@dataclass
+class _Pending:
+    """One captured request, from the count to the row."""
+
+    llm_server: str
+    context: CallContext | None
+    seq: int
+    metadata_header: str
+    requested_slug: str | None
+    started_at: datetime
+    started: float
+
+
+def _begin(request: httpx.Request) -> _Pending | None:
+    """
+    Steps 1-4: classify, count, mutate, read. ``None`` means pass through.
+
+    Returns ``None`` — and counts the failure — if the bookkeeping itself
+    raises, so that a defect here costs the row and never the request.
+    """
+    llm_server = capture(request)
+    if llm_server is None:
+        RUN.count_unmatched()
+        return None
+    try:
+        context = current_call()
+        seq = RUN.count_matched(attributed=context is not None)
+        if context is not None:
+            seq = context.tally.count_match()
+        injected = False
+        if mutate(llm_server) and not (
+            METADATA_HEADER in request.headers or LEGACY_METADATA_HEADER in request.headers
+        ):
+            request.headers[METADATA_HEADER] = ENABLED
+            injected = True
+        return _Pending(
+            llm_server=llm_server,
+            context=context,
+            seq=seq,
+            metadata_header=metadata_header_state(request.headers, injected=injected),
+            requested_slug=wire.requested_slug_of_body(_request_body(request)),
+            started_at=datetime.now(timezone.utc),
+            started=time.perf_counter(),
+        )
+    except Exception as exc:  # noqa: BLE001 — counted, never raised on a judged call
+        _count_failure(exc)
+        return None
+
+
+def _finish(
+    pending: _Pending,
+    request: httpx.Request,
+    response: httpx.Response | None,
+    *,
+    error: BaseException | None,
+    body_read: bool,
+):
+    """
+    Steps 5-6's bookkeeping: publish the timeout, then build the row.
+
+    Returns the ``LlmAttempt``, or ``None`` when building it failed (counted).
+
+    On a raised send every provider-reported column is null — ``http_status``
+    included, even when the status line arrived — because the attempt got no
+    response the caller could use, and R-g counts it as *no response*
+    (#385, item 4). ``generation_id_header`` is the exception: it is written
+    whenever headers arrived, so the sweep can still look the generation up.
+    """
+    try:
+        request_seconds = time.perf_counter() - pending.started
+        timeout = request.extensions.get("timeout")
+        if pending.context is not None and isinstance(timeout, dict):
+            pending.context.tally.saw_timeout(timeout)
+
+        from src.db.models import LlmAttempt
+
+        headers = dict(response.headers) if response is not None else {}
+        row = LlmAttempt(
+            attempt_id=uuid.uuid4(),
+            call_id=pending.context.call_id if pending.context is not None else None,
+            run_id=(
+                pending.context.run_id if pending.context is not None else RUN.row().run_id
+            ),
+            seq=pending.seq,
+            llm_server=pending.llm_server,
+            started_at=pending.started_at,
+            request_seconds=request_seconds,
+            metadata_header=pending.metadata_header,
+            requested_slug=pending.requested_slug,
+            generation_id_header=wire.generation_id_from_headers(headers),
+        )
+        if error is not None:
+            row.error_type = qualified_name(error)
+            return row
+
+        body = _json(response.content) if body_read else None
+        served, source, alt = resolve_served_provider(body)
+        row.http_status = response.status_code
+        row.generation_id = wire.generation_id_of_body(body)
+        row.served_provider = served
+        row.served_provider_source = source
+        row.served_provider_alt = alt
+        row.model_alias = wire.model_of_body(body)
+        row.system_fingerprint = wire.system_fingerprint_of_body(body)
+        row.endpoints = pool_of(body)
+        row.openrouter_attempt = wire.openrouter_attempt_of_body(body)
+        row.cost = wire.cost_of_body(body)
+        row.prompt_tokens = wire.prompt_tokens_of_body(body)
+        row.completion_tokens = wire.completion_tokens_of_body(body)
+        row.reasoning_tokens = wire.reasoning_tokens_of_body(body)
+        row.finish_reason = wire.finish_reason_of_body(body)
+        row.native_finish_reason = wire.native_finish_reason_of_body(body)
+        row.generation_time = wire.generation_time_of_body(body)
+        return row
+    except Exception as exc:  # noqa: BLE001 — counted, never raised on a judged call
+        _count_failure(exc)
+        return None
+
+
+def _count_failure(exc: BaseException) -> None:
+    from src.db import engine as engine_module
+    from src.db.repos.ledger import LEDGER
+
+    LEDGER.record_failed(exc, what="llm_attempt", where=engine_module.safe_target())
+
+
+async def _write_async(row) -> None:
+    """
+    Write through the judge path's repository. Never raises an ``Exception``.
+
+    A ``BaseException`` that arrives *during* the write is the one thing that
+    propagates: it is counted as a failed write first, because the repository
+    catches ``Exception`` only and would otherwise count it nowhere (#385, #393).
+    """
+    if row is None:
+        return
+    try:
+        from src.db.repos import AsyncCallLog
+
+        await AsyncCallLog().record_attempt(row)
+    except Exception as exc:  # noqa: BLE001 — the repository's own net, doubled
+        _count_failure(exc)
+    except BaseException as interrupt:
+        _count_failure(interrupt)
+        raise
+
+
+def _write_sync(row) -> None:
+    """The product path's counterpart of :func:`_write_async`."""
+    if row is None:
+        return
+    try:
+        from src.db.repos import SyncCallLog
+
+        SyncCallLog().record_attempt(row)
+    except Exception as exc:  # noqa: BLE001
+        _count_failure(exc)
+    except BaseException as interrupt:
+        _count_failure(interrupt)
+        raise
+
+
+def _wrap_async(original):
+    async def send(self, request, *, stream=False, **kwargs):
+        pending = _begin(request)
+        if pending is None:
+            return await original(self, request, stream=stream, **kwargs)
+        response = None
+        try:
+            response = await original(self, request, stream=True, **kwargs)
+            if not stream:
+                try:
+                    await response.aread()
+                except BaseException:
+                    await response.aclose()
+                    raise
+        except BaseException as exc:
+            await _write_async(_finish(pending, request, response, error=exc, body_read=False))
+            raise
+        try:
+            await _write_async(_finish(pending, request, response, error=None, body_read=not stream))
+        except BaseException:
+            await response.aclose()
+            raise
+        return response
+
+    setattr(send, _MARK, original)
+    send.__wrapped__ = original
+    return send
+
+
+def _wrap_sync(original):
+    def send(self, request, *, stream=False, **kwargs):
+        pending = _begin(request)
+        if pending is None:
+            return original(self, request, stream=stream, **kwargs)
+        response = None
+        try:
+            response = original(self, request, stream=True, **kwargs)
+            if not stream:
+                try:
+                    response.read()
+                except BaseException:
+                    response.close()
+                    raise
+        except BaseException as exc:
+            _write_sync(_finish(pending, request, response, error=exc, body_read=False))
+            raise
+        try:
+            _write_sync(_finish(pending, request, response, error=None, body_read=not stream))
+        except BaseException:
+            response.close()
+            raise
+        return response
+
+    setattr(send, _MARK, original)
+    send.__wrapped__ = original
+    return send
+
+
+def installed() -> bool:
+    """Whether both ``send`` methods currently carry this patch."""
+    return hasattr(httpx.AsyncClient.send, _MARK) and hasattr(httpx.Client.send, _MARK)
+
+
+def install() -> None:
+    """
+    Wrap ``httpx.AsyncClient.send`` and ``httpx.Client.send``, once.
+
+    The guard is the mark on the method itself rather than a module flag, so it
+    holds even against a second copy of this module: a method already wrapped is
+    left alone, and two installs leave one wrapping. There is no uninstall — the
+    entry-point seam's lifecycle states why.
+    """
+    if not hasattr(httpx.AsyncClient.send, _MARK):
+        httpx.AsyncClient.send = _wrap_async(httpx.AsyncClient.send)  # type: ignore[method-assign]
+    if not hasattr(httpx.Client.send, _MARK):
+        httpx.Client.send = _wrap_sync(httpx.Client.send)  # type: ignore[method-assign]

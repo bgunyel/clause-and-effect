@@ -116,14 +116,17 @@ def build_call_row(
         call_metadata=metadata,
         # The three NOT NULL columns of #428, which carry no default so that a
         # writer forgetting one is refused and counted rather than recorded as
-        # a plausible value. Each is the *true* value while no socket and no
-        # `deadline_in_force` exist: nothing matched, nobody declared, no
-        # request timeout was observed. The socket and deadline tickets replace
-        # them with the call context's values; until then a row that says
-        # otherwise would be a fabrication.
-        seam_matched=0,
+        # a plausible value. The first and third are what the socket published
+        # into this call's tally (#432): how many requests it matched, and the
+        # distinct `request.extensions["timeout"]` values it saw on them. A
+        # fresh tally is a real 0 and a real `[]` — nothing reached the socket,
+        # whether because no request was made or because the patch is not
+        # installed. The deadline is still the true *undeclared* until
+        # `deadline_in_force` exists (#435); a row that said otherwise would be
+        # a fabrication.
+        seam_matched=context.tally.matched,
         outer_deadline_declared=False,
-        request_timeouts=[],
+        request_timeouts=list(context.tally.request_timeouts),
     )
 
 

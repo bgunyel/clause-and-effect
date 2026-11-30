@@ -396,12 +396,12 @@ def test_a_failed_call_still_records_what_it_cost():
     assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
 
 
-def test_a_call_records_the_true_state_of_a_log_with_no_socket():
+def test_a_call_no_request_reached_records_real_zeroes():
     """
     `llm_call`'s three `NOT NULL` columns from #428 carry no default, so the
-    row must name them — or every call write is refused once the revision is
-    live. Until the socket and `deadline_in_force` exist, each has exactly one
-    true value: nothing matched, nobody declared a deadline, no request
+    row must name them — or every call write is refused. A call whose tally the
+    socket never touched has exactly one true value for each: nothing matched,
+    nobody declared a deadline (until `deadline_in_force`, #435), no request
     timeout was observed. *Undeclared* is `False`, never *declared none*.
     """
     row = build()
@@ -410,6 +410,20 @@ def test_a_call_records_the_true_state_of_a_log_with_no_socket():
     assert row.outer_deadline_declared is False
     assert row.outer_deadline_seconds is None
     assert row.request_timeouts == []
+
+
+def test_the_call_row_carries_what_the_socket_published_into_its_tally():
+    """`seam_matched` and `request_timeouts` are the call's tally, not constants (#432)."""
+    context = a_context()
+    context.tally.count_match()
+    context.tally.count_match()
+    context.tally.saw_timeout({"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0})
+    context.tally.saw_timeout({"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0})
+
+    row = build(context=context)
+
+    assert row.seam_matched == 2
+    assert row.request_timeouts == [{"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}]
 
 
 def test_the_true_zero_and_false_reach_the_insert():

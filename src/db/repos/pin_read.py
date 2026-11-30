@@ -44,6 +44,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import Select, func, select
 
+from src.db.capture.response import HOISTED_PERMASLUG
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
@@ -184,9 +185,10 @@ _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 # The permaslug's key in `llm_attempt.endpoints` when the socket hoists it, which
 # it does only when every pool entry carries the same one (#20). The entries'
-# own key is `model`, and the hoisted sibling keeps that name. The socket is not
-# built, so this is the contract it is to write to, stated once here.
-HOISTED_PERMASLUG = "model"
+# own key is `model`, and the hoisted sibling keeps that name. Stated once, in
+# the reader module the socket writes it from (#432), so writer and reader
+# cannot name two different keys; it is imported from there at the top of
+# this module.
 
 
 class Regime(Enum):
