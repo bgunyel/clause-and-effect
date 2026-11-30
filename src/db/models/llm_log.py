@@ -91,6 +91,26 @@ from sqlalchemy.orm import Mapped, mapped_column
 from src.db.models.base import Base
 
 
+def _jsonb() -> JSONB:
+    """
+    JSONB with Python ``None`` bound as **SQL NULL**, which is not the default.
+
+    ``JSONB()`` alone binds ``None`` as the JSON value ``null``. That is a
+    *present* value, so ``IS NULL`` no longer finds the row. Measured on
+    SQLAlchemy 2.1.4 with the psycopg dialect: ``enrich_attempt``'s
+    ``routing_chain=None`` was processed to ``Jsonb(None)``, which dumps as
+    ``b'null'``. While ``routing_chain`` was ``String`` the same ``None`` bound
+    as SQL NULL, so this revision introduced the regression (#428, review round
+    1). It breaks *null means the provider did not report it*.
+
+    Every JSONB column uses this, the two ``NOT NULL`` ones included. On those
+    a stray ``None`` is then refused by the constraint. Under the default it
+    would be stored as ``null`` and would satisfy the constraint, which is the
+    permitting direction. Not a DDL change: ``none_as_null`` is bind-side only.
+    """
+    return JSONB(none_as_null=True)
+
+
 class CallStatus(Enum):
     """
     How a logical call ended, as seen by the wrapper.
@@ -156,7 +176,8 @@ class MetadataHeader(Enum):
     *Present* means under either header name, ``X-OpenRouter-Metadata`` or the
     legacy ``X-OpenRouter-Experimental-Metadata``. ``caller_enabled`` and
     ``caller_other`` are split so that a caller's ``disabled`` is not conflated
-    with its ``enabled``. There is no *unknown*: the socket reads what it sends.
+    with its ``enabled``. There is no *unknown*: the socket, once built, reads
+    the header off the request it is about to send.
     """
 
     INJECTED = "injected"
@@ -204,7 +225,7 @@ class LlmRun(Base):
     # of sync. So the paths are stored and the boolean is a query —
     # `jsonb_array_length(git_dirty_paths) > 0`. An empty array is a clean tree;
     # `["<git unavailable>"]` reads as dirty, which is what git_state intends.
-    git_dirty_paths: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    git_dirty_paths: Mapped[list[str]] = mapped_column(_jsonb(), nullable=False)
 
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
@@ -263,7 +284,7 @@ class LlmCall(Base):
     # The routing constraint we sent, verbatim, as it went on the wire. What we
     # asked for; `served_provider` is what answered, and the finding of
     # 2026-08-25 is that they differ.
-    requested_provider: Mapped[dict | None] = mapped_column(JSONB)
+    requested_provider: Mapped[dict | None] = mapped_column(_jsonb())
 
     status: Mapped[str] = mapped_column(String, nullable=False)
     # The bare invocation. The timer stops before the row is written, so this
@@ -301,12 +322,13 @@ class LlmCall(Base):
     # The DB column is `metadata`; the attribute cannot be, because
     # `Base.metadata` is SQLAlchemy's own. Mapping it under a different Python
     # name is the whole fix, and it is easy to lose in a later edit.
-    call_metadata: Mapped[dict | None] = mapped_column("metadata", JSONB)
+    call_metadata: Mapped[dict | None] = mapped_column("metadata", _jsonb())
 
     # The **header condition** at call grain (#34): how many requests the socket
-    # matched while this call was active. The wrapper zeroes a per-call counter
-    # and the socket increments it, so 0 is a real zero and not a missing
-    # value. `llm_server = 'openrouter' AND seam_matched = 0` is headerless (a
+    # matched while this call was active. **Specified, not built.** The wrapper
+    # is to zero a per-call counter and the socket to increment it, so that 0 is
+    # a real zero and not a missing value. Today no socket exists and the
+    # recorder writes the constant 0, which is true: nothing matched. `llm_server = 'openrouter' AND seam_matched = 0` is headerless (a
     # skipped seam, or transport drift); `seam_matched > COUNT(attempt
     # children)` is a write gap. Named after `llm_run.seam_matched` on purpose:
     # the same meaning at finer grain. No default — a writer that forgot it is
@@ -326,12 +348,13 @@ class LlmCall(Base):
     # declaration ≤ 0 raises at the declaration.
     outer_deadline_seconds: Mapped[float | None] = mapped_column(Float)
     outer_deadline_declared: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    # Observed, not declared: the distinct library timeouts the socket read off
-    # `request.extensions["timeout"]` across this call's matched attempts.
+    # Observed, not declared: the distinct library timeouts the socket is to
+    # read off `request.extensions["timeout"]` across this call's matched
+    # attempts. Until it exists the recorder writes `[]`, which is true.
     # `request_timeout=None` is httpx's 5 s per phase, not *no timeout*, which
     # is why the config is not the source. An empty list means no matched
     # request. The retry budget is excluded: the SDK checks it between attempts.
-    request_timeouts: Mapped[list] = mapped_column(JSONB, nullable=False)
+    request_timeouts: Mapped[list] = mapped_column(_jsonb(), nullable=False)
 
 
 class LlmAttempt(Base):
@@ -365,9 +388,10 @@ class LlmAttempt(Base):
     call_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
     # DEPARTURE 6. Not join convenience: 3a makes `call_id` nullable, so an
     # attempt written outside any call has no path to its run at all — and
-    # those are exactly the rows the socket writes when the wrapper never ran,
-    # the ones a bypass count by `(entry_point, model)` most needs to reach.
-    # Required, because the socket always knows the process's run. Carries no
+    # those are exactly the rows the socket will write when the wrapper never
+    # ran, the ones a bypass count by `(entry_point, model)` most needs to
+    # reach. Required, because the socket will always know the process's run.
+    # Carries no
     # foreign key for 3a's own reason: the run row is opened lazily by the first
     # *call* row, which lands after that call's attempts are written.
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
@@ -380,7 +404,7 @@ class LlmAttempt(Base):
     # generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
     # floor on `last_enrich_attempt_at`) and it cannot come from a join: the
     # rows that most need filtering are exactly the ones with a null `call_id`.
-    # The socket knows it from the request URL.
+    # The socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
     # DEPARTURE 2, again. Attempts within one call are ordered by `seq`; this is
     # what places them against the clock, which is how the retry timeline that
@@ -425,8 +449,8 @@ class LlmAttempt(Base):
     # grouping and console-matching each have their own column instead of one
     # being derived from the other by string surgery.
     model_alias: Mapped[str | None] = mapped_column(String)
-    # `model` in the **request** body, read by the socket before the send, and
-    # written on every attempt, no-response and raised ones included — where
+    # `model` in the **request** body, to be read by the socket before the send
+    # and written on every attempt, no-response and raised ones included — where
     # `model_alias` is null. The slug `ai_common` resolved the `ModelNames`
     # value to (#387). Nullable only because a request whose body the socket
     # cannot parse must still leave its attempt row: under NOT NULL that row
@@ -443,12 +467,12 @@ class LlmAttempt(Base):
     # `logger.warning`, never an assert). Order in `available` is preserved and
     # is not a ranking. The name `endpoints`, not `candidate_pool`: Bertan,
     # 2026-11-30, on #427.
-    endpoints: Mapped[dict | None] = mapped_column(JSONB)
+    endpoints: Mapped[dict | None] = mapped_column(_jsonb())
     # `openrouter_metadata.attempt`, **header on** — OpenRouter's counter over
     # its upstream tries, verbatim, and never ours; that is `seq`. Not
     # `attempt`, which would collide with both `llm_attempt` and `seq` (#18).
     openrouter_attempt: Mapped[int | None] = mapped_column(SmallInteger)
-    # `MetadataHeader.value`, read off the request **as sent**, after the
+    # `MetadataHeader.value`, to be read off the request **as sent**, after the
     # socket's mutation step (#34). "Header carried" is `injected` or
     # `caller_enabled`.
     metadata_header: Mapped[str] = mapped_column(String, nullable=False)
@@ -484,14 +508,14 @@ class LlmAttempt(Base):
     # question, and it is recoverable for failed attempts too now that
     # enrichment attaches here rather than to the call. A 429 inside it is an
     # upstream try within one of our attempts, never a retry we made.
-    routing_chain: Mapped[list | None] = mapped_column(JSONB)
+    routing_chain: Mapped[list | None] = mapped_column(_jsonb())
     # Generation endpoint; **not** `generation_time` — 718 ms against 780 ms on
     # the same generation.
     latency: Mapped[float | None] = mapped_column(Float)
     # The generation endpoint body, archived whole (#18): a field nobody
     # promoted today is still readable later, and the record wins any dispute
     # with a promoted column. Not a cost source.
-    generation_record: Mapped[dict | None] = mapped_column(JSONB)
+    generation_record: Mapped[dict | None] = mapped_column(_jsonb())
     # Trap 4. Null until a pass **stamps**, which it does even when enrichment
     # finds nothing, or every sweep re-fetches the same permanently-missing
     # generations forever. *Not yet swept* and *swept, nothing there* must stay

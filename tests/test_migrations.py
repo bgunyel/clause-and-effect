@@ -27,20 +27,24 @@ revision uses — and an ``upgrade()`` carrying any other ``op.*`` fails it rath
 than being skipped, which keeps that first version's point: a skipped check
 reads exactly like a passed one.
 
-The map's revision (``6c0e1d2a9b47``) is also pinned against literals: every
-column it adds with its type and nullability, ``enrich_attempts``'s server
-default, ``routing_chain``'s ``USING`` cast both ways, and the pending-enrichment
-index's predicate as unchanged. Those literals come from the tickets, not from
-the models, so a column dropped from the revision and the models together still
-goes red.
+The map's revision (``6c0e1d2a9b47``) is also pinned against literals. Each
+column it adds is pinned as its whole ``sa.Column(...)`` call, so type
+arguments, server default and nullability are all read. So are
+``routing_chain``'s ``USING`` cast in both directions and the pending-enrichment
+index's predicate, which must be unchanged. Those literals come from the
+tickets, not from the models, so a column dropped from the revision and the
+models together still goes red. Every index's predicate is also compared
+between model and migration, which the name comparison alone never did.
 
 Three things this cannot see, all of which are the live check's job:
 
-- **Types, outside the pinned revision.** Elsewhere ``sa.String()`` in the
-  migration against ``String`` in the model is compared by column *name* only.
+- **Model against migration types.** ``sa.String()`` in the migration against
+  ``String`` in the model is compared by column *name* only. For the map's
+  columns each side is pinned to a literal of its own, here and in
+  ``test_db_models.py``, so they agree only through the two literals.
 - **Server defaults**, which Alembic does not compare either — see
-  ``migrations/env.py`` for why that is deliberate there — beyond the one the
-  map's revision pins.
+  ``migrations/env.py`` for why that is deliberate there — outside the map's
+  revision.
 - **The database.** A migration that is a perfect description of the models and
   was never applied passes every test in this file.
 """
@@ -166,7 +170,8 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
     **A fold over six operations, not a reimplementation of Alembic.** It
     tracks names, and the one index predicate this schema has, because those
     are what an edit that skipped autogenerate gets wrong. Types, defaults and
-    nullability are asserted against literals per revision below, and the live
+    nullability are asserted against literals for the map's revision only,
+    below, and the live
     empty-autogenerate check is still the only thing that sees the database.
     """
     tables: dict[str, set[str]] = {}
@@ -266,12 +271,6 @@ def _added_columns(revision: str) -> dict[tuple[str, str], ast.Call]:
     return added
 
 
-def _type_name(column: ast.Call) -> str:
-    """``'Integer'`` for ``sa.Integer()``, ``'JSONB'`` for ``postgresql.JSONB(...)``."""
-    type_ = column.args[1]
-    return type_.func.attr if isinstance(type_.func, ast.Attribute) else type_.func.id
-
-
 def test_alembic_ini_points_at_the_migration_directory():
     parser = configparser.ConfigParser()
     parser.read(ALEMBIC_INI)
@@ -363,6 +362,30 @@ def test_every_model_index_is_created_by_a_migration():
     assert _created_indexes() == expected
 
 
+def test_every_model_index_has_the_predicate_its_migration_created():
+    """
+    The pair, compared. Before #428's review, the index comparison above read
+    names only. The model's predicate was pinned by a substring and the
+    migration's by a literal, so the two could disagree with every test green
+    (round 1, G3). An index with no predicate must have none on either side.
+
+    Both sides are text: the migration's is `sa.text('…')` read out of the AST,
+    the model's is the `postgresql_where` it was declared with.
+    """
+    standing = _schema()[1]
+    partial = set()
+    for table in Base.metadata.tables.values():
+        for index in table.indexes:
+            where = index.dialect_options["postgresql"]["where"]
+            model = None if where is None else str(where)
+            assert standing[index.name] == model, index.name
+            if model is not None:
+                partial.add(index.name)
+    # Written out, so the comparison cannot pass vacuously by having no partial
+    # index left to compare.
+    assert partial == {"ix_llm_attempt_pending_enrichment"}
+
+
 def test_the_naming_convention_reached_the_migration():
     """
     Spot-checked against literals, because this is the property that had to be
@@ -437,31 +460,60 @@ def test_every_created_table_is_dropped_by_the_downgrade():
 # The map's column set (#427, #428), pinned against literals
 # --------------------------------------------------------------------------
 
-# Every column the second revision adds, with the nullability and type its
-# ticket fixed. Written out from #24's table, #34, #385, #387 and #15 rather
-# than read off the models, so that a column dropped from the revision *and*
-# the models together still goes red here.
+# Every column the second revision adds, written out whole: name, type with its
+# arguments, server default and nullability, as `ast.unparse` spells the
+# `sa.Column(...)` call. Written out from #24's table, #34, #385, #387 and #15
+# rather than read off the models, so that a column dropped from the revision
+# *and* the models together still goes red here.
+#
+# **The whole call, not the type's name.** The first version compared
+# `func.attr` alone, so `sa.DateTime(timezone=True)` → `sa.DateTime()` stayed
+# green, and `timestamptz` → `timestamp` is a different Postgres type (#428,
+# review round 1, G2). Pinning only type and nullability would still leave a
+# server default added to a column that must have none unread, and the
+# no-default `NOT NULL` columns rely on having none: a writer that forgets one
+# has to be refused.
 MAP_COLUMNS = {
-    ("llm_attempt", "run_id"): (False, "Uuid"),
-    ("llm_attempt", "generation_id_header"): (True, "String"),
-    ("llm_attempt", "served_provider_source"): (True, "String"),
-    ("llm_attempt", "served_provider_alt"): (True, "String"),
-    ("llm_attempt", "requested_slug"): (True, "String"),
-    ("llm_attempt", "system_fingerprint"): (True, "String"),
-    ("llm_attempt", "endpoints"): (True, "JSONB"),
-    ("llm_attempt", "openrouter_attempt"): (True, "SmallInteger"),
-    ("llm_attempt", "metadata_header"): (False, "String"),
-    ("llm_attempt", "error_type"): (True, "String"),
-    ("llm_attempt", "generation_record"): (True, "JSONB"),
-    ("llm_attempt", "enrichment_outcome"): (True, "String"),
-    ("llm_attempt", "enrich_attempts"): (False, "Integer"),
-    ("llm_attempt", "last_enrich_attempt_at"): (True, "DateTime"),
-    ("llm_call", "seam_matched"): (False, "Integer"),
-    ("llm_call", "outer_deadline_seconds"): (True, "Float"),
-    ("llm_call", "outer_deadline_declared"): (False, "Boolean"),
-    ("llm_call", "request_timeouts"): (False, "JSONB"),
-    ("llm_run", "seam_matched"): (True, "Integer"),
-    ("llm_run", "seam_unmatched"): (True, "Integer"),
+    ("llm_attempt", "run_id"):
+        "sa.Column('run_id', sa.Uuid(), nullable=False)",
+    ("llm_attempt", "generation_id_header"):
+        "sa.Column('generation_id_header', sa.String(), nullable=True)",
+    ("llm_attempt", "served_provider_source"):
+        "sa.Column('served_provider_source', sa.String(), nullable=True)",
+    ("llm_attempt", "served_provider_alt"):
+        "sa.Column('served_provider_alt', sa.String(), nullable=True)",
+    ("llm_attempt", "requested_slug"):
+        "sa.Column('requested_slug', sa.String(), nullable=True)",
+    ("llm_attempt", "system_fingerprint"):
+        "sa.Column('system_fingerprint', sa.String(), nullable=True)",
+    ("llm_attempt", "endpoints"):
+        "sa.Column('endpoints', postgresql.JSONB(astext_type=sa.Text()), nullable=True)",
+    ("llm_attempt", "openrouter_attempt"):
+        "sa.Column('openrouter_attempt', sa.SmallInteger(), nullable=True)",
+    ("llm_attempt", "metadata_header"):
+        "sa.Column('metadata_header', sa.String(), nullable=False)",
+    ("llm_attempt", "error_type"):
+        "sa.Column('error_type', sa.String(), nullable=True)",
+    ("llm_attempt", "generation_record"):
+        "sa.Column('generation_record', postgresql.JSONB(astext_type=sa.Text()), nullable=True)",
+    ("llm_attempt", "enrichment_outcome"):
+        "sa.Column('enrichment_outcome', sa.String(), nullable=True)",
+    ("llm_attempt", "enrich_attempts"):
+        "sa.Column('enrich_attempts', sa.Integer(), server_default=sa.text('0'), nullable=False)",
+    ("llm_attempt", "last_enrich_attempt_at"):
+        "sa.Column('last_enrich_attempt_at', sa.DateTime(timezone=True), nullable=True)",
+    ("llm_call", "seam_matched"):
+        "sa.Column('seam_matched', sa.Integer(), nullable=False)",
+    ("llm_call", "outer_deadline_seconds"):
+        "sa.Column('outer_deadline_seconds', sa.Float(), nullable=True)",
+    ("llm_call", "outer_deadline_declared"):
+        "sa.Column('outer_deadline_declared', sa.Boolean(), nullable=False)",
+    ("llm_call", "request_timeouts"):
+        "sa.Column('request_timeouts', postgresql.JSONB(astext_type=sa.Text()), nullable=False)",
+    ("llm_run", "seam_matched"):
+        "sa.Column('seam_matched', sa.Integer(), nullable=True)",
+    ("llm_run", "seam_unmatched"):
+        "sa.Column('seam_unmatched', sa.Integer(), nullable=True)",
 }
 
 
@@ -470,12 +522,8 @@ def test_the_map_revision_adds_exactly_the_map_columns():
 
 
 @pytest.mark.parametrize("key", sorted(MAP_COLUMNS), ids=lambda k: ".".join(k))
-def test_each_map_column_has_the_nullability_and_type_its_ticket_fixed(key):
-    nullable, type_name = MAP_COLUMNS[key]
-    column = _added_columns(MAP_REVISION)[key]
-
-    assert ast.literal_eval(_keyword(column, "nullable")) is nullable
-    assert _type_name(column) == type_name
+def test_each_map_column_is_the_column_its_ticket_fixed(key):
+    assert ast.unparse(_added_columns(MAP_REVISION)[key]) == MAP_COLUMNS[key]
 
 
 def test_enrich_attempts_defaults_to_zero_in_the_database():

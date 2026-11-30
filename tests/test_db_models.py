@@ -34,6 +34,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import (
     Boolean,
+    DateTime,
     Float,
     Integer,
     MetaData,
@@ -547,6 +548,42 @@ def test_the_json_columns_are_jsonb_not_json():
     assert isinstance(column(LlmCall, "metadata").type, postgresql.JSONB)
 
 
+# Every JSONB column in the schema, written out. Listed so that the property
+# below cannot pass vacuously over a column set that has shrunk.
+JSONB_COLUMNS = {
+    ("llm_run", "git_dirty_paths"),
+    ("llm_call", "requested_provider"),
+    ("llm_call", "metadata"),
+    ("llm_call", "request_timeouts"),
+    ("llm_attempt", "endpoints"),
+    ("llm_attempt", "routing_chain"),
+    ("llm_attempt", "generation_record"),
+}
+
+
+def test_the_jsonb_columns_are_exactly_the_listed_ones():
+    found = {
+        (table.name, col.name)
+        for table in Base.metadata.sorted_tables
+        for col in table.columns
+        if isinstance(col.type, postgresql.JSONB)
+    }
+    assert found == JSONB_COLUMNS
+
+
+@pytest.mark.parametrize("key", sorted(JSONB_COLUMNS), ids=lambda k: ".".join(k))
+def test_every_jsonb_column_binds_none_as_sql_null(key):
+    """
+    *Null means the provider did not report it*, so `None` must reach the
+    database as SQL NULL. Bare `JSONB()` binds it as the JSON value `null`,
+    and `IS NULL` is false for that (#428, review round 1, G1). On the two
+    `NOT NULL` columns the flag makes a stray `None` get refused rather than
+    stored as `null`.
+    """
+    table, name = key
+    assert Base.metadata.tables[table].columns[name].type.none_as_null is True
+
+
 @pytest.mark.parametrize(
     "model,name",
     [
@@ -563,21 +600,51 @@ def test_the_structured_evidence_columns_are_jsonb(model, name):
     assert isinstance(column(model, name).type, postgresql.JSONB)
 
 
-def test_the_column_types_the_map_fixed():
+# The model side of the map's columns, one exact type each. Written out from
+# the same tickets as `test_migrations.MAP_COLUMNS`. The two are separate
+# literals on purpose: each side is pinned on its own, so a drift on one side
+# goes red, which is what the next autogenerate would otherwise read.
+MAP_MODEL_TYPES = {
+    (LlmAttempt, "run_id"): Uuid,
+    (LlmAttempt, "generation_id_header"): String,
+    (LlmAttempt, "served_provider_source"): String,
+    (LlmAttempt, "served_provider_alt"): String,
+    (LlmAttempt, "requested_slug"): String,
+    (LlmAttempt, "system_fingerprint"): String,
+    (LlmAttempt, "endpoints"): postgresql.JSONB,
+    # OpenRouter's own small counter, verbatim (#18).
+    (LlmAttempt, "openrouter_attempt"): SmallInteger,
+    (LlmAttempt, "metadata_header"): String,
+    (LlmAttempt, "error_type"): String,
+    (LlmAttempt, "generation_record"): postgresql.JSONB,
+    (LlmAttempt, "enrichment_outcome"): String,
+    (LlmAttempt, "enrich_attempts"): Integer,
+    (LlmAttempt, "last_enrich_attempt_at"): DateTime,
+    (LlmAttempt, "routing_chain"): postgresql.JSONB,
+    (LlmAttempt, "generation_time"): Float,
+    (LlmCall, "seam_matched"): Integer,
+    # Seconds (#385).
+    (LlmCall, "outer_deadline_seconds"): Float,
+    (LlmCall, "outer_deadline_declared"): Boolean,
+    (LlmCall, "request_timeouts"): postgresql.JSONB,
+    (LlmRun, "seam_matched"): Integer,
+    (LlmRun, "seam_unmatched"): Integer,
+}
+
+
+@pytest.mark.parametrize(
+    "model,name", sorted(MAP_MODEL_TYPES, key=lambda k: (k[0].__name__, k[1])),
+    ids=lambda v: v if isinstance(v, str) else v.__name__,
+)
+def test_each_map_column_has_exactly_the_type_its_ticket_named(model, name):
     """
-    Each written out as the type its ticket named. `openrouter_attempt` is
-    OpenRouter's own small counter, verbatim (#18); the deadline is seconds
-    (#385); the counters are counts.
+    **`type(...) is`, not `isinstance`.** `SmallInteger` and `BigInteger`
+    subclass `Integer`, `Double` subclasses `Float` and `Text` subclasses
+    `String`. So an `isinstance` pin let a model drift to a different Postgres
+    type and stay green, which is narrower than "the type its ticket named"
+    (#428, review round 1, G2's class, swept onto the model side).
     """
-    assert isinstance(column(LlmAttempt, "openrouter_attempt").type, SmallInteger)
-    assert isinstance(column(LlmAttempt, "enrich_attempts").type, Integer)
-    assert isinstance(column(LlmAttempt, "generation_time").type, Float)
-    assert isinstance(column(LlmAttempt, "run_id").type, Uuid)
-    assert isinstance(column(LlmCall, "seam_matched").type, Integer)
-    assert isinstance(column(LlmCall, "outer_deadline_seconds").type, Float)
-    assert isinstance(column(LlmCall, "outer_deadline_declared").type, Boolean)
-    assert isinstance(column(LlmRun, "seam_matched").type, Integer)
-    assert isinstance(column(LlmRun, "seam_unmatched").type, Integer)
+    assert type(column(model, name).type) is MAP_MODEL_TYPES[(model, name)]
 
 
 @pytest.mark.parametrize(
@@ -638,8 +705,8 @@ def test_an_attempt_reaches_its_run_without_a_foreign_key():
     """
     Departure 6. 3a makes `call_id` nullable, so `run_id` is the only path from
     an attempt written outside any call to its run — and it is unenforced for
-    3a's own reason: the socket writes the first attempts of a run before the
-    first call row, which is what opens the run, has landed.
+    3a's own reason: the socket, once built, will write the first attempts of
+    a run before the first call row, which is what opens the run, has landed.
     """
     run_id = column(LlmAttempt, "run_id")
     assert list(run_id.foreign_keys) == []
@@ -683,9 +750,14 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
         for ix in LlmAttempt.__table__.indexes
         if ix.name == "ix_llm_attempt_pending_enrichment"
     )
+    # The whole statement, not a substring. With `in`, a clause appended after
+    # the predicate stayed green, and that included the 60 s floor this
+    # docstring says the index must not carry (#428, review round 1, G3).
     statement = str(CreateIndex(index).compile(dialect=DIALECT))
-    assert "WHERE enriched_at IS NULL AND generation_id IS NOT NULL" in statement
-    assert "(llm_server)" in statement
+    assert statement == (
+        "CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt "
+        "(llm_server) WHERE enriched_at IS NULL AND generation_id IS NOT NULL"
+    )
 
 
 def test_the_join_columns_are_indexed():

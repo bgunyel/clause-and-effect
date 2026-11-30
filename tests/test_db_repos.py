@@ -286,18 +286,47 @@ def test_enrichment_always_writes_the_stamp_even_when_it_found_nothing():
     assert "routing_chain=" in compiled
 
 
-def test_enrichment_never_touches_what_the_socket_wrote():
+def test_enrichment_sets_exactly_the_phase_2_findings_and_the_stamp():
     """
-    `native_finish_reason` and `generation_time` are phase 1 since #24: the
-    socket writes them off the response body. The stamping UPDATE binds every
-    finding it names, absent ones as NULL, so a phase-1 column left in it would
-    be erased by the sweep on every row it stamps.
+    `native_finish_reason` and `generation_time` are phase 1 since #24. The
+    socket is to write them off the response body. The stamping UPDATE binds
+    every finding it names, and absent ones bind as NULL. So any column outside
+    phase 2 left in it would be erased by the sweep on every row it stamps.
+
+    **The whole SET list, not the two names that were moved.** Asserting that
+    those two are absent would let any other phase-1 column in, such as
+    `endpoints`, `served_provider` or `system_fingerprint`. Review round 1 of
+    #428 called this class *narrower than its prose*.
     """
     compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
+    set_clause = compiled.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
 
-    assert "native_finish_reason" not in compiled
-    assert "generation_time" not in compiled
-    assert "latency=" in compiled
+    assert {item.split("=", 1)[0] for item in set_clause.split(", ")} == {
+        "routing_chain", "latency", "enriched_at", "updated_at",
+    }
+
+
+# psycopg is the dialect the sync path binds through. Its JSONB processor is
+# where JSON `null` and SQL NULL part ways, so the generic dialect cannot show
+# this.
+PSYCOPG = postgresql.psycopg.dialect()
+
+
+def test_an_absent_routing_chain_is_bound_as_sql_null_not_json_null():
+    """
+    Trap 4 depends on it. *Swept, nothing there* is `enriched_at` set with
+    `routing_chain IS NULL`. Under bare `JSONB()` an absent finding was
+    processed to `Jsonb(None)`, the JSON value `null`, and `IS NULL` is false
+    for it (#428, review round 1, G1). A compiled-SQL literal reads the same
+    either way, so this reads the processed bind value.
+    """
+    compiled = statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN).compile(
+        dialect=PSYCOPG
+    )
+    type_ = compiled.binds["routing_chain"].type.dialect_impl(PSYCOPG)
+
+    assert compiled.params["routing_chain"] is None
+    assert type_.bind_processor(PSYCOPG)(None) is None
 
 
 def test_the_call_insert_writes_the_metadata_column_by_its_database_name():

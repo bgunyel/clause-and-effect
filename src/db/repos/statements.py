@@ -200,12 +200,16 @@ def enrich_attempt(
     The findings are written as ``None`` when absent rather than omitted,
     unlike an insert: this is an UPDATE, and the column being updated to null is
     a statement about what enrichment found. There is nothing to default to.
+    That null is **SQL NULL** on the JSONB columns too, because the models build
+    them with ``none_as_null=True``. Bare ``JSONB()`` would bind the JSON value
+    ``null`` here, and ``routing_chain IS NULL`` would stop finding *swept,
+    nothing there* (#428, review round 1).
 
     **Which is exactly why only phase-2 columns may appear here.**
     ``native_finish_reason`` and ``generation_time`` were findings of this
-    statement until #24 moved them to phase 1, where the socket writes them off
-    the response body; left in, every stamp would bind them to NULL and erase
-    what the socket recorded. ``generation_record``, ``enrichment_outcome``,
+    statement until #24 moved them to phase 1, where the socket is to write
+    them off the response body; left in, every stamp would bind them to NULL
+    and erase what the socket recorded. ``generation_record``, ``enrichment_outcome``,
     ``enrich_attempts`` and ``last_enrich_attempt_at`` are the sweep step's to
     add, with the second statement builder #23 calls for — so this builder does
     **not** yet keep ``enrichment_outcome IS NULL`` exactly when ``enriched_at

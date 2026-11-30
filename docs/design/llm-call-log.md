@@ -1154,6 +1154,16 @@ provider did not report it — and null is never zero.** A call reporting
 `reasoning: 0` did not reason; a call reporting nothing may have reasoned freely
 and not said so, and the two must not average together.
 
+**On a JSONB column that null has to be SQL NULL and not the JSON value
+`null`**, and SQLAlchemy defaults to the second. Bare `JSONB()` binds Python
+`None` as `'null'::jsonb`, which is a present value, so `IS NULL` does not find
+it. Every JSONB column in `src/db/models/llm_log.py` is therefore built by
+`_jsonb()`, which is `JSONB(none_as_null=True)`. On the two `NOT NULL` columns
+the flag makes a stray `None` get refused rather than stored as `null`. Found in
+review of #428: `enrich_attempt`'s absent `routing_chain` was processed to
+`Jsonb(None)` (SQLAlchemy 2.1.4, psycopg). `test_db_models.py` pins the flag
+per column and `test_db_repos.py` pins the processed bind value.
+
 ### No enum types in the database
 
 **Decision — Bertan, 2026-08-26.** `status`, `llm_server` and `channel` are
