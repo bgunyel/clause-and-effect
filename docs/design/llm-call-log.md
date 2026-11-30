@@ -7,7 +7,7 @@
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a caller of the repositories' `finish_run` outside `src/db/repos/` (the seam is to extend `finish_run` to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a production caller of the repositories' `finish_run` (only tests call it; the seam is to extend it to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1891,20 +1891,21 @@ match, and no number was spent.
   landed at head only on the throwaway Postgres 17 (#428), and the live
   repository writes were observed on 2026-08-26 at the first revision's column
   set. A refusal only the live instance makes would be counted in `LEDGER`, not
-  raised, so the first judged run with `DB_URL` set is the observation, and its
-  rows want counting. `llm_call_sync()`, the socket patch, the seam that
-  installs it from an entry point, a caller of the repositories' `finish_run`
-  outside `src/db/repos/` (the seam is to extend `finish_run` to write
+  raised, and no entry point reports that count yet (#447), so the first judged
+  run with `DB_URL` set is the observation, and its rows want counting. `llm_call_sync()`, the socket patch, the seam that
+  installs it from an entry point, a production caller of the repositories'
+  `finish_run` (the seam is to extend `finish_run` to write
   `llm_run.seam_*`), and the enrichment sweep are unbuilt.
   So `llm_attempt` is never written, the product path is not logged, and each
   `llm_call` row carries the constants recorded below in place of the call
   context's values. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
-  (`src/db/repos/call_log.py`, over `statements.finish_run`) are called by
-  nothing outside `src/db/repos/`, so every `llm_run` row a judged run writes
+  (`src/db/repos/call_log.py`, over `statements.finish_run`) have no production
+  caller: nothing in `src/` outside `src/db/repos/` calls them, only
+  `tests/test_db_repos.py` does. So every `llm_run` row a judged run writes
   keeps `finished_at` null, which the map (§*Schema*, `llm_run`) and
-  `statements.finish_run`'s docstring give the
-  meaning *a run that did not finish*: until a caller exists, no read can tell a
-  completed run from a crashed one. Until these exist, this document is still
+  `statements.finish_run`'s docstring give the meaning *a run that did not
+  finish*: until a production caller exists, no read can tell a completed run
+  from a crashed one. Until these exist, this document is still
   partly a specification.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
@@ -1943,7 +1944,7 @@ match, and no number was spent.
   `native_finish_reason` or `generation_time`, which are phase 1 and would
   otherwise be erased by every stamp. `llm_run.seam_matched` and
   `seam_unmatched` are likewise null on every row until the seam extends
-  `finish_run` and something calls it (the first bullet above).
+  `finish_run` and production code calls it (the first bullet above).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -2027,9 +2028,9 @@ half — the wrapper, the contexts and the recorder — has been built since, an
 tested over fakes; the statements about it here were checked against the code at
 `dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
 throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
-Every statement about the socket patch, its seam, `llm_call_sync()`, a caller
-of the repositories' `finish_run` and the enrichment sweep is still a
-specification.
+Every statement about the socket patch, its seam, `llm_call_sync()`, a
+production caller of the repositories' `finish_run` and the enrichment sweep is
+still a specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
