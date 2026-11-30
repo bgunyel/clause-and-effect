@@ -5,9 +5,9 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
 > | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
-> | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Not built** | the pin read and failure rate against difficulty (#430); `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1481,6 +1481,58 @@ cost is small; the artefact is otherwise irrecoverable.
 **Nothing is ever deleted** — decided 2026-08-26. At current volumes that is fine
 for years. It is recorded as a decision rather than left as an oversight.
 
+### The descriptive acceptance reads
+
+Built in `src/db/repos/reads.py` (#429), with one method each on both
+repositories. There are seven: attempts per logical call, the bypass count by
+`(entry_point, model)`, true cost per run on both levels, joint refusal per
+candidate set, provider variance within a run, generation-id agreement and the
+identity floor. They were written against revision `6c0e1d2a9b47` before any row
+existed, and have not yet been run against real data. The pin read and failure
+rate against difficulty are #430's, and are not built. The criteria every read is
+judged against are pre-registered in
+[`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md),
+and the module cites them rather than restating them.
+
+Four rules hold across all seven:
+
+- **No filter is silent.** A read that depends on a predicate, such as *header
+  carried*, *deadline declared*, *regime known* or *swept*, groups by the raw
+  column, or by a parameter-free expression such as `cost IS NULL`, instead of
+  filtering in `WHERE`. The shaping function sorts each group
+  into the read or into a named exclusion count. A row excluded on two grounds
+  is counted once, under the first ground in the order its result documents.
+  So what was read plus what was excluded is always what was there.
+- **No bind parameter in a `GROUP BY`.** An expression such as `seam_matched > 0`
+  or `requested_provider -> 'only'` puts a parameter in both the select list and
+  the grouping. A positional driver can number those as two parameters, and
+  Postgres would then refuse the query. So such expressions are evaluated in
+  the shaping, over the raw column. *Not measured against a live instance:* the
+  reads avoid the shape rather than test it.
+- **A failed read is `None`**, not an empty result. That differs from
+  `pending_enrichment`, whose empty list is harmless when it is wrong. An empty
+  bypass count is a clean bill of health, and a read that did not run must not
+  be able to issue one. The failure is counted in `LEDGER`, the ledger
+  `pending_enrichment` already reports to. So a failed read shows in the run's
+  ledger line as a write that did not land. The two reads that take a parameter
+  raise `ValueError` on a malformed one, before any query, since that is the
+  caller's bug. An enum member is read as its `.value`, as the recorder
+  writes it. A repeated candidate set, which would double its n, is refused.
+- **One snapshot per read.** Every statement of a read runs in one
+  `REPEATABLE READ` transaction. True cost runs two statements, and under
+  `READ COMMITTED` rows landing between them would make its two levels
+  disagree by construction.
+
+The reads return their exclusion counts and print nothing. Printing them in a
+run's report belongs to whoever calls them.
+
+**`only` and `served_provider` are not known to share a namespace.**
+`served_provider` is OpenRouter's display name, verbatim (`Baidu`). A pin's
+`only` holds whatever the pin sent, and OpenRouter documents `only` as provider
+slugs. So provider variance's *subset of `only`* compares verbatim and can fail
+on spelling alone. #430's first attribution invariant compares the same pair.
+Reported on #429. Whether `only` accepts display names is **not observed**.
+
 ---
 
 ## What LangSmith does and does not cover
@@ -1721,10 +1773,12 @@ match, and no number was spent.
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular
   has only ever held three rows.
-- **`pending_enrichment` is the only read the layer offers**, and the sweep that
-  would consume it does not exist. The cost queries the log is *for* —
-  `SUM(llm_attempt.cost)` per run, per case, per provider — are written nowhere
-  and have never been run against real data.
+- **The reads have never been run against real data.** Beside
+  `pending_enrichment`, whose sweep does not exist, the layer now offers the
+  seven descriptive acceptance reads, true cost per run among them (§*The
+  descriptive acceptance reads*). They are tested as compiled SQL and over
+  literal rows, and none has been executed against a database. Cost per case
+  and per provider is still written nowhere.
 - **Autogenerate does not compare server defaults.** `compare_server_default`
   is off — Alembic's default, and left there because turning it on produces
   spurious diffs from Postgres rewriting default expressions. A change to
@@ -1758,11 +1812,12 @@ match, and no number was spent.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
-- **The acceptance reads do not exist**, and the criteria they will be judged
-  against are already fixed. The seven queries, the rule-in/rule-out bars and the
-  gate are pre-registered in
-  [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md);
-  the reads themselves are the first build step and are written nowhere yet. Two
+- **The pin read does not exist**, and the criteria it will be judged against
+  are already fixed. #7's reads 1 to 7, which are not the seven built here,
+  the rule-in/rule-out bars and the gate are pre-registered in
+  [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md).
+  The descriptive reads are built (§*The descriptive acceptance reads*). The pin
+  read and failure rate against difficulty are #430's and are not built. Two
   of that entry's clauses are conditionals the build settles, not open questions:
   the tolerance depends on the judge runner's failure types, and the sampled chain
   cross-check applies only if `routing_chain` is taken from the completions body

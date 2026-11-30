@@ -10,12 +10,22 @@ alternatives — a shared base with a hook per statement, or one class branching
 on a flag — both hide which path a reader is on, in a layer whose whole purpose
 is that a failure on one path must not reach the other.
 
-**Nothing here raises.** Design §Failure policy: a logging failure must never
-fail a judged call, and must never be silent. Every method returns whether the
-write landed, counts itself in :data:`~src.db.repos.ledger.LEDGER`, and logs the
-first failure of each kind. A caller that wants to know can read the return
-value; a caller that does not may ignore it, which is the common case and the
-reason the return type is a plain ``bool``.
+**Nothing here raises**, with one stated exception. Design §Failure policy: a
+logging failure must never fail a judged call, and must never be silent. Every
+write method returns whether the write landed, counts itself in
+:data:`~src.db.repos.ledger.LEDGER`, and logs the first failure of each kind. A
+caller that wants to know can read the return value; a caller that does not may
+ignore it, which is the common case and the reason the return type is a plain
+``bool``.
+
+The acceptance reads (#429) return their shaped result, or ``None`` when the
+read did not run, and count a failure in the same ledger. That is the ledger
+:meth:`pending_enrichment` already reports to, so a read that fails shows in
+the run's ledger line as a write that did not land. The exception is the two
+reads that take a parameter: ``attempts_per_call`` raises ``ValueError`` on an
+``llm_server`` that is not a name, and ``joint_refusal`` on a malformed
+candidate set, both before any query. That is the caller's bug, raised where
+it was made, and reads are not on a judged call's path.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -52,14 +62,14 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import Any, TypeVar
 
 from sqlalchemy import Executable
 
 from src.db import engine as engine_module
 from src.db.models import LlmAttempt, LlmCall, LlmRun
-from src.db.repos import statements
+from src.db.repos import reads, statements
 from src.db.repos.ledger import LEDGER
 
 logger = logging.getLogger(__name__)
@@ -68,10 +78,20 @@ logger = logging.getLogger(__name__)
 # call sites, so the two flavours cannot drift apart on the one option that
 # decides how many round trips a row costs.
 AUTOCOMMIT = {"isolation_level": "AUTOCOMMIT"}
+# For the acceptance reads. True cost runs two statements, and under the
+# default READ COMMITTED each takes its own snapshot, so rows landing between
+# them would make the attempt and call levels disagree by construction. One
+# snapshot for every statement of a read.
+ONE_SNAPSHOT = {"isolation_level": "REPEATABLE READ"}
+
+T = TypeVar("T")
 
 
 class AsyncCallLog:
-    """The judge path's repository. Every method is a coroutine and none raise."""
+    """
+    The judge path's repository. Every method is a coroutine, and none raise
+    except the two parameterised reads on a malformed parameter.
+    """
 
     async def record_run(self, run: LlmRun) -> bool:
         """Open a run, or notice it is already open. Idempotent by ON CONFLICT."""
@@ -137,6 +157,92 @@ class AsyncCallLog:
         for _ in updates:
             LEDGER.record_written()
         return len(updates)
+
+    # --- the descriptive acceptance reads (#429) ---------------------------
+    # Each is a statement builder and a shaping function from `reads`, joined
+    # here. **A failed read returns ``None``**, unlike `pending_enrichment`'s
+    # empty list. An empty working set is harmless when it is wrong, but an
+    # empty bypass count is a clean bill of health, and a read that did not run
+    # must not be able to issue one (#7 §7).
+
+    async def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
+        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
+        server = reads.canonical_name(llm_server, what="llm_server")
+        return await self._read(
+            lambda: [reads.attempts_per_call()],
+            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
+            what="attempts per call",
+        )
+
+    async def bypass_by_entry_point(self) -> reads.Bypass | None:
+        return await self._read(
+            lambda: [reads.bypass_by_entry_point()], reads.shape_bypass, what="bypass count"
+        )
+
+    async def true_cost_per_run(self) -> dict[uuid.UUID, reads.RunCost] | None:
+        return await self._read(
+            reads.true_cost_per_run, reads.shape_true_cost, what="true cost per run"
+        )
+
+    async def joint_refusal(
+        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
+    ) -> reads.JointRefusal | None:
+        """Raises ``ValueError`` on a malformed candidate set, before any query."""
+        named = reads.validate_candidate_sets(candidate_sets)
+        return await self._read(
+            lambda: [reads.joint_refusal()],
+            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
+            what="joint refusal",
+        )
+
+    async def provider_variance(self) -> reads.ProviderVariance | None:
+        return await self._read(
+            lambda: [reads.provider_variance()],
+            reads.shape_provider_variance,
+            what="provider variance",
+        )
+
+    async def generation_id_agreement(self) -> reads.IdAgreement | None:
+        return await self._read(
+            lambda: [reads.generation_id_agreement()],
+            reads.shape_generation_id_agreement,
+            what="generation-id agreement",
+        )
+
+    async def identity_floor(self) -> reads.IdentityFloor | None:
+        return await self._read(
+            lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
+        )
+
+    async def _read(
+        self,
+        build: Callable[[], Sequence[Executable]],
+        shape: Callable[..., T],
+        *,
+        what: str,
+    ) -> T | None:
+        """
+        Run each statement in order on one connection, then shape the row sets.
+
+        Built inside the ``try`` for :meth:`_write`'s reason. The shaping is
+        inside it too: a row the shaping cannot read costs the read, counted,
+        and never the caller. Every statement runs in one ``REPEATABLE READ``
+        snapshot (``ONE_SNAPSHOT``), and the transaction is rolled back on
+        close, which is all a read needs.
+        """
+        if not engine_module.is_enabled():
+            return None
+        try:
+            row_sets = []
+            async with engine_module.get_async_engine().connect() as conn:
+                await conn.execution_options(**ONE_SNAPSHOT)
+                for statement in build():
+                    result = await conn.execute(statement)
+                    row_sets.append([tuple(row) for row in result.all()])
+            return shape(*row_sets)
+        except Exception as exc:
+            LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+            return None
 
     async def _write(self, build: Callable[..., Executable], *args: Any, what: str) -> bool:
         """
@@ -216,6 +322,78 @@ class SyncCallLog:
         for _ in updates:
             LEDGER.record_written()
         return len(updates)
+
+    # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
+
+    def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
+        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
+        server = reads.canonical_name(llm_server, what="llm_server")
+        return self._read(
+            lambda: [reads.attempts_per_call()],
+            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
+            what="attempts per call",
+        )
+
+    def bypass_by_entry_point(self) -> reads.Bypass | None:
+        return self._read(
+            lambda: [reads.bypass_by_entry_point()], reads.shape_bypass, what="bypass count"
+        )
+
+    def true_cost_per_run(self) -> dict[uuid.UUID, reads.RunCost] | None:
+        return self._read(
+            reads.true_cost_per_run, reads.shape_true_cost, what="true cost per run"
+        )
+
+    def joint_refusal(
+        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
+    ) -> reads.JointRefusal | None:
+        """Raises ``ValueError`` on a malformed candidate set, before any query."""
+        named = reads.validate_candidate_sets(candidate_sets)
+        return self._read(
+            lambda: [reads.joint_refusal()],
+            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
+            what="joint refusal",
+        )
+
+    def provider_variance(self) -> reads.ProviderVariance | None:
+        return self._read(
+            lambda: [reads.provider_variance()],
+            reads.shape_provider_variance,
+            what="provider variance",
+        )
+
+    def generation_id_agreement(self) -> reads.IdAgreement | None:
+        return self._read(
+            lambda: [reads.generation_id_agreement()],
+            reads.shape_generation_id_agreement,
+            what="generation-id agreement",
+        )
+
+    def identity_floor(self) -> reads.IdentityFloor | None:
+        return self._read(
+            lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
+        )
+
+    def _read(
+        self,
+        build: Callable[[], Sequence[Executable]],
+        shape: Callable[..., T],
+        *,
+        what: str,
+    ) -> T | None:
+        """See :meth:`AsyncCallLog._read`."""
+        if not engine_module.is_enabled():
+            return None
+        try:
+            row_sets = []
+            with engine_module.get_sync_engine().connect() as conn:
+                conn.execution_options(**ONE_SNAPSHOT)
+                for statement in build():
+                    row_sets.append([tuple(row) for row in conn.execute(statement).all()])
+            return shape(*row_sets)
+        except Exception as exc:
+            LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+            return None
 
     def _write(self, build: Callable[..., Executable], *args: Any, what: str) -> bool:
         """See :meth:`AsyncCallLog._write` for why this takes a builder."""
