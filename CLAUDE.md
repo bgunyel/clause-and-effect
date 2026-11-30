@@ -102,7 +102,11 @@ the repositories' `finish_run` and the enrichment sweep do not exist yet, so
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so
-a sync caller cannot borrow the async pool. Only one is ever built per process.
+a sync caller cannot borrow the async pool. Only one is ever built per process,
+with one accepted exception: the socket patch writes through the engine that
+matches the client it intercepts, so a process sending through both an
+`httpx.AsyncClient` and an `httpx.Client` builds both
+(`src/db/capture/socket_patch.py` says why).
 
 **The sufficiency judge** is a three-stage protocol, each stage structurally
 blinded to what would let it rationalize: A sees question + gold answer (never

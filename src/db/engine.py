@@ -9,7 +9,10 @@ The judge path is ``async`` (every probe is a single ``asyncio.run(main())``)
 and gets asyncpg; the product path is synchronous (``generator.py:83,99``,
 ``ComplianceAgent.ask()``) and gets psycopg. **Only one of them is ever built in
 a given process**, because both are built lazily and no entry point today mixes
-the two.
+the two. One exception is accepted rather than guarded: the socket patch writes
+through the engine that matches the client it intercepts, so a process that
+sends through both an ``httpx.AsyncClient`` and an ``httpx.Client`` builds both.
+:mod:`src.db.capture.socket_patch` says why that is accepted.
 
 The alternative — one engine on a dedicated background loop, with synchronous
 callers blocking on ``run_coroutine_threadsafe`` — was considered and not taken.

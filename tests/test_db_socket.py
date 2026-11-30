@@ -976,6 +976,77 @@ def test_a_bare_request_opens_the_run_before_its_row_and_only_once(opened, clien
     assert RUN.written is True
 
 
+def test_two_threads_racing_for_the_first_run_share_one_run(rows, opened, monkeypatch):
+    """
+    rev-agent-432's round-4 fixture: two sync clients on two threads, released
+    together, each sending a bare request while the run row takes 50 ms to
+    build — the git subprocess's stand-in. One run is built, both attempts name
+    it, and it is the run that was opened. Both threads may open it: `written`
+    is checked without a lock by design, and the second insert is
+    `ON CONFLICT DO NOTHING` (`RunRegistry`), so what is asserted is the set.
+    """
+    import threading
+    import time
+
+    built = []
+
+    def slow_build():
+        time.sleep(0.05)
+        run = LlmRun(
+            run_id=uuid.uuid4(), entry_point="probe.py", commit_sha="c6cf492",
+            git_dirty_paths=[], started_at=WHEN, hostname="workstation",
+        )
+        built.append(run.run_id)
+        return run
+
+    monkeypatch.setattr(context_module, "_build_run_row", slow_build)
+    transport = Transport(ok)
+    start = threading.Barrier(2)
+
+    def send():
+        start.wait()
+        post_sync(transport)
+
+    threads = [threading.Thread(target=send) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(built) == 1
+    assert [r.run_id for r in rows] == built * 2
+    assert {e[1] for e in opened if e[0] == "run"} == {built[0]}
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_each_client_writes_through_its_own_repository(rows, monkeypatch, client):
+    """
+    The writer follows the client (module docstring): an `AsyncClient` writes
+    through `AsyncCallLog`, a `Client` through `SyncCallLog`. Which is why a
+    process sending through both builds both engines (`engine.py`, CLAUDE.md).
+    """
+    flavours = []
+
+    async def record_async(self, attempt):
+        flavours.append("async")
+        return True
+
+    def record_sync(self, attempt):
+        flavours.append("sync")
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    transport = Transport(ok)
+
+    if client == "async":
+        asyncio.run(post_async(transport))
+    else:
+        post_sync(transport)
+
+    assert flavours == [client]
+
+
 def test_an_attempt_inside_a_call_opens_the_run_too(opened):
     """The recorder opens the run only after the call ends; its attempts come first."""
     with call_context(a_call()):
@@ -1257,7 +1328,9 @@ def test_the_sync_client_catches_a_base_exception_too(rows):
         post_sync(Transport(answer))
 
     assert raised.value is interrupt
-    assert rows[0].error_type.endswith("Interrupt")
+    assert rows[0].error_type == (
+        f"{__name__}.test_the_sync_client_catches_a_base_exception_too.<locals>.Interrupt"
+    )
     assert rows[0].http_status is None
 
 

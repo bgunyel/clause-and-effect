@@ -279,6 +279,40 @@ def test_the_run_row_is_built_once_per_process(fake_run):
     assert context_module.RUN.row() is first
 
 
+def test_a_run_being_built_does_not_hold_up_the_counters(monkeypatch):
+    """
+    The build runs git; the counters are counted from every thread a sync
+    client runs on. A count made while a build is in progress returns at once.
+    """
+    import threading
+
+    building = threading.Event()
+    release = threading.Event()
+
+    def blocked_build():
+        building.set()
+        release.wait(5)
+        return LlmRun(
+            run_id=RUN_ID, entry_point="probe.py", commit_sha="c6cf492",
+            git_dirty_paths=[], started_at=WHEN, hostname="workstation",
+        )
+
+    monkeypatch.setattr(context_module, "_build_run_row", blocked_build)
+    builder = threading.Thread(target=context_module.RUN.row)
+    builder.start()
+    building.wait(5)
+    counter = threading.Thread(target=context_module.RUN.count_unmatched)
+    counter.start()
+    counter.join(1)
+    counted = not counter.is_alive()
+    release.set()
+    builder.join()
+    counter.join()
+
+    assert counted is True
+    assert context_module.RUN.seam_unmatched == 1
+
+
 def test_the_entry_point_is_a_name_and_not_a_path(monkeypatch):
     monkeypatch.setattr(context_module.sys, "argv", ["/home/x/scripts/probe_a2_panel.py"])
 

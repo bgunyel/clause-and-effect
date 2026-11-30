@@ -199,11 +199,25 @@ class RunRegistry:
     ``seq`` of an attempt outside any call: its order among this run's
     unattributed attempts, the only order the socket can give a request it
     cannot attribute.
+
+    **Building the row does take a lock, and not that one.** Since #432 the
+    socket asks for the row from whatever thread a sync ``httpx.Client`` runs
+    on, and two threads that both found no row would each build one, each with
+    its own ``uuid4``: two ``run_id`` on the attempts, and one run opened (the
+    first to insert wins). Measured by rev-agent-432 on #432's pull request:
+    two threads behind a barrier and a 50 ms build gave two ``run_id``, 5 runs
+    of 5. So :meth:`row` takes ``_build_lock`` on every call and checks under
+    it, with no unlocked fast path, for the reason :mod:`src.db.engine` gives
+    for its own lazy builds: a double-checked lock makes each check redundant
+    alone and so untestable alone. It is a lock of its own because the build
+    runs git, and holding the counters' lock across a subprocess would stall
+    every count in the process behind it.
     """
 
     def __init__(self) -> None:
         self._row = None
         self.written = False
+        self._build_lock = threading.Lock()
         self._lock = threading.Lock()
         self.seam_matched = 0
         self.seam_unmatched = 0
@@ -227,14 +241,16 @@ class RunRegistry:
             self.seam_unmatched += 1
 
     def row(self):
-        """The ``LlmRun`` for this process, built on first ask."""
-        if self._row is None:
-            self._row = _build_run_row()
-        return self._row
+        """The ``LlmRun`` for this process, built once, on first ask, by one thread."""
+        with self._build_lock:
+            if self._row is None:
+                self._row = _build_run_row()
+            return self._row
 
     def reset(self) -> None:
         """Forget the run. For tests, and for a process starting a second run."""
-        self._row = None
+        with self._build_lock:
+            self._row = None
         self.written = False
         with self._lock:
             self.seam_matched = 0
