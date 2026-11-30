@@ -132,3 +132,165 @@ def content_of(raw: Any) -> str | None:
     if content is None:
         return None
     return str(content)
+
+# --------------------------------------------------------------------------
+# The wire: what the socket reads off a raw HTTP exchange (#432)
+# --------------------------------------------------------------------------
+#
+# The readers above take a LangChain message, which has already lost the served
+# provider. The ones below take the **wire**: a header mapping, or an OpenRouter
+# completion body parsed from JSON. Same idiom, same rule: `.get` behind an
+# `isinstance`, ``None`` for anything absent or misshapen, and never a raise,
+# because the socket calls them on a judged call's path.
+#
+# Every field name is read off the committed bodies under
+# `docs/eval-reports/2026-09-05-openrouter-body-observations/`, not off
+# OpenRouter's documentation.
+
+# The permaslug's key in `llm_attempt.endpoints` when it is hoisted — the
+# entries' own key, kept as the sibling's name (#20). Stated here, where the
+# socket writes it, and imported by the pin read that reads it back.
+HOISTED_PERMASLUG = "model"
+
+# Which reading of the served provider wins, as a documented constant rather
+# than per-row data (#14): the pool's `selected` entry, then the body's
+# top-level `provider`. `served_provider_source` records which of the two were
+# present and whether they agreed, so which one was written is derivable.
+SERVED_PROVIDER_PRECEDENCE = ("endpoints.available[selected].provider", "provider")
+
+
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _int(value: Any) -> int | None:
+    # `bool` is an `int` subclass; a JSON `true` is not a count.
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _number(value: Any) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def generation_id_from_headers(headers: dict[str, str]) -> str | None:
+    """
+    The ``x-generation-id`` response header, if the response carried one.
+
+    **Written always, not only when the body has none** (#23): a 400 carries it
+    and no body id, a 401 carries neither. Matched case-insensitively, because
+    a header name is, and the caller may not have normalised the mapping.
+    """
+    if not isinstance(headers, dict):
+        return None
+    for name, value in headers.items():
+        if isinstance(name, str) and name.lower() == "x-generation-id":
+            return _str(value)
+    return None
+
+
+def _metadata(body: Any) -> dict:
+    """``openrouter_metadata``, present only when the request carried the header."""
+    return _dict(_dict(body).get("openrouter_metadata"))
+
+
+def _first_choice(body: Any) -> dict:
+    choices = _dict(body).get("choices")
+    return _dict(choices[0]) if isinstance(choices, list) and choices else {}
+
+
+def _usage(body: Any) -> dict:
+    return _dict(_dict(body).get("usage"))
+
+
+def generation_id_of_body(body: Any) -> str | None:
+    """The body's ``id`` — the one that resolves at ``/api/v1/generation``."""
+    return _str(_dict(body).get("id"))
+
+
+def provider_of_body(body: Any) -> str | None:
+    """The body's top-level ``provider``, exactly as spelled."""
+    return _str(_dict(body).get("provider"))
+
+
+def model_of_body(body: Any) -> str | None:
+    """The body's ``model`` — the wire id, `llm_attempt.model_alias`."""
+    return _str(_dict(body).get("model"))
+
+
+def system_fingerprint_of_body(body: Any) -> str | None:
+    return _str(_dict(body).get("system_fingerprint"))
+
+
+def finish_reason_of_body(body: Any) -> str | None:
+    return _str(_first_choice(body).get("finish_reason"))
+
+
+def native_finish_reason_of_body(body: Any) -> str | None:
+    """``choices[0].native_finish_reason``, with or without the header (#24)."""
+    return _str(_first_choice(body).get("native_finish_reason"))
+
+
+def cost_of_body(body: Any) -> int | float | None:
+    """``usage.cost`` as the provider reported it. The repository makes it exact."""
+    return _number(_usage(body).get("cost"))
+
+
+def prompt_tokens_of_body(body: Any) -> int | None:
+    return _int(_usage(body).get("prompt_tokens"))
+
+
+def completion_tokens_of_body(body: Any) -> int | None:
+    return _int(_usage(body).get("completion_tokens"))
+
+
+def reasoning_tokens_of_body(body: Any) -> int | None:
+    """``usage.completion_tokens_details.reasoning_tokens``; a 0 stays a 0."""
+    details = _dict(_usage(body).get("completion_tokens_details"))
+    return _int(details.get("reasoning_tokens"))
+
+
+def openrouter_attempt_of_body(body: Any) -> int | None:
+    """``openrouter_metadata.attempt`` — OpenRouter's counter, never our ``seq``."""
+    return _int(_metadata(body).get("attempt"))
+
+
+def generation_time_of_body(body: Any) -> int | float | None:
+    """``openrouter_metadata.generation_time``, in milliseconds, verbatim."""
+    return _number(_metadata(body).get("generation_time"))
+
+
+def endpoints_of_body(body: Any) -> dict | None:
+    """``openrouter_metadata.endpoints``, raw. ``None`` when the header was off."""
+    endpoints = _metadata(body).get("endpoints")
+    return endpoints if isinstance(endpoints, dict) else None
+
+
+def selected_providers(endpoints: Any) -> list[str]:
+    """
+    The distinct ``provider`` of every ``available`` entry marked ``selected``.
+
+    A list and not a string because the wire does not promise exactly one: all
+    three header dumps carry one (#20), and the caller decides what more than
+    one means. Order of first appearance.
+    """
+    available = _dict(endpoints).get("available")
+    if not isinstance(available, list):
+        return []
+    found: list[str] = []
+    for entry in available:
+        entry = _dict(entry)
+        provider = _str(entry.get("provider"))
+        if entry.get("selected") is True and provider is not None and provider not in found:
+            found.append(provider)
+    return found
+
+
+def requested_slug_of_body(body: Any) -> str | None:
+    """The **request** body's ``model`` — the slug ``ai_common`` resolved to (#387)."""
+    return _str(_dict(body).get("model"))

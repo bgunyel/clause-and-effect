@@ -74,9 +74,14 @@ def a_call(**overrides) -> LlmCall:
 
 
 def an_attempt(**overrides) -> LlmAttempt:
+    # Every NOT NULL column without a default, so the insert tests compile a
+    # row the schema would accept: `run_id` and `metadata_header` were missing
+    # until #432, which made a complete attempt indistinguishable from one the
+    # database refuses.
     fields = dict(
-        attempt_id=ATTEMPT_ID, call_id=CALL_ID, seq=1, llm_server="openrouter",
-        started_at=WHEN, request_seconds=11.9,
+        attempt_id=ATTEMPT_ID, call_id=CALL_ID, run_id=RUN_ID, seq=1,
+        llm_server="openrouter", started_at=WHEN, request_seconds=11.9,
+        metadata_header="injected",
     )
     return LlmAttempt(**{**fields, **overrides})
 
@@ -253,7 +258,10 @@ def test_unset_columns_are_omitted_so_the_server_defaults_apply():
 
 
 def test_a_run_insert_does_nothing_when_the_run_is_already_open():
-    """Lazily created by the first call that needs it; every later call conflicts."""
+    """
+    Lazily created by the first call or attempt row that needs it; every later
+    open conflicts.
+    """
     compiled = sql(statements.insert_run(a_run()))
 
     assert "INSERT INTO llm_run" in compiled
@@ -378,6 +386,27 @@ def test_a_call_without_an_id_is_refused_rather_than_defaulted():
 
     with pytest.raises(ValueError, match="attempt_id"):
         statements.insert_attempt(an_attempt(attempt_id=None))
+
+
+def test_an_attempt_without_a_run_id_is_refused_before_the_database_sees_it():
+    """
+    `llm_attempt.run_id` is NOT NULL with no default and `values_of` drops a
+    `None`, so without this refusal a writer that forgot it compiles and is
+    refused only by the database — and the attempt, perhaps billed, is lost.
+    """
+    with pytest.raises(ValueError, match="run_id"):
+        statements.insert_attempt(an_attempt(run_id=None))
+
+
+def test_a_complete_attempt_names_every_column_the_schema_requires():
+    """Read as the insert's column list, not as substrings: `seq` is in `request_seconds`."""
+    compiled = sql(statements.insert_attempt(an_attempt()))
+    columns = compiled.split("INSERT INTO llm_attempt (", 1)[1].split(")", 1)[0].split(", ")
+
+    assert columns == [
+        "attempt_id", "call_id", "run_id", "seq", "llm_server", "started_at",
+        "metadata_header", "request_seconds",
+    ]
 
 
 def test_an_attempt_without_a_call_id_is_allowed():

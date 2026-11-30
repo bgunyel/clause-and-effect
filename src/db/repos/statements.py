@@ -112,10 +112,14 @@ def values_of(row: Base) -> dict[Any, Any]:
 
 def _require_id(value: uuid.UUID | None, name: str) -> uuid.UUID:
     """
-    Refuse to build a statement whose primary key the caller left to the column
-    default.
+    Refuse to build a statement missing an id the caller must supply.
 
-    The columns carry ``default=uuid.uuid4``, so an insert without an id would
+    Two cases, one rule. A **primary key** left to the column default would be
+    generated and never learned by the caller. A **required reference** with no
+    default — ``llm_attempt.run_id`` (#432) — would be dropped by
+    :func:`values_of` as unset and refused only by the database.
+
+    The key columns carry ``default=uuid.uuid4``, so an insert without an id would
     succeed and generate one — and the caller would never learn it. That is
     fatal for this schema rather than untidy: ``call_id`` travels in a
     contextvar to the socket, which writes attempt rows referencing it *before*
@@ -135,12 +139,13 @@ def insert_run(run: LlmRun) -> PostgresInsert:
     """
     Insert a run, or do nothing if it is already there.
 
-    Design §Schema: created lazily by the first call that needs one, so no entry
-    point has to remember to open a run. Every call after the first then hits
+    Design §Schema: created lazily by the first write that needs one — a call
+    row's, or since #432 an attempt row's — so no entry point has to remember
+    to open a run. Every open after the first then hits
     the conflict, which is why this is ``DO NOTHING`` and not ``DO UPDATE`` —
     the row's later columns (``finished_at``) belong to :func:`finish_run`, and
     an upsert here would overwrite a finished run's own timestamps with the
-    values the first call happened to carry.
+    values the first writer happened to carry.
     """
     _require_id(run.run_id, "run_id")
     return insert(LlmRun.__table__).values(values_of(run)).on_conflict_do_nothing(
@@ -176,8 +181,14 @@ def insert_attempt(attempt: LlmAttempt) -> PostgresInsert:
 
     ``call_id`` is deliberately not required: a null one means a request made
     outside any wrapper, which is how trap 8 reports itself instead of hiding.
+    ``run_id`` **is** required, though it is no primary key: it is ``NOT NULL``
+    with no default, and ``values_of`` drops a ``None``, so a writer that forgot
+    it would compile and be refused only by the database — the row lost, with
+    what may be a billed cost on it. Refused here it is the same counted miss,
+    found by a test instead of a run (#432).
     """
     _require_id(attempt.attempt_id, "attempt_id")
+    _require_id(attempt.run_id, "run_id")
     return insert(LlmAttempt.__table__).values(values_of(attempt))
 
 

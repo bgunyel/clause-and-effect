@@ -1,0 +1,1427 @@
+"""
+Wire tests for the socket patch (#432): a real ``httpx`` client, the patch
+installed over it, and an ``httpx.MockTransport`` replaying committed OpenRouter
+bodies.
+
+**The seam is the wire, and only the wire.** Every test sends a request through
+``httpx.Client`` / ``httpx.AsyncClient`` exactly as the ``openrouter`` SDK does,
+and reads what came out at the two far ends: the request the transport received,
+and the rows that reached the repository boundary. The repository's
+``record_attempt`` is replaced by a list, which is the only thing the patch is
+allowed to reach. Nothing here touches a database or OpenRouter.
+
+**Expected values are literals taken from the captured bodies**, under
+``docs/eval-reports/2026-09-05-openrouter-body-observations/``. The files are
+*replayed* by the transport; the expectations are transcribed from them by hand,
+never computed from them, so a reader that moved would disagree with a literal
+rather than with itself.
+
+**Install is undone by ``monkeypatch``, not by the patch.** The installer never
+uninstalls (the seam's lifecycle owns that asymmetry), so each test pins the two
+``send`` attributes with ``monkeypatch.setattr`` before installing and the
+fixture's teardown restores the originals.
+"""
+import asyncio
+import json
+import uuid
+from contextlib import nullcontext as _nothing
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from types import SimpleNamespace
+
+from src.db import engine as engine_module
+from src.db.capture import context as context_module
+from src.db.capture import socket_patch
+from src.db.capture.context import CallContext, call_context, reset_run, RUN
+from src.db.models import LlmRun
+from src.db.repos import call_log, reset_ledger, LEDGER
+
+OBSERVATIONS = (
+    Path(__file__).resolve().parents[1]
+    / "docs" / "eval-reports" / "2026-09-05-openrouter-body-observations"
+)
+COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions"
+RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
+CALL_ID = uuid.UUID("55555555-5555-4555-8555-555555555555")
+WHEN = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+# `hdr-1`'s pool, transcribed: 23 entries, every `model` the same permaslug,
+# `Baidu` the one `selected`, `BaseTen` twice. Order as on the wire.
+HDR_1_POOL = [
+    "Baidu", "Relace", "AkashML", "DeepInfra", "StreamLake", "Makora", "Wafer",
+    "Morph", "Together", "Parasail", "Venice", "NextBit", "AtlasCloud",
+    "Cloudflare", "OpenInference", "Sail Research", "DigitalOcean", "Reka",
+    "BaseTen", "BaseTen", "Inceptron", "Fireworks", "Phala",
+]
+
+
+def observed(name: str) -> dict:
+    """One committed run's single wire exchange."""
+    return json.loads((OBSERVATIONS / f"{name}.json").read_text())["wire"][0]
+
+
+def replay(wire: dict, *, status: int | None = None, body: object = None) -> httpx.Response:
+    """
+    A response as the transport returns it.
+
+    The captured ``content-encoding: gzip`` and ``transfer-encoding`` are dropped:
+    the body is replayed decoded, and leaving the header would make httpx try to
+    gunzip plain JSON.
+    """
+    headers = {
+        k: v for k, v in wire["response_headers"].items()
+        if k not in ("content-encoding", "transfer-encoding", "content-length")
+    }
+    payload = wire["response_body"] if body is None else body
+    return httpx.Response(
+        wire["status"] if status is None else status,
+        headers=headers,
+        content=json.dumps(payload).encode(),
+    )
+
+
+def request_body(wire: dict) -> bytes:
+    return json.dumps(wire["request_body"]).encode()
+
+
+class Transport:
+    """A MockTransport that records what it was sent and answers from a function."""
+
+    def __init__(self, answer):
+        self.seen: list[httpx.Request] = []
+        self._answer = answer
+
+    def handler(self, request: httpx.Request):
+        self.seen.append(request)
+        return self._answer(request)
+
+    def sync(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handler)
+
+    def async_(self) -> httpx.MockTransport:
+        async def handler(request):
+            self.seen.append(request)
+            answer = self._answer(request)
+            if asyncio.iscoroutine(answer):
+                answer = await answer
+            return answer
+        return httpx.MockTransport(handler)
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    reset_run()
+    reset_ledger()
+    yield
+    reset_run()
+    reset_ledger()
+
+
+@pytest.fixture
+def rows(monkeypatch):
+    """
+    Enable the log, install the patch, fix the run, and collect attempts at the
+    repository.
+
+    Both repository flavours are replaced, because the async client writes
+    through ``AsyncCallLog`` and the sync client through ``SyncCallLog``, and a
+    test of one would leave the other covered by nothing. ``record_run`` is
+    replaced too, because the writers open the run; :func:`opened` records it.
+
+    **The log is enabled by the gate's own inputs**, not by replacing
+    ``is_enabled``: ``_under_pytest`` is made false and ``DB_URL`` an
+    unroutable literal, so the real gate is what the socket asks, and a write
+    that escaped the fakes would fail rather than reach the ``.env`` database.
+    """
+    collected = []
+
+    async def record_async(self, attempt):
+        collected.append(attempt)
+        return True
+
+    def record_sync(self, attempt):
+        collected.append(attempt)
+        return True
+
+    async def open_async(self, run):
+        return True
+
+    def open_sync(self, run):
+        return True
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
+    monkeypatch.setattr(
+        context_module, "_build_run_row",
+        lambda: LlmRun(
+            run_id=RUN_ID, entry_point="probe.py", commit_sha="c6cf492",
+            git_dirty_paths=[], started_at=WHEN, hostname="workstation",
+        ),
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "send", httpx.AsyncClient.send)
+    monkeypatch.setattr(httpx.Client, "send", httpx.Client.send)
+    socket_patch.install()
+    return collected
+
+
+@pytest.fixture
+def opened(rows, monkeypatch):
+    """
+    Every write the socket makes, in order: ``("run", run_id)`` for an open and
+    ``("attempt", seq)`` for a row. Layered over :func:`rows`.
+    """
+    events = []
+
+    async def open_async(self, run):
+        events.append(("run", run.run_id))
+        return True
+
+    def open_sync(self, run):
+        events.append(("run", run.run_id))
+        return True
+
+    async def record_async(self, attempt):
+        events.append(("attempt", attempt.seq))
+        rows.append(attempt)
+        return True
+
+    def record_sync(self, attempt):
+        events.append(("attempt", attempt.seq))
+        rows.append(attempt)
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    return events
+
+
+def a_call() -> CallContext:
+    return CallContext(run_id=RUN_ID, call_id=CALL_ID, stage="A2", case_id="art7_case4")
+
+
+async def post_async(transport, *, url=COMPLETIONS, headers=None, content=b"{}", **kwargs):
+    async with httpx.AsyncClient(transport=transport.async_()) as client:
+        return await client.post(url, headers=headers or {}, content=content, **kwargs)
+
+
+def post_sync(transport, *, url=COMPLETIONS, headers=None, content=b"{}"):
+    with httpx.Client(transport=transport.sync()) as client:
+        return client.post(url, headers=headers or {}, content=content)
+
+
+# --------------------------------------------------------------------------
+# One matched 200
+# --------------------------------------------------------------------------
+
+
+def test_one_matched_200_writes_one_row_of_literals(rows):
+    wire = observed("hdr-1")
+    transport = Transport(lambda r: replay(wire))
+
+    with call_context(a_call()):
+        asyncio.run(post_async(
+            transport, headers={"X-OpenRouter-Metadata": "enabled"}, content=request_body(wire)
+        ))
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.call_id == CALL_ID
+    assert row.run_id == RUN_ID
+    assert row.seq == 1
+    assert row.llm_server == "openrouter"
+    assert row.http_status == 200
+    assert row.error_type is None
+    assert row.generation_id == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert row.served_provider == "Baidu"
+    assert row.served_provider_source == "both_agree"
+    assert row.served_provider_alt is None
+    assert row.model_alias == "deepseek/deepseek-v4-flash-0731"
+    assert row.requested_slug == "deepseek/deepseek-v4-flash-0731"
+    assert row.system_fingerprint is None
+    assert row.openrouter_attempt == 1
+    assert row.generation_time == 787
+    assert row.finish_reason == "tool_calls"
+    assert row.native_finish_reason == "tool_calls"
+    assert row.cost == 1.0705716e-05
+    assert row.prompt_tokens == 375
+    assert row.completion_tokens == 22
+    assert row.reasoning_tokens == 0
+    assert row.metadata_header == "caller_enabled"
+    assert row.endpoints == {
+        "total": 30,
+        "model": "deepseek/deepseek-v4-flash-20260731",
+        "available": [{"provider": p, "selected": i == 0} for i, p in enumerate(HDR_1_POOL)],
+    }
+    assert row.request_seconds >= 0
+    assert row.started_at.tzinfo is not None
+
+
+def test_an_odd_spelling_of_the_provider_round_trips_unchanged(rows):
+    """Resolved is not tidied: no strip, no case-fold, no mapping (#14, trap 9)."""
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    odd = "  bAIDU (fp8) "
+    body["provider"] = odd
+    body["openrouter_metadata"]["endpoints"]["available"][0]["provider"] = odd
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    assert rows[0].served_provider == "  bAIDU (fp8) "
+    assert rows[0].served_provider_source == "both_agree"
+
+
+def test_a_pool_and_a_body_that_disagree_keep_the_losing_reading(rows):
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["provider"] = "baidu"
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    assert rows[0].served_provider == "Baidu"
+    assert rows[0].served_provider_source == "both_differ"
+    assert rows[0].served_provider_alt == "baidu"
+
+
+def test_a_headerless_body_is_read_from_the_body_alone(rows):
+    """`base-1` sent no metadata header: no pool, so `body_only` and no endpoints."""
+    wire = observed("base-1")
+    transport = Transport(lambda r: replay(wire))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    row = rows[0]
+    assert row.served_provider == "Baidu"
+    assert row.served_provider_source == "body_only"
+    assert row.endpoints is None
+    assert row.openrouter_attempt is None
+    assert row.generation_time is None
+    assert row.native_finish_reason == "tool_calls"
+
+
+def test_a_pool_whose_permaslug_varies_is_stored_per_entry(rows, caplog):
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["endpoints"]["available"][1]["model"] = "deepseek/other"
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    endpoints = rows[0].endpoints
+    assert "model" not in endpoints
+    assert endpoints["available"][0] == {
+        "provider": "Baidu", "model": "deepseek/deepseek-v4-flash-20260731", "selected": True,
+    }
+    assert endpoints["available"][1]["model"] == "deepseek/other"
+    assert "disagree on the permaslug" in caplog.text
+
+
+# --------------------------------------------------------------------------
+# Error statuses: which id survives (#23)
+# --------------------------------------------------------------------------
+
+
+def errors(label: str) -> dict:
+    found = [e for e in json.loads((OBSERVATIONS / "errors.json").read_text()) if e["label"] == label]
+    assert len(found) == 1
+    return found[0]
+
+
+def an_error_response(label: str) -> httpx.Response:
+    """
+    `errors.json` records which headers came back but not their values, apart
+    from `x-generation-id`. The id is replayed; the rest are not needed.
+    """
+    error = errors(label)
+    headers = {"content-type": "application/json"}
+    if error["x-generation-id"] is not None:
+        headers["x-generation-id"] = error["x-generation-id"]
+    return httpx.Response(error["status"], headers=headers, content=json.dumps(error["body"]).encode())
+
+
+def test_a_400_carries_the_header_id_and_no_body_id(rows):
+    transport = Transport(lambda r: an_error_response("bad-model+hdr"))
+
+    asyncio.run(post_async(transport))
+
+    row = rows[0]
+    assert row.http_status == 400
+    assert row.generation_id is None
+    assert row.generation_id_header == "gen-1788604093-2ua4hr06dQ9bYlLj1r8Z"
+    assert row.error_type is None
+
+
+def test_a_401_carries_neither_id(rows):
+    transport = Transport(lambda r: an_error_response("auth-fail+hdr"))
+
+    asyncio.run(post_async(transport))
+
+    row = rows[0]
+    assert row.http_status == 401
+    assert row.generation_id is None
+    assert row.generation_id_header is None
+
+
+# --------------------------------------------------------------------------
+# The header condition (#34)
+# --------------------------------------------------------------------------
+
+
+def ok(request):
+    return replay(observed("hdr-1"))
+
+
+@pytest.mark.parametrize(
+    "sent, on_the_wire, state",
+    [
+        ({}, {"x-openrouter-metadata": "enabled"}, "injected"),
+        ({"X-OpenRouter-Metadata": "enabled"}, {"x-openrouter-metadata": "enabled"}, "caller_enabled"),
+        ({"X-OpenRouter-Metadata": "disabled"}, {"x-openrouter-metadata": "disabled"}, "caller_other"),
+        (
+            {"X-OpenRouter-Experimental-Metadata": "enabled"},
+            {"x-openrouter-experimental-metadata": "enabled"},
+            "caller_enabled",
+        ),
+        (
+            {"X-OpenRouter-Experimental-Metadata": "disabled"},
+            {"x-openrouter-experimental-metadata": "disabled"},
+            "caller_other",
+        ),
+        (
+            {"X-OpenRouter-Metadata": "enabled", "X-OpenRouter-Experimental-Metadata": "disabled"},
+            {"x-openrouter-metadata": "enabled", "x-openrouter-experimental-metadata": "disabled"},
+            "caller_other",
+        ),
+        (
+            {"X-OpenRouter-Metadata": "enabled", "X-OpenRouter-Experimental-Metadata": "enabled"},
+            {"x-openrouter-metadata": "enabled", "x-openrouter-experimental-metadata": "enabled"},
+            "caller_enabled",
+        ),
+    ],
+)
+def test_the_header_is_added_only_when_absent_and_recorded_as_sent(rows, sent, on_the_wire, state):
+    transport = Transport(ok)
+
+    asyncio.run(post_async(transport, headers=sent))
+
+    sent_metadata = {
+        k: v for k, v in transport.seen[0].headers.items() if "openrouter" in k
+    }
+    assert sent_metadata == on_the_wire
+    assert rows[0].metadata_header == state
+
+
+def test_a_retry_of_the_same_request_object_is_still_injected(rows):
+    """
+    The `openrouter` SDK retries by sending the *same* `Request` again, so the
+    second attempt finds the header the first one added. It is still ours.
+    """
+    transport = Transport(ok)
+
+    async def twice():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            request = client.build_request("POST", COMPLETIONS, content=b"{}")
+            await client.send(request)
+            await client.send(request)
+
+    asyncio.run(twice())
+
+    assert [r.metadata_header for r in rows] == ["injected", "injected"]
+    assert [r.headers.get_list("x-openrouter-metadata") for r in transport.seen] == [
+        ["enabled"], ["enabled"],
+    ]
+
+
+def test_the_sync_client_records_a_retry_as_injected_too(rows):
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        client.send(request)
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["injected", "injected"]
+
+
+def test_a_caller_header_on_a_retried_request_stays_the_callers(rows):
+    """The mark is set only when the patch adds the header; a caller's never acquires it."""
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request(
+            "POST", COMPLETIONS, content=b"{}", headers={"X-OpenRouter-Metadata": "enabled"},
+        )
+        client.send(request)
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["caller_enabled", "caller_enabled"]
+
+
+def test_a_captured_request_the_mutation_predicate_refuses_is_absent(rows, monkeypatch):
+    """The one way to reach `absent`: capture and mutation diverged."""
+    monkeypatch.setattr(socket_patch, "mutate", lambda llm_server: False)
+    transport = Transport(ok)
+
+    asyncio.run(post_async(transport))
+
+    assert "x-openrouter-metadata" not in transport.seen[0].headers
+    assert rows[0].metadata_header == "absent"
+
+
+# --------------------------------------------------------------------------
+# What is not captured
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://openrouter.ai.evil.com/api/v1/chat/completions",
+        "https://openrouter.ai/api/v1/generation?id=gen-1",
+        "https://api.groq.com/openai/v1/chat/completions",
+    ],
+)
+def test_an_unmatched_request_passes_through_byte_identical(rows, url):
+    """
+    Every raw header, in order and in its own case, plus the URL and the body:
+    what the transport received is what the caller built, byte for byte.
+    """
+    transport = Transport(lambda r: httpx.Response(200, content=b'{"provider": "Baidu"}'))
+
+    async def run():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            request = client.build_request(
+                "POST", url, headers={"Authorization": "Bearer k", "X-Title": "t"},
+                content=b'{"a": 1}',
+            )
+            built = (list(request.headers.raw), bytes(request.url.raw_path), request.content)
+            return built, await client.send(request)
+
+    built, response = asyncio.run(run())
+
+    seen = transport.seen[0]
+    assert (list(seen.headers.raw), bytes(seen.url.raw_path), seen.content) == built
+    assert (b"X-Title", b"t") in built[0]
+    assert str(seen.url) == url
+    assert response.content == b'{"provider": "Baidu"}'
+    assert rows == []
+    assert RUN.seam_unmatched == 1
+    assert RUN.seam_matched == 0
+
+
+class _Streamed(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """
+    A body both clients receive as a stream. `httpx.Response(content=...)` is
+    read on construction, so it cannot tell a caller's `stream=False` from a
+    forwarded `stream=True`; this can.
+    """
+
+    def __init__(self, content: bytes):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+    def __iter__(self):
+        yield self.content
+
+
+GROQ = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def test_an_unmatched_request_reaches_the_caller_read_as_it_asked(rows):
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    response = asyncio.run(post_async(transport, url=GROQ))
+
+    assert response.content == b"hello"
+    assert RUN.seam_unmatched == 1
+
+
+def test_the_sync_client_reads_an_unmatched_body_as_the_caller_asked(rows):
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    response = post_sync(transport, url=GROQ)
+
+    assert response.content == b"hello"
+    assert RUN.seam_unmatched == 1
+
+
+# --------------------------------------------------------------------------
+# The log's gate (step 0)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_disabled_log_leaves_every_request_as_the_caller_made_it(rows, monkeypatch, client):
+    """
+    No count, no header, no row, no run built — and the caller's `stream`
+    still honoured. `_under_pytest` back to true is the gate's own default here.
+    """
+    built = []
+    real_build = context_module._build_run_row
+    monkeypatch.setattr(
+        context_module, "_build_run_row", lambda: built.append(1) or real_build(),
+    )
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    if client == "async":
+        response = asyncio.run(post_async(transport))
+    else:
+        response = post_sync(transport)
+
+    assert response.content == b"hello"
+    assert "x-openrouter-metadata" not in transport.seen[0].headers
+    assert rows == []
+    assert built == []
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+    assert LEDGER.attempted == 0
+
+
+# --------------------------------------------------------------------------
+# A send that raises (#385)
+# --------------------------------------------------------------------------
+
+
+class _TimesOutMidBody(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """A body that yields one chunk and then times out, as a stalled read does."""
+
+    def __init__(self):
+        self.error = httpx.ReadTimeout("stalled mid-body")
+        self.closed = False
+
+    async def __aiter__(self):
+        yield b'{"id": '
+        raise self.error
+
+    def __iter__(self):
+        yield b'{"id": '
+        raise self.error
+
+    async def aclose(self):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
+
+
+def headers_then_timeout(stream):
+    def answer(request):
+        return httpx.Response(
+            200, headers={"x-generation-id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3"}, stream=stream,
+        )
+    return answer
+
+
+def test_a_read_timeout_mid_body_writes_the_header_id_and_re_raises_the_same_object(rows):
+    stream = _TimesOutMidBody()
+    transport = Transport(headers_then_timeout(stream))
+
+    with call_context(a_call()):
+        with pytest.raises(httpx.ReadTimeout) as raised:
+            asyncio.run(post_async(transport))
+
+    assert raised.value is stream.error
+    assert stream.closed is True
+    row = rows[0]
+    assert row.error_type == "httpx.ReadTimeout"
+    assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert row.http_status is None
+    assert row.generation_id is None
+    assert row.served_provider is None
+    assert row.cost is None
+    assert row.call_id == CALL_ID
+    assert row.metadata_header == "injected"
+
+
+def test_the_sync_client_writes_the_same_row_for_the_same_timeout(rows):
+    stream = _TimesOutMidBody()
+    transport = Transport(headers_then_timeout(stream))
+
+    with pytest.raises(httpx.ReadTimeout) as raised:
+        post_sync(transport)
+
+    assert raised.value is stream.error
+    assert stream.closed is True
+    assert rows[0].error_type == "httpx.ReadTimeout"
+    assert rows[0].generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+
+
+def test_a_cancellation_under_asyncio_timeout_still_surfaces_as_timeout_error(rows):
+    async def never(request):
+        await asyncio.sleep(10)
+
+    transport = Transport(never)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await post_async(transport)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert len(rows) == 1
+    assert rows[0].error_type == "asyncio.exceptions.CancelledError"
+    assert rows[0].generation_id_header is None
+    assert rows[0].http_status is None
+
+
+def test_a_deadline_during_the_request_waits_for_the_whole_write(rows, monkeypatch):
+    """
+    The trade's second case: the deadline fires while the request hangs, and
+    the socket writes the row — unbounded — before the `TimeoutError` reaches
+    the caller. A real clock, and only a lower bound on it, which load cannot
+    make fail.
+    """
+    import time
+
+    async def slow_write(self, attempt):
+        await asyncio.sleep(0.2)
+        rows.append(attempt)
+        return True
+
+    async def never(request):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", slow_write)
+    transport = Transport(never)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await post_async(transport)
+
+    began = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+    waited = time.monotonic() - began
+
+    assert len(rows) == 1
+    assert rows[0].error_type == "asyncio.exceptions.CancelledError"
+    assert waited >= 0.25
+
+
+def test_a_deadline_during_the_write_loses_the_row_and_the_answer(rows, monkeypatch):
+    """
+    The trade's first case: the request was answered, the deadline fires while
+    the row is being written, and the caller gets `TimeoutError` with the row
+    counted as lost.
+    """
+    async def stalled_write(self, attempt):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", stalled_write)
+    transport = Transport(ok)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await post_async(transport)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert len(transport.seen) == 1
+    assert rows == []
+    assert LEDGER.failures == {"CancelledError": 1}
+
+
+def test_a_second_interrupt_during_the_write_is_counted_and_propagates(rows, monkeypatch):
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted)
+    transport = Transport(ok)
+
+    with pytest.raises(Interrupt):
+        asyncio.run(post_async(transport))
+
+    assert LEDGER.failed == 1
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
+def test_an_interrupt_during_the_write_of_a_raised_send_carries_the_original(rows, monkeypatch):
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted)
+    stream = _TimesOutMidBody()
+    transport = Transport(headers_then_timeout(stream))
+
+    with pytest.raises(Interrupt) as raised:
+        asyncio.run(post_async(transport))
+
+    assert raised.value.__context__ is stream.error
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
+def test_a_write_that_fails_with_an_exception_is_counted_and_the_call_goes_on(rows, monkeypatch):
+    async def broken(self, attempt):
+        raise RuntimeError("repository defect")
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", broken)
+    transport = Transport(ok)
+
+    response = asyncio.run(post_async(transport))
+
+    assert response.status_code == 200
+    assert LEDGER.failures == {"RuntimeError": 1}
+
+
+def test_the_sync_client_counts_a_second_interrupt_and_lets_it_propagate(rows, monkeypatch):
+    class Interrupt(BaseException):
+        pass
+
+    def interrupted(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted)
+
+    with pytest.raises(Interrupt):
+        post_sync(Transport(ok))
+
+    assert LEDGER.failed == 1
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
+def test_the_sync_client_counts_a_failed_write_and_the_call_goes_on(rows, monkeypatch):
+    def broken(self, attempt):
+        raise RuntimeError("repository defect")
+
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", broken)
+
+    response = post_sync(Transport(ok))
+
+    assert response.status_code == 200
+    assert LEDGER.failures == {"RuntimeError": 1}
+
+
+def _raise_reader_defect(body):
+    raise RuntimeError("reader defect")
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize(
+    "reader",
+    # `requested_slug_of_body` is read in `_begin`, `cost_of_body` in `_finish`.
+    ["requested_slug_of_body", "cost_of_body"],
+)
+def test_a_bookkeeping_defect_costs_the_row_is_counted_and_never_the_request(
+    rows, monkeypatch, caplog, client, reader,
+):
+    """Both bookkeeping nets count under `attempt`, the repository's own label."""
+    monkeypatch.setattr(socket_patch.wire, reader, _raise_reader_defect)
+    transport = Transport(ok)
+
+    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+        if client == "async":
+            response = asyncio.run(post_async(transport))
+        else:
+            response = post_sync(transport)
+
+    assert response.status_code == 200
+    assert len(transport.seen) == 1
+    assert rows == []
+    assert LEDGER.failures == {"RuntimeError": 1}
+    assert "Call log write failed (attempt)" in caplog.text
+
+
+# --------------------------------------------------------------------------
+# What the caller receives
+# --------------------------------------------------------------------------
+
+
+def test_a_stream_false_caller_receives_a_fully_read_response(rows):
+    transport = Transport(ok)
+
+    response = asyncio.run(post_async(transport))
+
+    assert response.is_stream_consumed is True
+    assert response.json()["id"] == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+
+
+class _Body(httpx.AsyncByteStream):
+    """A body that arrives as a stream, so nothing reads it eagerly."""
+
+    def __init__(self, content: bytes):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+
+def test_a_stream_true_caller_receives_an_unread_response_and_a_header_only_row(rows):
+    """
+    Streamed: the caller reads the body, so the socket cannot. Its row carries
+    what the headers say and nothing a body would have.
+    `httpx.Response(content=...)` reads itself on construction, which is why
+    the answer here is built on a stream.
+    """
+    wire = observed("hdr-1")
+    plain = replay(wire)
+    transport = Transport(
+        lambda r: httpx.Response(200, headers=plain.headers, stream=_Body(plain.content))
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            request = client.build_request("POST", COMPLETIONS, content=b"{}")
+            response = await client.send(request, stream=True)
+            consumed = response.is_stream_consumed
+            await response.aread()
+            return consumed, response
+
+    consumed, response = asyncio.run(run())
+
+    assert consumed is False
+    assert response.json()["provider"] == "Baidu"
+    assert rows[0].http_status == 200
+    assert rows[0].generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert rows[0].generation_id is None
+
+
+def test_the_sync_client_hands_a_stream_true_caller_an_unread_response(rows):
+    wire = observed("hdr-1")
+    plain = replay(wire)
+    transport = Transport(
+        lambda r: httpx.Response(200, headers=plain.headers, stream=_Streamed(plain.content))
+    )
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        response = client.send(request, stream=True)
+        consumed = response.is_stream_consumed
+        response.read()
+
+    assert consumed is False
+    assert response.json()["provider"] == "Baidu"
+    assert rows[0].http_status == 200
+    assert rows[0].generation_id is None
+
+
+def test_the_sync_client_writes_the_same_row_and_returns_a_read_response(rows):
+    wire = observed("hdr-1")
+    transport = Transport(lambda r: replay(wire))
+
+    response = post_sync(transport, content=request_body(wire))
+
+    assert response.is_stream_consumed is True
+    assert len(rows) == 1
+    assert rows[0].served_provider == "Baidu"
+    assert rows[0].generation_id == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert rows[0].metadata_header == "injected"
+    assert transport.seen[0].headers["x-openrouter-metadata"] == "enabled"
+
+
+# --------------------------------------------------------------------------
+# Install, attribution, counters
+# --------------------------------------------------------------------------
+
+
+def test_two_installs_leave_one_wrapping(rows):
+    socket_patch.install()
+    transport = Transport(ok)
+
+    asyncio.run(post_async(transport))
+    post_sync(transport)
+
+    assert len(rows) == 2
+    assert RUN.seam_matched == 2
+
+
+def test_a_bare_request_outside_any_wrapper_is_attributed_to_the_run_only(rows):
+    """The planted-bypass control in unit form (#427, story 37)."""
+    transport = Transport(ok)
+
+    asyncio.run(post_async(transport))
+    asyncio.run(post_async(transport))
+
+    assert [r.call_id for r in rows] == [None, None]
+    assert [r.run_id for r in rows] == [RUN_ID, RUN_ID]
+    assert [r.seq for r in rows] == [1, 2]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_bare_request_opens_the_run_before_its_row_and_only_once(opened, client):
+    """Story 37's bypass count joins attempts to `llm_run`, so the run must land."""
+    transport = Transport(ok)
+
+    for _ in range(2):
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert opened == [("run", RUN_ID), ("attempt", 1), ("attempt", 2)]
+    assert RUN.written is True
+
+
+def test_two_threads_racing_for_the_first_run_share_one_run(rows, opened, monkeypatch):
+    """
+    rev-agent-432's round-4 fixture: two sync clients on two threads, released
+    together, each sending a bare request while the run row takes 50 ms to
+    build — the git subprocess's stand-in. One run is built, both attempts name
+    it, and it is the run that was opened. Both threads may open it: `written`
+    is checked without a lock by design, and the second insert is
+    `ON CONFLICT DO NOTHING` (`RunRegistry`), so what is asserted is the set.
+    """
+    import threading
+    import time
+
+    built = []
+
+    def slow_build():
+        time.sleep(0.05)
+        run = LlmRun(
+            run_id=uuid.uuid4(), entry_point="probe.py", commit_sha="c6cf492",
+            git_dirty_paths=[], started_at=WHEN, hostname="workstation",
+        )
+        built.append(run.run_id)
+        return run
+
+    monkeypatch.setattr(context_module, "_build_run_row", slow_build)
+    transport = Transport(ok)
+    start = threading.Barrier(2)
+
+    def send():
+        start.wait()
+        post_sync(transport)
+
+    threads = [threading.Thread(target=send) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(built) == 1
+    assert [r.run_id for r in rows] == built * 2
+    assert {e[1] for e in opened if e[0] == "run"} == {built[0]}
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_each_client_writes_through_its_own_repository(rows, monkeypatch, client):
+    """
+    The writer follows the client (module docstring): an `AsyncClient` writes
+    through `AsyncCallLog`, a `Client` through `SyncCallLog`. Which is why a
+    process sending through both builds both engines (`engine.py`, CLAUDE.md).
+    """
+    flavours = []
+
+    async def record_async(self, attempt):
+        flavours.append("async")
+        return True
+
+    def record_sync(self, attempt):
+        flavours.append("sync")
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    transport = Transport(ok)
+
+    if client == "async":
+        asyncio.run(post_async(transport))
+    else:
+        post_sync(transport)
+
+    assert flavours == [client]
+
+
+def test_an_attempt_inside_a_call_opens_the_run_too(opened):
+    """The recorder opens the run only after the call ends; its attempts come first."""
+    with call_context(a_call()):
+        post_sync(Transport(ok))
+
+    assert opened == [("run", RUN_ID), ("attempt", 1)]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_failed_run_open_is_retried_by_the_next_attempt(opened, monkeypatch, client):
+    tries = []
+
+    async def refuse_then_open_async(self, run):
+        tries.append(run.run_id)
+        return len(tries) > 1
+
+    def refuse_then_open_sync(self, run):
+        tries.append(run.run_id)
+        return len(tries) > 1
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", refuse_then_open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", refuse_then_open_sync)
+    transport = Transport(ok)
+
+    for _ in range(3):
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert tries == [RUN_ID, RUN_ID]
+    assert [e for e in opened if e[0] == "attempt"] == [("attempt", 1), ("attempt", 2), ("attempt", 3)]
+
+
+class Clock:
+    """
+    A ``time.perf_counter`` that moves only when told to, by binary-exact
+    steps, so every duration below is a literal and nothing depends on load.
+    """
+
+    def __init__(self):
+        self.now = 1.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    import time
+
+    fake = Clock()
+    monkeypatch.setattr(time, "perf_counter", fake)
+    return fake
+
+
+@pytest.fixture
+def slow_writes(rows, clock, monkeypatch):
+    """
+    On the fake clock: opening the run takes 0.125 s, reading the body's cost
+    while the row is built 0.0625 s, and each attempt write 0.5 s. Three
+    distinct binary-exact steps, so a total says which of them were charged.
+    """
+    real_cost = socket_patch.wire.cost_of_body
+
+    def slow_cost(body):
+        clock.advance(0.0625)
+        return real_cost(body)
+
+    async def open_async(self, run):
+        clock.advance(0.125)
+        return True
+
+    def open_sync(self, run):
+        clock.advance(0.125)
+        return True
+
+    monkeypatch.setattr(socket_patch.wire, "cost_of_body", slow_cost)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
+
+    async def record_async(self, attempt):
+        clock.advance(0.5)
+        rows.append(attempt)
+        return True
+
+    def record_sync(self, attempt):
+        clock.advance(0.5)
+        rows.append(attempt)
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    return rows
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize("outcome", ["answered", "raised"])
+def test_the_socket_charges_its_write_to_the_call_and_not_to_the_request(
+    slow_writes, clock, client, outcome,
+):
+    """
+    0.25 s on the wire, then the socket's own work: the row built (0.0625 s,
+    an answered send only — a raised one reads no body), the run opened
+    (0.125 s) and the row written (0.5 s). The attempt's `request_seconds` is
+    the wire alone, and the call's tally holds all of the rest, for the
+    recorder to take back out of `call_seconds` (design §The timed region
+    excludes the write).
+    """
+    def answer(request):
+        clock.advance(0.25)
+        if outcome == "raised":
+            raise httpx.ConnectError("reset", request=request)
+        return replay(observed("hdr-1"))
+
+    context = a_call()
+    transport = Transport(answer)
+    with call_context(context), pytest.raises(httpx.ConnectError) if outcome == "raised" else _nothing():
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert slow_writes[0].request_seconds == 0.25
+    assert context.tally.write_seconds == (0.6875 if outcome == "answered" else 0.625)
+
+
+def test_a_bare_attempt_beside_a_live_call_is_charged_to_no_call(slow_writes, clock):
+    """
+    A call is live in one task while another task sends outside any call. The
+    contextvar keeps them apart: the bare attempt's row names no call, and the
+    live call's tally is neither counted nor charged for it.
+    """
+    live = a_call()
+    transport = Transport(ok)
+
+    async def main():
+        sent = asyncio.Event()
+
+        async def holding_a_call():
+            with call_context(live):
+                await sent.wait()
+
+        async def bare():
+            await asyncio.sleep(0)
+            await post_async(transport)
+            sent.set()
+
+        await asyncio.gather(holding_a_call(), bare())
+
+    asyncio.run(main())
+
+    assert len(slow_writes) == 1
+    assert slow_writes[0].call_id is None
+    assert live.tally.matched == 0
+    assert live.tally.write_seconds == 0.0
+
+
+def test_the_call_counts_its_matches_and_their_distinct_timeouts(rows):
+    """`seq` follows the call's tally; the timeouts reach the call's context."""
+    context = a_call()
+    transport = Transport(ok)
+
+    async def three():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            await client.post(COMPLETIONS, content=b"{}")
+            await client.post(COMPLETIONS, content=b"{}")
+            await client.post(COMPLETIONS, content=b"{}", timeout=30.0)
+
+    with call_context(context):
+        asyncio.run(three())
+
+    assert [r.seq for r in rows] == [1, 2, 3]
+    assert context.tally.matched == 3
+    assert context.tally.request_timeouts == [
+        {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
+        {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0},
+    ]
+    assert RUN.seam_matched == 3
+    assert RUN.seam_unmatched == 0
+
+
+def test_importing_the_patch_installs_nothing():
+    """
+    Never on import (#427). A fresh interpreter, because this one has had the
+    patch installed by the fixtures above; the two `send` methods must come
+    back unmarked from a bare import.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import httpx\n"
+        "import src.db.capture.socket_patch as p\n"
+        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__clause_and_effect_socket_patch__'))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
+    )
+
+    assert result.stdout.strip() == "False False"
+
+
+# --------------------------------------------------------------------------
+# Beside the seam: the module the client resolves (#15)
+# --------------------------------------------------------------------------
+
+
+def test_the_openrouter_client_resolves_the_httpx_the_patch_wraps():
+    """
+    A lock that moves `openrouter` onto `httpx2` leaves this patch wrapping a
+    module nothing calls, and every attempt row stops appearing with no error
+    anywhere. `make upgrade-safe` runs no tests; this does, on the first
+    `make test` against the moved lock — no workflow runs pytest, so not in CI.
+    """
+    import openrouter.sdk
+
+    assert openrouter.sdk.httpx is socket_patch.httpx
+    assert openrouter.sdk.httpx.__name__ == "httpx"
+    assert openrouter.sdk.httpx.AsyncClient is httpx.AsyncClient
+    assert openrouter.sdk.httpx.Client is httpx.Client
+
+
+def test_importing_the_patch_does_not_load_the_storage_layer():
+    """
+    The module docstring's claim: SQLAlchemy is imported by the functions that
+    write, so a process that imports the patch and never installs it does not
+    pay for storage. Fresh interpreter, because this one has SQLAlchemy already.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "import src.db.capture.socket_patch\n"
+        "print(','.join(m for m in ('sqlalchemy', 'torch', 'langchain_core') if m in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
+    )
+
+    assert result.stdout.strip() == ""
+
+
+def test_the_native_finish_reason_is_read_apart_from_the_normalised_one(rows):
+    """
+    `pool.json` records the tool arms returning `finish_reason: tool_calls`
+    with `native_finish_reason: length` — a truncated tool call, the case
+    phase 1 exists to see (#24). No committed *body* carries the split, so the
+    `hdr-1` body is edited to it.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["choices"][0]["native_finish_reason"] = "length"
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport))
+
+    assert rows[0].finish_reason == "tool_calls"
+    assert rows[0].native_finish_reason == "length"
+
+
+def test_the_sync_client_catches_a_base_exception_too(rows):
+    """A Ctrl-C mid-request is still an attempt, and still reaches the caller as itself."""
+    class Interrupt(BaseException):
+        pass
+
+    interrupt = Interrupt()
+
+    def answer(request):
+        raise interrupt
+
+    with pytest.raises(Interrupt) as raised:
+        post_sync(Transport(answer))
+
+    assert raised.value is interrupt
+    assert rows[0].error_type == (
+        f"{__name__}.test_the_sync_client_catches_a_base_exception_too.<locals>.Interrupt"
+    )
+    assert rows[0].http_status is None
+
+
+def test_a_wrapped_calls_seconds_exclude_its_attempts_writes(slow_writes, clock, monkeypatch):
+    """
+    rev-agent-432's round-2 probe, on a fake clock: one request of 0.25 s whose
+    row costs the socket 0.6875 s to build, open the run for and write, inside
+    `llm_call()`. The call row says 0.25, not 0.9375 — the socket writes inside
+    the timer, and its seconds come back out.
+    """
+    from types import SimpleNamespace
+
+    from src.db.capture import recorder
+    from src.llm.call import llm_call
+
+    calls = []
+
+    async def record_call(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(recorder, "record_call", record_call)
+
+    def answer(request):
+        clock.advance(0.25)
+        return replay(observed("hdr-1"))
+
+    transport = Transport(answer)
+
+    class Runnable:
+        async def ainvoke(self, prompt):
+            async with httpx.AsyncClient(transport=transport.async_()) as client:
+                await client.post(COMPLETIONS, content=b"{}")
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    asyncio.run(llm_call(
+        Runnable(), "the prompt", stage="A2",
+        model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+    ))
+
+    assert calls[0].call_seconds == 0.25
+    assert slow_writes[0].request_seconds == 0.25
+
+
+def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatch):
+    """
+    #427's seam 1 end to end: `llm_call()` around a runnable that makes two
+    real `httpx` requests, as a retry would. The wrapper, the contextvar, the
+    socket and the recorder are all real; only the two writers are lists.
+    """
+    from types import SimpleNamespace
+
+    from src.db import engine as engine_module
+    from src.db.capture import recorder
+    from src.llm.call import llm_call
+
+    calls = []
+
+    async def record_call(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
+    monkeypatch.setattr(recorder, "record_call", record_call)
+    transport = Transport(ok)
+
+    class Runnable:
+        async def ainvoke(self, prompt):
+            async with httpx.AsyncClient(transport=transport.async_()) as client:
+                await client.post(COMPLETIONS, content=b"{}")
+                await client.post(COMPLETIONS, content=b"{}", timeout=30.0)
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    asyncio.run(llm_call(
+        Runnable(), "the prompt", stage="A2",
+        model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+    ))
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.run_id == RUN_ID
+    assert [r.call_id for r in rows] == [call.call_id, call.call_id]
+    assert [r.seq for r in rows] == [1, 2]
+    assert call.seam_matched == 2
+    assert call.request_timeouts == [
+        {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
+        {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0},
+    ]

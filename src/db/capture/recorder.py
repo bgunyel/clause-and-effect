@@ -19,7 +19,10 @@ written and pays nothing.
 this records is the caller's measurement of the bare invocation; design §The
 timed region excludes the write, so that a run's per-call latency stays the
 model's latency and not ours. The write costs ~90 ms against a call that takes
-seconds, it is awaited inline, and it is outside the number.
+seconds, it is awaited inline, and it is outside the number. **The socket's
+attempt writes are the exception**: they are awaited inline too, inside the
+caller's ``ainvoke`` and so inside the timer, and :func:`build_call_row` takes
+their seconds — which the socket times into the call's tally — back out (#432).
 """
 from __future__ import annotations
 
@@ -97,7 +100,14 @@ def build_call_row(
         # finding of 2026-08-25 is that they differ.
         requested_provider=(model_params.get("model_args") or {}).get("provider"),
         status=status.value,
-        call_seconds=call_seconds,
+        # The caller's timer ran across the socket's inline attempt writes; the
+        # socket timed them into the tally, and they come back out here, so the
+        # column stays the bare invocation (design §The timed region excludes
+        # the write). Attempts are sequential within a call — a retry follows
+        # its predecessor — so their write seconds sum without overlap; a call
+        # that sent two requests concurrently would be over-corrected, and none
+        # does.
+        call_seconds=call_seconds - context.tally.write_seconds,
         started_at=started_at,
         generation_id=response_reader.generation_id_of(raw),
         cost=response_reader.cost_of(raw),
@@ -116,14 +126,17 @@ def build_call_row(
         call_metadata=metadata,
         # The three NOT NULL columns of #428, which carry no default so that a
         # writer forgetting one is refused and counted rather than recorded as
-        # a plausible value. Each is the *true* value while no socket and no
-        # `deadline_in_force` exist: nothing matched, nobody declared, no
-        # request timeout was observed. The socket and deadline tickets replace
-        # them with the call context's values; until then a row that says
-        # otherwise would be a fabrication.
-        seam_matched=0,
+        # a plausible value. The first and third are what the socket published
+        # into this call's tally (#432): how many requests it matched, and the
+        # distinct `request.extensions["timeout"]` values it saw on them. A
+        # fresh tally is a real 0 and a real `[]` — nothing reached the socket,
+        # whether because no request was made or because the patch is not
+        # installed. The deadline is still the true *undeclared* until
+        # `deadline_in_force` exists (#435); a row that said otherwise would be
+        # a fabrication.
+        seam_matched=context.tally.matched,
         outer_deadline_declared=False,
-        request_timeouts=[],
+        request_timeouts=list(context.tally.request_timeouts),
     )
 
 

@@ -402,7 +402,9 @@ async def llm_call(
     **The timer stops before the write** (design §The timed region excludes the
     write, Bertan's correction of 2025-08-25). ``call_seconds`` is the bare
     invocation; a run's wall clock includes the ~90 ms round trip that follows,
-    and the per-call latency column does not.
+    and the per-call latency column does not. The socket's attempt writes are
+    inside the timer, since they happen inside ``ainvoke``; the socket times
+    them into the call's tally and the recorder subtracts them (#432).
 
     **A failed call is logged and then still raised.** That is most of the point
     rather than a nicety: a call that raised was still made, still billed, and

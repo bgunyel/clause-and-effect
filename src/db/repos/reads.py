@@ -446,8 +446,10 @@ class Bypass:
       the slug is the only model it can name. ``None`` is a request body the
       socket could not parse.
     - The **entry point** is ``None`` when the attempt's run has no ``llm_run``
-      row. The run row is opened lazily by the first call, so a process that
-      only bypassed, such as ``main_dev.py``'s smoke call, has none.
+      row. The socket patch opens the run before its first attempt row (#432),
+      as the recorder does before its first call row, so a process that only
+      bypassed, such as ``main_dev.py``'s smoke call, has one; ``None`` is a
+      run whose open failed — counted in ``LEDGER`` under ``run``.
 
     ``n_attributed`` is the attempts that did have a call. It is what tells
     *nothing bypassed* apart from *nothing was watching*.

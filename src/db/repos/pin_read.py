@@ -44,6 +44,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import Select, func, select
 
+from src.db.capture.response import HOISTED_PERMASLUG
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
@@ -184,9 +185,11 @@ _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 # The permaslug's key in `llm_attempt.endpoints` when the socket hoists it, which
 # it does only when every pool entry carries the same one (#20). The entries'
-# own key is `model`, and the hoisted sibling keeps that name. The socket is not
-# built, so this is the contract it is to write to, stated once here.
-HOISTED_PERMASLUG = "model"
+# own key is `model`, and the hoisted sibling keeps that name. Stated once, in
+# the reader module the socket writes it from (#432), so writer and reader
+# cannot name two different keys; it is imported from there at the top of
+# this module. Storage importing from capture inverts the usual direction, and
+# costs nothing: `capture/response.py` imports only `typing`.
 
 
 class Regime(Enum):
@@ -599,7 +602,7 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
 
     An inner join to the call, because a model is reached only through one; an
     attempt with no call is the bypass statement's. An outer join to the run,
-    because the run row is opened lazily and an attempt can land before it.
+    because opening the run is a write that can fail while the attempt lands.
     """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c

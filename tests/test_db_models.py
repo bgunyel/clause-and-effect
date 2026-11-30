@@ -705,8 +705,9 @@ def test_an_attempt_reaches_its_run_without_a_foreign_key():
     """
     Departure 6. 3a makes `call_id` nullable, so `run_id` is the only path from
     an attempt written outside any call to its run — and it is unenforced for
-    3a's own reason: the socket, once built, will write the first attempts of
-    a run before the first call row, which is what opens the run, has landed.
+    3a's own reason: the socket opens the run before its first attempt row
+    (#432), but that open is a write like any other and can fail, and a foreign
+    key would then reject every attempt after it.
     """
     run_id = column(LlmAttempt, "run_id")
     assert list(run_id.foreign_keys) == []

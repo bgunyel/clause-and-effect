@@ -1,13 +1,13 @@
 # The LLM call log
 
-> **Status: the logical-call half is built; the attempt half is not.** As of
-> 2026-11-30:
+> **Status: the logical-call half is built and wired; the attempt half's socket
+> is built and installed by nothing yet.** As of 2026-11-30:
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport` and installed by no entry point yet |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a production caller of the repositories' `finish_run` (only tests call it; the seam is to extend it to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Not built** | `llm_call_sync()`, the seam that installs the socket patch from an entry point, a production caller of the repositories' `finish_run` (only tests call it; the seam is to extend it to write `llm_run.seam_*` from the counters the socket keeps on `RUN`), the enrichment sweep — so `llm_attempt` is never written, because nothing calls `socket_patch.install()`, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -413,9 +413,36 @@ for exactly this reason.
 ### The timed region excludes the write
 
 The measurement the eval cares about is the model's latency, so the timer
-brackets the bare invocation and stops before anything is written. A run's wall
+brackets the bare invocation and stops before the call row is written; the
+socket's attempt writes, which fall inside it, are taken back out (below). A run's wall
 clock does include the writes; the per-call latency column does not. This was
 Bertan's correction on 2025-08-25 and it survives the redesign unchanged.
+
+**The socket's attempt writes are inside the timer, and are taken back out**
+([#432](https://github.com/bgunyel/clause-and-effect/issues/432)). The socket
+writes each attempt row inline, inside the caller's `ainvoke`, so the time
+from a response (or a raise) to the end of its row — the row built, the run
+opened, the row written — elapses while `llm_call()`'s timer runs. The socket
+adds that time to the call's `CallTally.write_seconds`, and the recorder
+subtracts it from `call_seconds`. Attempts within a call are sequential, so the
+sum does not overlap. What stays inside is the socket's work *before* each send,
+which parses the request body: 0.02 ms median for a 615-byte body and 0.10 ms
+with a 60 KB prompt (measured 2026-11-30).
+
+The write is also inside any **outer deadline**, and that is not taken back out.
+The trade has two cases. A deadline that fires *during an attempt write*
+cancels it: the row is counted as lost, and the caller sees `TimeoutError` for
+a request that was answered and billed. A deadline that fires *during the
+request* reaches the socket as `CancelledError`, and the socket awaits the row
+(the run opened, the row written) before it re-raises. Nothing in the socket
+bounds that wait. What ends a stalled write is the engine's own connect,
+statement and pool timeouts (decision 20), so the caller's `TimeoutError`
+arrives a whole write after its deadline. `llm_call()` already does the same
+for the call row, awaiting its record before its bare `raise`, so the socket
+adds a second write to a trade decision 9 took. Bounding the write would cancel
+it and lose the row. The alternative, moving the write off the request's path,
+is the queue the next paragraph rejects. The trade is put to Bertan on #432's
+pull request.
 
 **Writes are awaited inline, on both paths** — Bertan, 2026-08-26. A remote
 insert of tens of milliseconds against a call that takes seconds is noise, it is
@@ -483,10 +510,13 @@ The cost is stated rather than glossed. A process-wide patch of
 `httpx.AsyncClient.send` / `httpx.Client.send` is a monkey-patch: it is
 sensitive to httpx's internals, it affects every HTTP client in the process
 rather than only the model ones, and a library upgrade can break it silently.
-Four things contain that:
+Five things contain that:
 
-1. It is installed from **one** place, by an explicit call at an entry point,
-   not on import.
+1. It is installed only by an explicit call, `socket_patch.install()`, never on
+   import, and at most once: the installer looks for its own mark on the method
+   it would wrap, so two installs leave one wrapping. The one caller is to be
+   the entry-point seam ([#433](https://github.com/bgunyel/clause-and-effect/issues/433));
+   until it exists nothing installs it. It never uninstalls.
 2. **It selects on exact host and path, and passes everything else on
    unchanged.** The table has one row, `openrouter.ai` +
    `/api/v1/chat/completions`, with the host matched by `url.host` equality and
@@ -496,8 +526,17 @@ Four things contain that:
    request is not altered, only counted. The table applies only to what reaches
    the patch, and that is decided first, by **distribution**: `openai` 3.8.0 and
    `anthropic` 1.3.0 import `httpx2` 2.12.0, while `openrouter` 0.11.46 and
-   `groq` import plain `httpx` 0.28.1 (measured 2026-09-05, #15). So a
-   plain-`httpx` patch never sees the first two, whatever path they call.
+   `groq` import plain `httpx` 0.28.1 (measured 2026-09-05, #15). Re-measured
+   2026-11-30 at `openai` 3.27.0, `anthropic` 1.12.1, `httpx2` 2.13.1, `groq`
+   0.37.1: the versions moved and the split did not. So a plain-`httpx` patch
+   never sees the first two, whatever path they call. Patching both
+   distributions was rejected: every request it would see there is unmatched,
+   so it adds a second breakage surface to buy a counter. What would break the
+   reach silently is a lock that moves `openrouter` onto `httpx2`, and
+   `tests/test_db_socket.py`'s module-identity test goes red on the first
+   `make test` against that lock. `make upgrade-safe` runs no tests, and no
+   workflow under `.github/workflows/` runs pytest, so the red is only as early
+   as someone runs the suite on the branch that moved the lock.
 3. **A matched request is not passed on unchanged: it is mutated.** The socket
    adds `X-OpenRouter-Metadata: enabled` to an OpenRouter completion that carries
    neither that header nor the legacy `X-OpenRouter-Experimental-Metadata`, and
@@ -510,10 +549,25 @@ Four things contain that:
    fails closed, so a stray header would shape traffic. With today's one-row
    table the two select the same requests. **The patch is therefore not
    read-only**, but what it writes is bounded by what it captures, so a request
-   it does not capture is never changed.
+   it does not capture is never changed. Because the header is written into the
+   caller's own `Request`, the patch also marks that it wrote it, in
+   `request.extensions`: the `openrouter` SDK retries by sending the same
+   `Request` object again, and without the mark the retry would find the header
+   and record it as `caller_enabled` rather than `injected`.
 4. `scripts/probe_wire_params.py` already establishes the same technique in this
    repository, for the same reason — *the socket is the last point the request is
    ours* — so this is an existing pattern rather than a new one.
+5. **It is inert while the log is disabled.** Each request first asks
+   `engine.is_enabled()`, the gate `llm_call()` asks, and when it is false the
+   request goes to the original `send` exactly as the caller made it: nothing
+   counted, no header added, no row, and no run built, since building one runs
+   git. The seam should install the patch only when the log is enabled, too;
+   this gate does not depend on it.
+
+The socket's writers open the run before their first row, as the recorder does
+before its first call row. A process whose every request bypasses the wrapper
+therefore still has an `llm_run` row for the bypass read to join to, and so do
+a call's attempts, which are written before the recorder runs.
 
 The header condition is recorded per row — `llm_call.seam_matched`,
 `llm_attempt.metadata_header` — and a comparison across conditions reads it
@@ -523,11 +577,13 @@ log, not the condition.
 
 ### When `send` raises, and the deadline it raised under
 
-**Specification, not built.** Specified by
-[#385](https://github.com/bgunyel/clause-and-effect/issues/385) from the decision
-taken in [#371](https://github.com/bgunyel/clause-and-effect/issues/371). Three
-points were found while specifying and are marked as such. They are not
-decisions #371 took.
+**The attempt half is built** in `src/db/capture/socket_patch.py`
+([#432](https://github.com/bgunyel/clause-and-effect/issues/432)), to the
+specification [#385](https://github.com/bgunyel/clause-and-effect/issues/385)
+wrote from the decision taken in
+[#371](https://github.com/bgunyel/clause-and-effect/issues/371); *The deadline in
+force* below is built only in its socket half. Three points were found while
+specifying and are marked as such. They are not decisions #371 took.
 
 A `send` that raises still made an attempt. The cause can be a library timeout,
 a cancellation from an outer deadline, or a connection reset. That attempt is
@@ -563,8 +619,10 @@ deadline in force goes on the call.
 4. **What the row carries is every phase-1 column the request alone determines.**
    - `call_id` comes from the contextvar, null outside a wrapper as for any
      attempt.
-   - `seq`, `llm_server` and `started_at` are recorded as on any attempt, and so
-     is #26's `run_id` once the migration adds it.
+   - `seq`, `llm_server`, `started_at` and #26's `run_id` are recorded as on any
+     attempt. `seq` is the call's own count of matched requests; outside a
+     call it is the attempt's order among the run's unattributed attempts,
+     the only order the socket can give a request it cannot attribute.
    - `request_seconds` runs from the call into `send` until it raised.
    - [#34](https://github.com/bgunyel/clause-and-effect/issues/34)'s
      `metadata_header` is read off the request as sent. It is `NOT NULL`, and a
@@ -577,10 +635,15 @@ deadline in force goes on the call.
 
    `http_status`, `served_provider`, `model_alias`, the body `generation_id`,
    cost, the token counts and `finish_reason` are null. The provider reported
-   none of them, which is exactly what null means here.
+   none of them, which is exactly what null means here. `http_status` stays null
+   even when the status line arrived before the body read raised, so that such
+   an attempt falls in R-g's *no response* bucket.
 5. **`error_type` holds the exception's qualified class name, verbatim**, for
-   example `httpx.ReadTimeout`, `asyncio.CancelledError` or
-   `httpx.RemoteProtocolError`. It is null on every attempt that got a
+   example `httpx.ReadTimeout`, `asyncio.exceptions.CancelledError` or
+   `httpx.RemoteProtocolError`: the class's `__module__` and `__qualname__`,
+   and nothing shortened. *Corrected 2026-11-30 (#432):* this read
+   `asyncio.CancelledError`, which is not what the verbatim name is. httpx sets
+   its public exceptions' `__module__` to `httpx`; asyncio does not. It is null on every attempt that got a
    response. **Added while specifying; #371's list does not name it.** R-g has
    forced acquisition report a fourth number per cell, *timed out*, and
    `http_status IS NULL` cannot tell a timeout from a reset, because both are
@@ -608,7 +671,9 @@ the headers from the response that comes back. When the caller asked for
 `aread()`, and the same `aclose()` on `BaseException`, that httpx's own lines
 perform. So the caller sees the same response and the same exception. Only the
 public API is used, and no private method is patched. `Client.send` is wrapped
-the same way, with `read()` and `close()`.
+the same way, with `read()` and `close()`. A caller that asked for
+`stream=True` reads the body itself, so its attempt row carries what the
+headers say (`http_status`, `generation_id_header`) and no body column.
 
 Whether OpenRouter sends the headers before the body on a non-streamed
 completion is **unobserved**. The design is the same either way. The answer only
@@ -679,7 +744,8 @@ httpx stamps the effective value on every request as
 (`_client.py:371` at build, `:585` at send). The socket reads it off each matched
 request after the original `send` returns or raises, because `_set_timeout`
 fills it inside `send` when the builder did not. It publishes the value into the
-call's context, the way it increments `seam_matched`. The wrapper writes the
+call's context, the way it increments `seam_matched` — both on the call's
+`CallTally` (`src/db/capture/context.py`, #432). The wrapper's row writes the
 **distinct values seen across the call's matched attempts**: a list, normally
 holding one dict. An empty list means no matched request reached the socket,
 which is not the same fact as *no limit*. A null inside the dict is httpx's own
@@ -986,8 +1052,8 @@ a long-lived server is not a script invocation.
 | `seam_unmatched` | the socket, to be written at `finish_run` by the seam — requests the patch saw and passed through uncaptured |
 | `created_at`, `updated_at` | **departure 4** — row lifecycle, on every table |
 
-Created lazily by the first call that needs it (`ON CONFLICT DO NOTHING`), so no
-entry point has to remember to open one.
+Created lazily by the first call or attempt row that needs it (`ON CONFLICT DO
+NOTHING`), so no entry point has to remember to open one.
 
 **`llm_call`** — one row per logical call, written by the wrapper.
 
@@ -1001,7 +1067,7 @@ entry point has to remember to open one.
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
 | `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TIMEOUT` / `TRANSPORT_PROBLEM` |
-| `call_seconds` | wrapper | the bare invocation, timer stopped before the write |
+| `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432) |
 | `started_at` | wrapper | **departure 2** — places the call against the clock, not merely inside its run |
 | `generation_id`, `cost`, `finish_reason` | `response_metadata` | **what the caller believed** — the last attempt only |
 | `prompt_tokens`, `completion_tokens`, `reasoning_tokens` | `usage_metadata` | |
@@ -1103,8 +1169,8 @@ entries**; when it is not, the entries keep their own `model` key and the siblin
 is absent. A reader tells the two apart by whether the sibling is there, so the
 anomaly is carried in the data. It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts writes and would acquire a
-second meaning with an opposite remedy. The socket is to name the model and the
-distinct spellings in a `logger.warning`. Measured cost of the degraded form:
+second meaning with an opposite remedy. The socket names the model and the
+distinct spellings in a `logger.warning` (`socket_patch.pool_of`, #432). Measured cost of the degraded form:
 **1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were
@@ -1630,7 +1696,8 @@ Decided here, and flagged on the pull request rather than settled silently:
   no planted pin in scope has it *not run*, and its pass, which licenses
   nothing anyway, is declined.
 - **The hoisted permaslug's key is `model`**, the key the pool entries carry
-  it under. The socket is not built, so this is the contract it is to write to.
+  it under. It is defined once, as `response.HOISTED_PERMASLUG`, which the
+  socket writes with and the pin read imports (#432).
 - **Which tokenizer measures *quote token count*** is not named by the
   pre-registration. The difficulty read takes a `count_tokens` callable and
   chooses none.
@@ -1892,13 +1959,15 @@ match, and no number was spent.
   repository writes were observed on 2026-08-26 at the first revision's column
   set. A refusal only the live instance makes would be counted in `LEDGER`, not
   raised, and no entry point reports that count yet (#447), so the first judged
-  run with `DB_URL` set is the observation, and its rows want counting. `llm_call_sync()`, the socket patch, the seam that
-  installs it from an entry point, a production caller of the repositories'
-  `finish_run` (the seam is to extend `finish_run` to write
-  `llm_run.seam_*`), and the enrichment sweep are unbuilt.
-  So `llm_attempt` is never written, the product path is not logged, and each
-  `llm_call` row carries the constants recorded below in place of the call
-  context's values. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
+  run with `DB_URL` set is the observation, and its rows want counting. The
+  socket patch is built (#432) and tested only over `httpx.MockTransport`
+  replaying the committed bodies; it has never seen live OpenRouter traffic.
+  `llm_call_sync()`, the seam that installs the patch from an entry point, a
+  production caller of the repositories' `finish_run` (the seam is to extend
+  `finish_run` to write `llm_run.seam_*` from `RUN`'s counters), and the
+  enrichment sweep are unbuilt. So `llm_attempt` is never written, the product
+  path is not logged, and each `llm_call` row carries `seam_matched = 0` and
+  `request_timeouts = []` because no installed socket reached its tally. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
   (`src/db/repos/call_log.py`, over `statements.finish_run`) have no production
   caller: nothing in `src/` outside `src/db/repos/` calls them, only
   `tests/test_db_repos.py` does. So every `llm_run` row a judged run writes
@@ -1931,12 +2000,12 @@ match, and no number was spent.
   spurious diffs from Postgres rewriting default expressions. A change to
   `created_at`/`updated_at`'s `server_default=func.now()` will pass the
   empty-diff check silently, and its migration has to be written by hand.
-- **The wrapper writes the three new `llm_call` columns as constants** —
-  `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
-  Each is the true value while no socket and no `deadline_in_force` exist, and
-  each must become the call context's value when they do; a row written after
-  the socket ships with `seam_matched = 0` beside attempt children is the
-  symptom of that step being missed.
+- **The wrapper writes `outer_deadline_declared = False` as a constant.** It
+  is the true *undeclared* while `deadline_in_force` does not exist (#435).
+  `seam_matched` and `request_timeouts` are the call's tally since #432, so a
+  row with `seam_matched = 0` beside attempt children now means the socket
+  wrote attempts its call's tally did not see — a defect, not the old
+  constant.
 - **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
   `enriched_at` and writes no `enrichment_outcome`, so the invariant in
   §*The enrichment sweep* holds of no statement built today; the sweep step adds
@@ -2028,9 +2097,14 @@ half — the wrapper, the contexts and the recorder — has been built since, an
 tested over fakes; the statements about it here were checked against the code at
 `dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
 throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
-Every statement about the socket patch, its seam, `llm_call_sync()`, a
-production caller of the repositories' `finish_run` and the enrichment sweep is
-still a specification.
+The socket patch's statements were checked against the code at the commit
+that added it (#432), by `tests/test_db_socket.py`, which replays the committed
+OpenRouter bodies, and none against live OpenRouter. It was mutation-swept in
+review on #432's pull request, and the mutants that survived there are filed
+as [#449](https://github.com/bgunyel/clause-and-effect/issues/449) rather than
+fixed. Every statement about its seam, `llm_call_sync()`, a production
+caller of the repositories' `finish_run` and the enrichment sweep is still a
+specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL

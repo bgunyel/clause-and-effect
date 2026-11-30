@@ -279,6 +279,40 @@ def test_the_run_row_is_built_once_per_process(fake_run):
     assert context_module.RUN.row() is first
 
 
+def test_a_run_being_built_does_not_hold_up_the_counters(monkeypatch):
+    """
+    The build runs git; the counters are counted from every thread a sync
+    client runs on. A count made while a build is in progress returns at once.
+    """
+    import threading
+
+    building = threading.Event()
+    release = threading.Event()
+
+    def blocked_build():
+        building.set()
+        release.wait(5)
+        return LlmRun(
+            run_id=RUN_ID, entry_point="probe.py", commit_sha="c6cf492",
+            git_dirty_paths=[], started_at=WHEN, hostname="workstation",
+        )
+
+    monkeypatch.setattr(context_module, "_build_run_row", blocked_build)
+    builder = threading.Thread(target=context_module.RUN.row)
+    builder.start()
+    building.wait(5)
+    counter = threading.Thread(target=context_module.RUN.count_unmatched)
+    counter.start()
+    counter.join(1)
+    counted = not counter.is_alive()
+    release.set()
+    builder.join()
+    counter.join()
+
+    assert counted is True
+    assert context_module.RUN.seam_unmatched == 1
+
+
 def test_the_entry_point_is_a_name_and_not_a_path(monkeypatch):
     monkeypatch.setattr(context_module.sys, "argv", ["/home/x/scripts/probe_a2_panel.py"])
 
@@ -396,12 +430,12 @@ def test_a_failed_call_still_records_what_it_cost():
     assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
 
 
-def test_a_call_records_the_true_state_of_a_log_with_no_socket():
+def test_a_call_no_request_reached_records_real_zeroes():
     """
     `llm_call`'s three `NOT NULL` columns from #428 carry no default, so the
-    row must name them — or every call write is refused once the revision is
-    live. Until the socket and `deadline_in_force` exist, each has exactly one
-    true value: nothing matched, nobody declared a deadline, no request
+    row must name them — or every call write is refused. A call whose tally the
+    socket never touched has exactly one true value for each: nothing matched,
+    nobody declared a deadline (until `deadline_in_force`, #435), no request
     timeout was observed. *Undeclared* is `False`, never *declared none*.
     """
     row = build()
@@ -410,6 +444,38 @@ def test_a_call_records_the_true_state_of_a_log_with_no_socket():
     assert row.outer_deadline_declared is False
     assert row.outer_deadline_seconds is None
     assert row.request_timeouts == []
+
+
+def test_the_socket_s_write_seconds_are_taken_out_of_the_call_s():
+    """
+    The socket writes inside the caller's timer and times its writes into the
+    tally (#432); the row's `call_seconds` is the caller's figure less those.
+    """
+    context = a_context()
+    context.tally.spent_writing(0.5)
+    context.tally.spent_writing(0.25)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 1.25
+
+
+def test_a_call_no_attempt_reached_keeps_the_caller_s_seconds():
+    assert build(call_seconds=12.5).call_seconds == 12.5
+
+
+def test_the_call_row_carries_what_the_socket_published_into_its_tally():
+    """`seam_matched` and `request_timeouts` are the call's tally, not constants (#432)."""
+    context = a_context()
+    context.tally.count_match()
+    context.tally.count_match()
+    context.tally.saw_timeout({"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0})
+    context.tally.saw_timeout({"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0})
+
+    row = build(context=context)
+
+    assert row.seam_matched == 2
+    assert row.request_timeouts == [{"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}]
 
 
 def test_the_true_zero_and_false_reach_the_insert():

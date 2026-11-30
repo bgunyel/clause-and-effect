@@ -183,8 +183,8 @@ class MetadataHeader(Enum):
     *Present* means under either header name, ``X-OpenRouter-Metadata`` or the
     legacy ``X-OpenRouter-Experimental-Metadata``. ``caller_enabled`` and
     ``caller_other`` are split so that a caller's ``disabled`` is not conflated
-    with its ``enabled``. There is no *unknown*: the socket, once built, reads
-    the header off the request it is about to send.
+    with its ``enabled``. There is no *unknown*: the socket reads the header
+    off the request it is about to send (``socket_patch``, #432).
     """
 
     INJECTED = "injected"
@@ -294,8 +294,9 @@ class LlmCall(Base):
     requested_provider: Mapped[dict | None] = mapped_column(_jsonb())
 
     status: Mapped[str] = mapped_column(String, nullable=False)
-    # The bare invocation. The timer stops before the row is written, so this
-    # is the model's latency and not ours.
+    # The bare invocation. The timer stops before the row is written, and the
+    # socket's attempt writes — which happen inside it — are timed and
+    # subtracted (#432), so this is the model's latency and not ours.
     call_seconds: Mapped[float] = mapped_column(Float, nullable=False)
     # DEPARTURE 2. Not in the design's column list. Without it a call can be
     # placed no more precisely than its run, so two runs interleaved on one
@@ -332,10 +333,10 @@ class LlmCall(Base):
     call_metadata: Mapped[dict | None] = mapped_column("metadata", _jsonb())
 
     # The **header condition** at call grain (#34): how many requests the socket
-    # matched while this call was active. **Specified, not built.** The wrapper
-    # is to zero a per-call counter and the socket to increment it, so that 0 is
-    # a real zero and not a missing value. Today no socket exists and the
-    # recorder writes the constant 0, which is true: nothing matched.
+    # matched while this call was active. Each call's context carries a fresh
+    # `CallTally` that the socket increments (#432), so 0 is a real zero and not
+    # a missing value: no matched request reached the socket, whether none was
+    # made or the patch was not installed.
     # `llm_server = 'openrouter' AND seam_matched = 0` is headerless (a skipped
     # seam, or transport drift); `seam_matched > COUNT(attempt children)` is a
     # write gap. Named after `llm_run.seam_matched` on purpose: the same meaning
@@ -356,9 +357,9 @@ class LlmCall(Base):
     # declaration ≤ 0 raises at the declaration.
     outer_deadline_seconds: Mapped[float | None] = mapped_column(Float)
     outer_deadline_declared: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    # Observed, not declared: the distinct library timeouts the socket is to
-    # read off `request.extensions["timeout"]` across this call's matched
-    # attempts. Until it exists the recorder writes `[]`, which is true.
+    # Observed, not declared: the distinct library timeouts the socket reads
+    # off `request.extensions["timeout"]` across this call's matched attempts
+    # and publishes into the call's tally (#432).
     # `request_timeout=None` is httpx's 5 s per phase, not *no timeout*, which
     # is why the config is not the source. An empty list means no matched
     # request. The retry budget is excluded: the SDK checks it between attempts.
@@ -399,12 +400,15 @@ class LlmAttempt(Base):
     # those are exactly the rows the socket will write when the wrapper never
     # ran, the ones a bypass count by `(entry_point, model)` most needs to
     # reach. Required, because the socket will always know the process's run.
-    # Carries no foreign key for 3a's own reason: the run row is opened lazily
-    # by the first *call* row, which lands after that call's attempts are
-    # written.
+    # Carries no foreign key for 3a's own reason: the socket opens the run
+    # before its first attempt row (#432), but that open is a write like any
+    # other and can fail, and a foreign key would then reject every attempt
+    # after it — the failure policy turned into lost rows.
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    # Order within the call. Not unique against `call_id`, since `call_id` is
-    # nullable and the socket cannot sequence requests it cannot attribute.
+    # Order within the call: the call's own count of matched requests. Outside
+    # any call (`call_id` null) it is the attempt's order among this run's
+    # unattributed attempts, the only order the socket can give a request it
+    # cannot attribute (#432). Not unique against `call_id` for that reason.
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
 
     # DEPARTURE 3b. Not in the design's column list, but the design's own
@@ -484,8 +488,11 @@ class LlmAttempt(Base):
     # socket's mutation step (#34). "Header carried" is `injected` or
     # `caller_enabled`.
     metadata_header: Mapped[str] = mapped_column(String, nullable=False)
-    # Null when the request never got a response at all — a connection error is
-    # still an attempt, and may still have been billed.
+    # Null when the send raised — a connection error is still an attempt, and
+    # may still have been billed. Null **even when the status line arrived**
+    # before the body read raised: such an attempt got no response the caller
+    # could use, and R-g counts it as *no response* (#385 item 4, #432). The
+    # headers that did arrive still give `generation_id_header`.
     http_status: Mapped[int | None] = mapped_column(Integer)
     # The raised exception's qualified class name, verbatim — `httpx.ReadTimeout`
     # — and null on an attempt that got a response. Never classified at write

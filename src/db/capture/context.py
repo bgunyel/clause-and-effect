@@ -3,9 +3,9 @@ Which run, which call, which case — and how the socket gets to know.
 
 Three scopes, each with a different lifetime and a different owner:
 
-- **The run** is the process. Built once, lazily, by the first call that needs
-  it, so no entry point has to remember to open one and a script that never
-  calls a model never writes a row.
+- **The run** is the process. Built once, lazily, by the first call or attempt
+  row that needs it, so no entry point has to remember to open one and a script
+  that never calls a model never writes a row.
 - **The case** is set by whoever is iterating cases — a probe, the judge driver
   — and read by every call underneath it. It is a `contextvar` rather than an
   argument because the five stage functions take a question and an answer, not a
@@ -30,16 +30,69 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import threading
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 # `src/db/capture/context.py` -> capture -> db -> src -> the repository.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class CallTally:
+    """
+    What the socket saw during one call: the call's half of the header condition.
+
+    **The one mutable thing a ``CallContext`` holds, and it is owned by one
+    call.** A context is built per call by ``new_call_context``, so each call
+    gets its own tally and two concurrent calls never share one. What does share
+    it is everything *inside* one call, which is correct: a call's retries are
+    that call's attempts.
+
+    ``matched`` counts requests the socket captured while the call was active —
+    ``llm_call.seam_matched`` — and doubles as ``seq``: the n-th match is
+    attempt n. It starts at a real 0, so a call no request reached writes 0
+    and not a missing value (#34). ``request_timeouts`` is the distinct
+    ``request.extensions["timeout"]`` dicts seen across those attempts (#385);
+    empty means no matched request, not *no limit*.
+
+    ``write_seconds`` is the time the socket spent *after* a response or a
+    raise, building and writing its rows, while this call's timer was running
+    (#432, review round 2 of #448). The socket writes inline, inside the
+    caller's ``ainvoke``, so without it ``llm_call.call_seconds`` would carry
+    every attempt write, against design §The timed region excludes the write;
+    the recorder subtracts it.
+
+    The lock is for the sync client, which may run on several threads; asyncio
+    needs none, and a few integer operations are not worth a second code path.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.matched = 0
+        self.request_timeouts: list[dict] = []
+        self.write_seconds = 0.0
+
+    def count_match(self) -> int:
+        """Count one matched request and return its ``seq``."""
+        with self._lock:
+            self.matched += 1
+            return self.matched
+
+    def spent_writing(self, seconds: float) -> None:
+        """Add the socket's own seconds for one attempt's row."""
+        with self._lock:
+            self.write_seconds += seconds
+
+    def saw_timeout(self, timeout: dict) -> None:
+        """Publish one request's effective timeout, once per distinct value."""
+        with self._lock:
+            if timeout not in self.request_timeouts:
+                self.request_timeouts.append(dict(timeout))
 
 
 @dataclass(frozen=True)
@@ -49,13 +102,16 @@ class CallContext:
 
     Frozen, and replaced rather than mutated: a `contextvar` holding a mutable
     object would let one task's edit reach another's view of it, which is the
-    one property the choice of `contextvars` was making.
+    one property the choice of `contextvars` was making. ``tally`` is the stated
+    exception, and it is not one in substance: it is created with the context,
+    so it is never shared between two calls (see :class:`CallTally`).
     """
 
     run_id: uuid.UUID
     call_id: uuid.UUID
     stage: str | None
     case_id: str | None
+    tally: CallTally = field(default_factory=CallTally, compare=False, repr=False)
 
 
 _current_call: ContextVar[CallContext | None] = ContextVar(
@@ -119,8 +175,9 @@ class RunRegistry:
 
     **Built lazily and written even more lazily.** Constructing the row shells
     out to git, so a process that never calls a model never pays for it; and the
-    row is only *written* when a call is about to be recorded, so a run with no
-    calls leaves nothing behind.
+    row is only *written* when a call or an attempt is about to be recorded —
+    by the recorder or by the socket patch's writers (#432) — so a run that
+    recorded nothing leaves nothing behind.
 
     ``written`` is set only after a successful insert. A failed one leaves the
     flag down so the next call retries — which matters because ``llm_call.run_id``
@@ -131,22 +188,74 @@ class RunRegistry:
     both find ``written`` false and both insert; the statement is
     ``ON CONFLICT DO NOTHING``, so the second is a no-op. A lock would not help
     anyway — it cannot be held across the ``await`` that does the writing.
+
+    **The seam counters are the run's half of the header condition** (#15):
+    ``seam_matched`` counts every request the socket captured in this process,
+    inside a call or not, and ``seam_unmatched`` every request it saw and passed
+    through. They are in-process counts for the entry-point seam to write at
+    ``finish_run`` into the ``llm_run`` columns of the same names. Those *do*
+    take a lock — they are plain increments, held for nothing but the
+    increment, and the sync client may be on any thread. ``unattributed`` is the
+    ``seq`` of an attempt outside any call: its order among this run's
+    unattributed attempts, the only order the socket can give a request it
+    cannot attribute.
+
+    **Building the row does take a lock, and not that one.** Since #432 the
+    socket asks for the row from whatever thread a sync ``httpx.Client`` runs
+    on, and two threads that both found no row would each build one, each with
+    its own ``uuid4``: two ``run_id`` on the attempts, and one run opened (the
+    first to insert wins). Measured by rev-agent-432 on #432's pull request:
+    two threads behind a barrier and a 50 ms build gave two ``run_id``, 5 runs
+    of 5. So :meth:`row` takes ``_build_lock`` on every call and checks under
+    it, with no unlocked fast path, for the reason :mod:`src.db.engine` gives
+    for its own lazy builds: a double-checked lock makes each check redundant
+    alone and so untestable alone. It is a lock of its own because the build
+    runs git, and holding the counters' lock across a subprocess would stall
+    every count in the process behind it.
     """
 
     def __init__(self) -> None:
         self._row = None
         self.written = False
+        self._build_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self.seam_matched = 0
+        self.seam_unmatched = 0
+        self.unattributed = 0
+
+    def count_matched(self, *, attributed: bool) -> int | None:
+        """
+        Count one captured request. Returns the next unattributed ``seq`` when
+        the request belongs to no call, ``None`` when the call's tally gives it.
+        """
+        with self._lock:
+            self.seam_matched += 1
+            if attributed:
+                return None
+            self.unattributed += 1
+            return self.unattributed
+
+    def count_unmatched(self) -> None:
+        """Count one request the socket saw and passed through untouched."""
+        with self._lock:
+            self.seam_unmatched += 1
 
     def row(self):
-        """The ``LlmRun`` for this process, built on first ask."""
-        if self._row is None:
-            self._row = _build_run_row()
-        return self._row
+        """The ``LlmRun`` for this process, built once, on first ask, by one thread."""
+        with self._build_lock:
+            if self._row is None:
+                self._row = _build_run_row()
+            return self._row
 
     def reset(self) -> None:
         """Forget the run. For tests, and for a process starting a second run."""
-        self._row = None
+        with self._build_lock:
+            self._row = None
         self.written = False
+        with self._lock:
+            self.seam_matched = 0
+            self.seam_unmatched = 0
+            self.unattributed = 0
 
 
 def _build_run_row():

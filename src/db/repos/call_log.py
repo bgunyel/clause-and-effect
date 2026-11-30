@@ -3,8 +3,9 @@ The repository the rest of the code talks to. Two flavours, one set of rules.
 
 ``AsyncCallLog`` serves the judge path and ``SyncCallLog`` the product path,
 because an asyncpg connection is bound to the event loop that opened it and only
-one of the two engines is ever built in a given process (see
-:mod:`src.db.engine`). The two classes are deliberately parallel and the
+one of the two engines is ever built in a given process — save the socket
+patch's accepted exception, a process sending through both ``httpx`` clients
+(see :mod:`src.db.engine`). The two classes are deliberately parallel and the
 duplication is deliberate: the bodies differ only by ``await``, and the
 alternatives — a shared base with a hook per statement, or one class branching
 on a flag — both hide which path a reader is on, in a layer whose whole purpose
