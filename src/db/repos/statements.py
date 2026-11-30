@@ -40,7 +40,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Float, Numeric, Select, Update, select, update
+from sqlalchemy import Float, Numeric, Select, Update, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
@@ -185,7 +185,7 @@ def enrich_attempt(
     attempt_id: uuid.UUID,
     *,
     enriched_at: datetime,
-    routing_chain: str | None = None,
+    routing_chain: list | None = None,
     native_finish_reason: str | None = None,
     generation_time: float | None = None,
     latency: float | None = None,
@@ -220,11 +220,24 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
     The sweep's working set: attempts with a generation id and no stamp.
 
-    The predicate is written to match ``ix_llm_attempt_pending_enrichment``
-    exactly — a partial index is only used when the query's ``WHERE`` implies
-    the index's, and this table only grows, since nothing is ever deleted
-    (decision 19). Ordered oldest first so a sweep that hits its limit makes
-    progress through the backlog rather than re-reading the same newest rows.
+    The predicate **implies** ``ix_llm_attempt_pending_enrichment`` rather than
+    matching it: the 60 s rate floor is in the query and deliberately not in the
+    index. ``now() - interval`` is not immutable, so Postgres refuses it in an
+    index predicate — and the index's job, keeping the working set proportional
+    to pending rows, is unaffected by how often a pending row may be re-asked.
+    A partial index is used whenever the query's ``WHERE`` implies the index's,
+    which is why the weaker relation still does the work. This table only
+    grows, since nothing is ever deleted (decision 19). Ordered oldest first so
+    a sweep that hits its limit makes progress through the backlog rather than
+    re-reading the same newest rows.
+
+    **The floor is spelled with ``text()``, and this is not the ``text()`` the
+    departure-4 rule forbids.** That rule exists because ``onupdate`` is a
+    property of the statement, so a literal ``UPDATE`` leaves ``updated_at``
+    stale; this is a read, and no ``onupdate`` is in reach. The alternative,
+    ``func.now() - timedelta(seconds=60)``, compiles to ``now() - %(now_1)s``,
+    putting the constant in a bind parameter where a compiled-SQL literal cannot
+    see it — so a 60 s → 60 h mutation would stay green (#24 §6d, measured).
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -232,6 +245,12 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
         .where(attempt.enriched_at.is_(None))
         .where(attempt.generation_id.is_not(None))
         .where(attempt.llm_server == llm_server)
+        .where(
+            or_(
+                attempt.last_enrich_attempt_at.is_(None),
+                attempt.last_enrich_attempt_at < func.now() - text("interval '60 seconds'"),
+            )
+        )
         .order_by(attempt.started_at)
         .limit(limit)
     )

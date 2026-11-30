@@ -294,17 +294,29 @@ def test_the_call_insert_writes_the_metadata_column_by_its_database_name():
     assert "call_metadata" not in compiled
 
 
-def test_the_pending_set_matches_the_partial_index_predicate():
+def test_the_pending_set_implies_the_partial_index_predicate():
     """
-    Written to match `ix_llm_attempt_pending_enrichment` exactly. A partial
-    index is only used when the query's WHERE implies the index's, and the
-    table only grows — nothing is ever deleted.
+    The query's WHERE **implies** `ix_llm_attempt_pending_enrichment`'s rather
+    than matching it: the 60 s rate floor is in the query and deliberately not
+    in the index, since `now() - interval` is not immutable. A partial index is
+    used whenever the query's WHERE implies the index's, and the table only
+    grows — nothing is ever deleted.
+
+    The floor's constant is asserted inline, which is why the statement spells
+    it with `text()` rather than a `timedelta`: a bind parameter would hide it,
+    and a 60 s → 60 h mutation would stay green (#24 §6d).
     """
     compiled = sql(statements.pending_enrichment("openrouter", limit=10))
 
     assert "llm_attempt.enriched_at IS NULL" in compiled
     assert "llm_attempt.generation_id IS NOT NULL" in compiled
     assert "llm_attempt.llm_server = " in compiled
+    assert "llm_attempt.last_enrich_attempt_at IS NULL" in compiled
+    assert "now() - interval '60 seconds'" in compiled
+    assert (
+        "(llm_attempt.last_enrich_attempt_at IS NULL OR "
+        "llm_attempt.last_enrich_attempt_at < now() - interval '60 seconds')"
+    ) in compiled
     assert "ORDER BY llm_attempt.started_at" in compiled
     assert "LIMIT" in compiled
 

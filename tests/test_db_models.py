@@ -32,11 +32,32 @@ from datetime import datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import Float, MetaData, Numeric, String, Text, update
+from sqlalchemy import (
+    Boolean,
+    Float,
+    Integer,
+    MetaData,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    Uuid,
+    update,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from src.db.models import Base, CallStatus, LlmAttempt, LlmCall, LlmRun
+from src.db import models
+from src.db.models import (
+    Base,
+    CallStatus,
+    EnrichmentOutcome,
+    LlmAttempt,
+    LlmCall,
+    LlmRun,
+    MetadataHeader,
+    ServedProviderSource,
+)
 
 DIALECT = postgresql.dialect()
 
@@ -69,6 +90,8 @@ def test_llm_run_holds_one_row_per_process():
         "started_at",
         "finished_at",
         "hostname",
+        "seam_matched",
+        "seam_unmatched",
         "created_at",
         "updated_at",
     }
@@ -98,6 +121,10 @@ def test_llm_call_holds_what_the_caller_believed():
         "error_type",
         "error_message",
         "metadata",
+        "seam_matched",
+        "outer_deadline_seconds",
+        "outer_deadline_declared",
+        "request_timeouts",
         "created_at",
         "updated_at",
     }
@@ -107,24 +134,38 @@ def test_llm_attempt_holds_what_actually_happened():
     assert set(LlmAttempt.__table__.columns.keys()) == {
         "attempt_id",
         "call_id",
+        "run_id",
         "seq",
         "llm_server",
         "started_at",
         "generation_id",
+        "generation_id_header",
         "served_provider",
+        "served_provider_source",
+        "served_provider_alt",
         "model_alias",
+        "requested_slug",
+        "system_fingerprint",
+        "endpoints",
+        "openrouter_attempt",
+        "metadata_header",
         "http_status",
+        "error_type",
         "cost",
         "prompt_tokens",
         "completion_tokens",
         "reasoning_tokens",
         "finish_reason",
-        "request_seconds",
-        "routing_chain",
         "native_finish_reason",
         "generation_time",
+        "request_seconds",
+        "routing_chain",
         "latency",
+        "generation_record",
         "enriched_at",
+        "enrichment_outcome",
+        "enrich_attempts",
+        "last_enrich_attempt_at",
         "created_at",
         "updated_at",
     }
@@ -259,6 +300,9 @@ def test_no_table_creates_a_database_enum_type(model):
         (LlmCall, "model"),
         (LlmAttempt, "llm_server"),
         (LlmAttempt, "served_provider"),
+        (LlmAttempt, "served_provider_source"),
+        (LlmAttempt, "metadata_header"),
+        (LlmAttempt, "enrichment_outcome"),
     ],
 )
 def test_the_enumerated_columns_are_plain_text(model, name):
@@ -275,6 +319,24 @@ def test_the_enumerated_columns_are_plain_text(model, name):
 
 def test_call_status_carries_the_four_values_the_design_lists():
     assert {s.value for s in CallStatus} == {"OK", "STRUCTURE_PROBLEM", "TIMEOUT", "TRANSPORT_PROBLEM"}
+
+
+def test_the_attempt_vocabularies_carry_the_values_their_tickets_list():
+    """Written out from #14, #34 and #23; none of them is in the database."""
+    assert {s.value for s in ServedProviderSource} == {
+        "both_agree", "both_differ", "endpoints_only", "body_only",
+    }
+    assert {s.value for s in MetadataHeader} == {
+        "injected", "caller_enabled", "caller_other", "absent",
+    }
+    assert {s.value for s in EnrichmentOutcome} == {"FOUND", "ABSENT", "UNREACHABLE"}
+
+
+@pytest.mark.parametrize("vocabulary", ["ServedProviderSource", "MetadataHeader", "EnrichmentOutcome"])
+def test_the_attempt_vocabularies_carry_no_str_mixin(vocabulary):
+    """The same discipline as `CallStatus`: `.value` is the only way to the string."""
+    members = list(getattr(models, vocabulary))
+    assert all(not isinstance(member, str) for member in members)
 
 
 def test_call_status_members_are_not_their_own_values():
@@ -322,6 +384,21 @@ def test_no_table_carries_a_check_constraint_on_a_vocabulary_column():
         (LlmAttempt, "model_alias"),
         (LlmAttempt, "http_status"),
         (LlmAttempt, "finish_reason"),
+        (LlmAttempt, "generation_id_header"),
+        (LlmAttempt, "served_provider_source"),
+        (LlmAttempt, "served_provider_alt"),
+        (LlmAttempt, "requested_slug"),
+        (LlmAttempt, "system_fingerprint"),
+        (LlmAttempt, "endpoints"),
+        (LlmAttempt, "openrouter_attempt"),
+        (LlmAttempt, "native_finish_reason"),
+        (LlmAttempt, "generation_time"),
+        (LlmAttempt, "error_type"),
+        (LlmCall, "outer_deadline_seconds"),
+        # Written at `finish_run` beside `finished_at` (#15), so null exactly
+        # while the run is in progress or if it died.
+        (LlmRun, "seam_matched"),
+        (LlmRun, "seam_unmatched"),
     ],
 )
 def test_every_reported_metric_may_be_null(model, name):
@@ -348,10 +425,21 @@ def test_every_reported_metric_may_be_null(model, name):
         (LlmCall, "call_seconds"),
         (LlmCall, "started_at"),
         (LlmCall, "prompt_sha256"),
+        # 0 is a real zero — no request matched — not a missing value (#34).
+        (LlmCall, "seam_matched"),
+        # *Undeclared* is `False`, never null, so a forgotten declaration
+        # cannot read as *no deadline* (#385).
+        (LlmCall, "outer_deadline_declared"),
+        # An empty list means no matched request (#385).
+        (LlmCall, "request_timeouts"),
+        (LlmAttempt, "run_id"),
         (LlmAttempt, "seq"),
         (LlmAttempt, "llm_server"),
         (LlmAttempt, "started_at"),
         (LlmAttempt, "request_seconds"),
+        # Read off the request as sent, so "unknown" is unwritable (#34).
+        (LlmAttempt, "metadata_header"),
+        (LlmAttempt, "enrich_attempts"),
     ],
 )
 def test_what_the_writer_always_knows_is_required(model, name):
@@ -374,8 +462,24 @@ def test_an_unswept_attempt_has_no_enrichment_time():
     enrichment columns came back empty.
     """
     assert column(LlmAttempt, "enriched_at").nullable is True
-    for name in ("routing_chain", "native_finish_reason", "generation_time", "latency"):
+    for name in (
+        "routing_chain",
+        "latency",
+        "generation_record",
+        "enrichment_outcome",
+        "last_enrich_attempt_at",
+    ):
         assert column(LlmAttempt, name).nullable is True
+
+
+def test_an_unswept_attempt_has_been_looked_at_zero_times():
+    """
+    `enrich_attempts` is a count, so its absence is 0 and not null — and it is
+    the database's 0, so the socket's insert need not name it (#23).
+    """
+    server_default = column(LlmAttempt, "enrich_attempts").server_default
+    assert server_default is not None
+    assert str(server_default.arg) == "0"
 
 
 # --------------------------------------------------------------------------
@@ -423,6 +527,7 @@ def test_the_failed_output_column_has_no_length_limit():
         (LlmCall, "started_at"),
         (LlmAttempt, "started_at"),
         (LlmAttempt, "enriched_at"),
+        (LlmAttempt, "last_enrich_attempt_at"),
     ],
 )
 def test_every_timestamp_carries_its_timezone(model, name):
@@ -440,6 +545,39 @@ def test_the_json_columns_are_jsonb_not_json():
     assert isinstance(column(LlmRun, "git_dirty_paths").type, postgresql.JSONB)
     assert isinstance(column(LlmCall, "requested_provider").type, postgresql.JSONB)
     assert isinstance(column(LlmCall, "metadata").type, postgresql.JSONB)
+
+
+@pytest.mark.parametrize(
+    "model,name",
+    [
+        # `String` → JSONB: `provider_responses[]` verbatim, one object per
+        # upstream try, so refusals are counted from data rather than parsed
+        # back out of a rendering (#18).
+        (LlmAttempt, "routing_chain"),
+        (LlmAttempt, "generation_record"),
+        (LlmAttempt, "endpoints"),
+        (LlmCall, "request_timeouts"),
+    ],
+)
+def test_the_structured_evidence_columns_are_jsonb(model, name):
+    assert isinstance(column(model, name).type, postgresql.JSONB)
+
+
+def test_the_column_types_the_map_fixed():
+    """
+    Each written out as the type its ticket named. `openrouter_attempt` is
+    OpenRouter's own small counter, verbatim (#18); the deadline is seconds
+    (#385); the counters are counts.
+    """
+    assert isinstance(column(LlmAttempt, "openrouter_attempt").type, SmallInteger)
+    assert isinstance(column(LlmAttempt, "enrich_attempts").type, Integer)
+    assert isinstance(column(LlmAttempt, "generation_time").type, Float)
+    assert isinstance(column(LlmAttempt, "run_id").type, Uuid)
+    assert isinstance(column(LlmCall, "seam_matched").type, Integer)
+    assert isinstance(column(LlmCall, "outer_deadline_seconds").type, Float)
+    assert isinstance(column(LlmCall, "outer_deadline_declared").type, Boolean)
+    assert isinstance(column(LlmRun, "seam_matched").type, Integer)
+    assert isinstance(column(LlmRun, "seam_unmatched").type, Integer)
 
 
 @pytest.mark.parametrize(
@@ -496,6 +634,19 @@ def test_an_attempt_references_its_call_without_a_foreign_key():
     assert call_id.index is True
 
 
+def test_an_attempt_reaches_its_run_without_a_foreign_key():
+    """
+    Departure 6. 3a makes `call_id` nullable, so `run_id` is the only path from
+    an attempt written outside any call to its run — and it is unenforced for
+    3a's own reason: the socket writes the first attempts of a run before the
+    first call row, which is what opens the run, has landed.
+    """
+    run_id = column(LlmAttempt, "run_id")
+    assert list(run_id.foreign_keys) == []
+    assert run_id.nullable is False
+    assert run_id.index is True
+
+
 def test_the_constraint_names_come_from_the_naming_convention():
     """
     Alembic writes these names into migrations, and a later `drop_constraint`
@@ -514,9 +665,18 @@ def test_the_constraint_names_come_from_the_naming_convention():
 def test_the_enrichment_sweep_has_a_partial_index_matching_its_query():
     """
     The sweep reads `WHERE enriched_at IS NULL AND generation_id IS NOT NULL
-    AND llm_server = 'openrouter'`. A partial index stays proportional to the
-    rows still awaiting enrichment; a full one would grow with a table that
-    only ever grows, since nothing is ever deleted.
+    AND llm_server = 'openrouter' AND (last_enrich_attempt_at IS NULL OR
+    last_enrich_attempt_at < now() - interval '60 seconds')`. A partial index
+    stays proportional to the rows still awaiting enrichment; a full one would
+    grow with a table that only ever grows, since nothing is ever deleted.
+
+    **The index deliberately omits the 60 s floor, and this assertion
+    deliberately disagrees with the query's.** `now() - interval` is not
+    immutable, so Postgres refuses it in an index predicate, and the index's
+    job is unaffected by how often a pending row may be re-asked. The query's
+    `WHERE` implies this one rather than equalling it, which is all a partial
+    index needs. Adding the floor here to make the two agree would make this
+    test check a predicate the index cannot have.
     """
     index = next(
         ix
