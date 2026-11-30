@@ -417,6 +417,23 @@ brackets the bare invocation and stops before anything is written. A run's wall
 clock does include the writes; the per-call latency column does not. This was
 Bertan's correction on 2025-08-25 and it survives the redesign unchanged.
 
+**The socket's attempt writes are inside the timer, and are taken back out**
+([#432](https://github.com/bgunyel/clause-and-effect/issues/432)). The socket
+writes each attempt row inline, inside the caller's `ainvoke`, so the time
+from a response (or a raise) to the end of its row — the row built, the run
+opened, the row written — elapses while `llm_call()`'s timer runs. The socket
+adds that time to the call's `CallTally.write_seconds`, and the recorder
+subtracts it from `call_seconds`. Attempts within a call are sequential, so the
+sum does not overlap. What stays inside is the socket's work *before* each send,
+which parses the request body: 0.02 ms median for a 615-byte body and 0.10 ms
+with a 60 KB prompt (measured 2026-11-30).
+
+The write is also inside any **outer deadline**, and that is not taken back out:
+a deadline that fires during an attempt write cancels it, the row is counted as
+lost, and the caller sees `TimeoutError` for a request that was answered and
+billed. The alternative, moving the write off the request's path, is the queue
+the next paragraph rejects. The trade is put to Bertan on #432's pull request.
+
 **Writes are awaited inline, on both paths** — Bertan, 2026-08-26. A remote
 insert of tens of milliseconds against a call that takes seconds is noise, it is
 outside the timer, and the alternative — a background queue — has a failure mode
@@ -1040,7 +1057,7 @@ entry point has to remember to open one.
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
 | `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TIMEOUT` / `TRANSPORT_PROBLEM` |
-| `call_seconds` | wrapper | the bare invocation, timer stopped before the write |
+| `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432) |
 | `started_at` | wrapper | **departure 2** — places the call against the clock, not merely inside its run |
 | `generation_id`, `cost`, `finish_reason` | `response_metadata` | **what the caller believed** — the last attempt only |
 | `prompt_tokens`, `completion_tokens`, `reasoning_tokens` | `usage_metadata` | |
@@ -2071,9 +2088,11 @@ tested over fakes; the statements about it here were checked against the code at
 `dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
 throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
 The socket patch's statements were checked against the code at the commit
-that added it (#432), by the 34 tests of `tests/test_db_socket.py`, which
-replay the committed OpenRouter bodies and were mutation-swept with no
-survivors; none against live OpenRouter. Every statement about its seam, `llm_call_sync()`, a production
+that added it (#432), by `tests/test_db_socket.py`, which replays the committed
+OpenRouter bodies, and none against live OpenRouter. It was mutation-swept in
+review on #432's pull request, and the mutants that survived there are filed
+as [#449](https://github.com/bgunyel/clause-and-effect/issues/449) rather than
+fixed. Every statement about its seam, `llm_call_sync()`, a production
 caller of the repositories' `finish_run` and the enrichment sweep is still a
 specification.
 

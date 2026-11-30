@@ -60,6 +60,13 @@ class CallTally:
     ``request.extensions["timeout"]`` dicts seen across those attempts (#385);
     empty means no matched request, not *no limit*.
 
+    ``write_seconds`` is the time the socket spent *after* a response or a
+    raise, building and writing its rows, while this call's timer was running
+    (#432, review round 2 of #448). The socket writes inline, inside the
+    caller's ``ainvoke``, so without it ``llm_call.call_seconds`` would carry
+    every attempt write, against design §The timed region excludes the write;
+    the recorder subtracts it.
+
     The lock is for the sync client, which may run on several threads; asyncio
     needs none, and a few integer operations are not worth a second code path.
     """
@@ -68,12 +75,18 @@ class CallTally:
         self._lock = threading.Lock()
         self.matched = 0
         self.request_timeouts: list[dict] = []
+        self.write_seconds = 0.0
 
     def count_match(self) -> int:
         """Count one matched request and return its ``seq``."""
         with self._lock:
             self.matched += 1
             return self.matched
+
+    def spent_writing(self, seconds: float) -> None:
+        """Add the socket's own seconds for one attempt's row."""
+        with self._lock:
+            self.write_seconds += seconds
 
     def saw_timeout(self, timeout: dict) -> None:
         """Publish one request's effective timeout, once per distinct value."""

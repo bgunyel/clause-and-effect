@@ -294,8 +294,9 @@ class LlmCall(Base):
     requested_provider: Mapped[dict | None] = mapped_column(_jsonb())
 
     status: Mapped[str] = mapped_column(String, nullable=False)
-    # The bare invocation. The timer stops before the row is written, so this
-    # is the model's latency and not ours.
+    # The bare invocation. The timer stops before the row is written, and the
+    # socket's attempt writes — which happen inside it — are timed and
+    # subtracted (#432), so this is the model's latency and not ours.
     call_seconds: Mapped[float] = mapped_column(Float, nullable=False)
     # DEPARTURE 2. Not in the design's column list. Without it a call can be
     # placed no more precisely than its run, so two runs interleaved on one

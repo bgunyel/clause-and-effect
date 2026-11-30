@@ -412,6 +412,24 @@ def test_a_call_no_request_reached_records_real_zeroes():
     assert row.request_timeouts == []
 
 
+def test_the_socket_s_write_seconds_are_taken_out_of_the_call_s():
+    """
+    The socket writes inside the caller's timer and times its writes into the
+    tally (#432); the row's `call_seconds` is the caller's figure less those.
+    """
+    context = a_context()
+    context.tally.spent_writing(0.5)
+    context.tally.spent_writing(0.25)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 1.25
+
+
+def test_a_call_no_attempt_reached_keeps_the_caller_s_seconds():
+    assert build(call_seconds=12.5).call_seconds == 12.5
+
+
 def test_the_call_row_carries_what_the_socket_published_into_its_tally():
     """`seam_matched` and `request_timeouts` are the call's tally, not constants (#432)."""
     context = a_context()

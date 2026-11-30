@@ -24,6 +24,7 @@ fixture's teardown restores the originals.
 import asyncio
 import json
 import uuid
+from contextlib import nullcontext as _nothing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -925,22 +926,135 @@ def test_an_attempt_inside_a_call_opens_the_run_too(opened):
     assert opened == [("run", RUN_ID), ("attempt", 1)]
 
 
-def test_a_failed_run_open_is_retried_by_the_next_attempt(opened, monkeypatch):
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_failed_run_open_is_retried_by_the_next_attempt(opened, monkeypatch, client):
     tries = []
 
-    def refuse_then_open(self, run):
+    async def refuse_then_open_async(self, run):
         tries.append(run.run_id)
         return len(tries) > 1
 
-    monkeypatch.setattr(call_log.SyncCallLog, "record_run", refuse_then_open)
+    def refuse_then_open_sync(self, run):
+        tries.append(run.run_id)
+        return len(tries) > 1
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", refuse_then_open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", refuse_then_open_sync)
     transport = Transport(ok)
 
-    post_sync(transport)
-    post_sync(transport)
-    post_sync(transport)
+    for _ in range(3):
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
 
     assert tries == [RUN_ID, RUN_ID]
     assert [e for e in opened if e[0] == "attempt"] == [("attempt", 1), ("attempt", 2), ("attempt", 3)]
+
+
+class Clock:
+    """
+    A ``time.perf_counter`` that moves only when told to, by binary-exact
+    steps, so every duration below is a literal and nothing depends on load.
+    """
+
+    def __init__(self):
+        self.now = 1.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    import time
+
+    fake = Clock()
+    monkeypatch.setattr(time, "perf_counter", fake)
+    return fake
+
+
+@pytest.fixture
+def slow_writes(rows, clock, monkeypatch):
+    """
+    On the fake clock: opening the run takes 0.125 s, reading the body's cost
+    while the row is built 0.0625 s, and each attempt write 0.5 s. Three
+    distinct binary-exact steps, so a total says which of them were charged.
+    """
+    real_cost = socket_patch.wire.cost_of_body
+
+    def slow_cost(body):
+        clock.advance(0.0625)
+        return real_cost(body)
+
+    async def open_async(self, run):
+        clock.advance(0.125)
+        return True
+
+    def open_sync(self, run):
+        clock.advance(0.125)
+        return True
+
+    monkeypatch.setattr(socket_patch.wire, "cost_of_body", slow_cost)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
+
+    async def record_async(self, attempt):
+        clock.advance(0.5)
+        rows.append(attempt)
+        return True
+
+    def record_sync(self, attempt):
+        clock.advance(0.5)
+        rows.append(attempt)
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    return rows
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize("outcome", ["answered", "raised"])
+def test_the_socket_charges_its_write_to_the_call_and_not_to_the_request(
+    slow_writes, clock, client, outcome,
+):
+    """
+    0.25 s on the wire, then the socket's own work: the row built (0.0625 s,
+    an answered send only — a raised one reads no body), the run opened
+    (0.125 s) and the row written (0.5 s). The attempt's `request_seconds` is
+    the wire alone, and the call's tally holds all of the rest, for the
+    recorder to take back out of `call_seconds` (design §The timed region
+    excludes the write).
+    """
+    def answer(request):
+        clock.advance(0.25)
+        if outcome == "raised":
+            raise httpx.ConnectError("reset", request=request)
+        return replay(observed("hdr-1"))
+
+    context = a_call()
+    transport = Transport(answer)
+    with call_context(context), pytest.raises(httpx.ConnectError) if outcome == "raised" else _nothing():
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert slow_writes[0].request_seconds == 0.25
+    assert context.tally.write_seconds == (0.6875 if outcome == "answered" else 0.625)
+
+
+def test_a_bare_attempt_charges_no_call(slow_writes, clock):
+    transport = Transport(ok)
+
+    post_sync(transport)
+
+    assert len(slow_writes) == 1
+    assert slow_writes[0].call_id is None
 
 
 def test_the_call_counts_its_matches_and_their_distinct_timeouts(rows):
@@ -1065,6 +1179,48 @@ def test_the_sync_client_catches_a_base_exception_too(rows):
     assert raised.value is interrupt
     assert rows[0].error_type.endswith("Interrupt")
     assert rows[0].http_status is None
+
+
+def test_a_wrapped_calls_seconds_exclude_its_attempts_writes(slow_writes, clock, monkeypatch):
+    """
+    rev-agent-432's round-2 probe, on a fake clock: one request of 0.25 s whose
+    row costs the socket 0.6875 s to build, open the run for and write, inside
+    `llm_call()`. The call row says 0.25, not 0.9375 — the socket writes inside
+    the timer, and its seconds come back out.
+    """
+    from types import SimpleNamespace
+
+    from src.db.capture import recorder
+    from src.llm.call import llm_call
+
+    calls = []
+
+    async def record_call(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(recorder, "record_call", record_call)
+
+    def answer(request):
+        clock.advance(0.25)
+        return replay(observed("hdr-1"))
+
+    transport = Transport(answer)
+
+    class Runnable:
+        async def ainvoke(self, prompt):
+            async with httpx.AsyncClient(transport=transport.async_()) as client:
+                await client.post(COMPLETIONS, content=b"{}")
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    asyncio.run(llm_call(
+        Runnable(), "the prompt", stage="A2",
+        model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+    ))
+
+    assert calls[0].call_seconds == 0.25
+    assert slow_writes[0].request_seconds == 0.25
 
 
 def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatch):

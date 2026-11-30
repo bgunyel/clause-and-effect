@@ -98,6 +98,24 @@ cancellation, a Ctrl-C: it is counted as a failed write and allowed to
 propagate, because swallowing a cancellation is worse than losing the row. The
 original rides as its ``__context__``.
 
+**The write is inside the caller's timer, and its seconds are taken back
+out.** Writing inline means writing inside ``ainvoke``, so inside
+:func:`~src.llm.call.llm_call`'s timer and inside any outer deadline. The time
+from the response (or the raise) to the end of the write — the row built, the
+run opened, the row written — is added to the call's ``CallTally.write_seconds``,
+and the recorder subtracts it from ``call_seconds``, which keeps design §The
+timed region excludes the write true of the column. What is *not* taken out:
+steps 0-4 before the send, which parse the request body — measured
+2026-11-30 at a median of 0.02 ms for ``hdr-1``'s 615-byte body and 0.10 ms
+with a 60 KB prompt; the first request in a process also imports the models,
+208 ms, which :func:`~src.llm.call.llm_call` has already paid before its timer
+starts — and the time an outer deadline spends
+waiting on the write. **That last is a trade, stated rather than fixed**: a
+deadline that fires during the write cancels it, the row is counted as lost,
+and the caller gets ``TimeoutError`` for a request that was answered and
+billed. Moving the write off the request's path is what #385 declined, because
+a queue loses rows at exit.
+
 **Installed only by an explicit call, never on import**, and at most once:
 :func:`install` checks for its own mark on the methods it would wrap, so two
 installs leave one wrapping and every attempt is written once.
@@ -532,6 +550,33 @@ def _write_sync(row) -> None:
         raise
 
 
+async def _record_async(pending: _Pending, request, response, *, error, body_read) -> None:
+    """
+    Build and write one row, and charge the time to the call's tally.
+
+    In a ``finally``, so a write a second interrupt cut short is still charged
+    for the seconds it did take.
+    """
+    began = time.perf_counter()
+    try:
+        await _write_async(
+            _finish(pending, request, response, error=error, body_read=body_read)
+        )
+    finally:
+        if pending.context is not None:
+            pending.context.tally.spent_writing(time.perf_counter() - began)
+
+
+def _record_sync(pending: _Pending, request, response, *, error, body_read) -> None:
+    """The sync client's counterpart of :func:`_record_async`."""
+    began = time.perf_counter()
+    try:
+        _write_sync(_finish(pending, request, response, error=error, body_read=body_read))
+    finally:
+        if pending.context is not None:
+            pending.context.tally.spent_writing(time.perf_counter() - began)
+
+
 def _wrap_async(original):
     async def send(self, request, *, stream=False, **kwargs):
         pending = _begin(request)
@@ -547,10 +592,10 @@ def _wrap_async(original):
                     await response.aclose()
                     raise
         except BaseException as exc:
-            await _write_async(_finish(pending, request, response, error=exc, body_read=False))
+            await _record_async(pending, request, response, error=exc, body_read=False)
             raise
         try:
-            await _write_async(_finish(pending, request, response, error=None, body_read=not stream))
+            await _record_async(pending, request, response, error=None, body_read=not stream)
         except BaseException:
             await response.aclose()
             raise
@@ -576,10 +621,10 @@ def _wrap_sync(original):
                     response.close()
                     raise
         except BaseException as exc:
-            _write_sync(_finish(pending, request, response, error=exc, body_read=False))
+            _record_sync(pending, request, response, error=exc, body_read=False)
             raise
         try:
-            _write_sync(_finish(pending, request, response, error=None, body_read=not stream))
+            _record_sync(pending, request, response, error=None, body_read=not stream)
         except BaseException:
             response.close()
             raise
