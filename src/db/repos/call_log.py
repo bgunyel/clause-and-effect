@@ -10,12 +10,21 @@ alternatives — a shared base with a hook per statement, or one class branching
 on a flag — both hide which path a reader is on, in a layer whose whole purpose
 is that a failure on one path must not reach the other.
 
-**Nothing here raises.** Design §Failure policy: a logging failure must never
-fail a judged call, and must never be silent. Every method returns whether the
-write landed, counts itself in :data:`~src.db.repos.ledger.LEDGER`, and logs the
-first failure of each kind. A caller that wants to know can read the return
-value; a caller that does not may ignore it, which is the common case and the
-reason the return type is a plain ``bool``.
+**Nothing here raises**, with one stated exception. Design §Failure policy: a
+logging failure must never fail a judged call, and must never be silent. Every
+write method returns whether the write landed, counts itself in
+:data:`~src.db.repos.ledger.LEDGER`, and logs the first failure of each kind. A
+caller that wants to know can read the return value; a caller that does not may
+ignore it, which is the common case and the reason the return type is a plain
+``bool``.
+
+The acceptance reads (#429) return their shaped result, or ``None`` when the
+read did not run, and count a failure in the same ledger. That is the ledger
+:meth:`pending_enrichment` already reports to, so a read that fails shows in
+the run's ledger line as a write that did not land. The exception is
+``joint_refusal``, which raises ``ValueError`` on a malformed candidate set
+before any query: that is the caller's bug, raised where it was made, and
+reads are not on a judged call's path.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -68,12 +77,20 @@ logger = logging.getLogger(__name__)
 # call sites, so the two flavours cannot drift apart on the one option that
 # decides how many round trips a row costs.
 AUTOCOMMIT = {"isolation_level": "AUTOCOMMIT"}
+# For the acceptance reads. True cost runs two statements, and under the
+# default READ COMMITTED each takes its own snapshot, so rows landing between
+# them would make the attempt and call levels disagree by construction. One
+# snapshot for every statement of a read.
+ONE_SNAPSHOT = {"isolation_level": "REPEATABLE READ"}
 
 T = TypeVar("T")
 
 
 class AsyncCallLog:
-    """The judge path's repository. Every method is a coroutine and none raise."""
+    """
+    The judge path's repository. Every method is a coroutine, and none raise
+    except ``joint_refusal`` on a malformed candidate set.
+    """
 
     async def record_run(self, run: LlmRun) -> bool:
         """Open a run, or notice it is already open. Idempotent by ON CONFLICT."""
@@ -167,11 +184,11 @@ class AsyncCallLog:
     async def joint_refusal(
         self, *, candidate_sets: Mapping[str, Iterable[Collection[str]]]
     ) -> reads.JointRefusal | None:
-        """Raises ``ValueError`` on an empty candidate set, before any query."""
-        reads.validate_candidate_sets(candidate_sets)
+        """Raises ``ValueError`` on a malformed candidate set, before any query."""
+        named = reads.validate_candidate_sets(candidate_sets)
         return await self._read(
             lambda: [reads.joint_refusal()],
-            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=candidate_sets),
+            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
             what="joint refusal",
         )
 
@@ -206,13 +223,16 @@ class AsyncCallLog:
 
         Built inside the ``try`` for :meth:`_write`'s reason. The shaping is
         inside it too: a row the shaping cannot read costs the read, counted,
-        and never the caller.
+        and never the caller. Every statement runs in one ``REPEATABLE READ``
+        snapshot (``ONE_SNAPSHOT``), and the transaction is rolled back on
+        close, which is all a read needs.
         """
         if not engine_module.is_enabled():
             return None
         try:
             row_sets = []
             async with engine_module.get_async_engine().connect() as conn:
+                await conn.execution_options(**ONE_SNAPSHOT)
                 for statement in build():
                     result = await conn.execute(statement)
                     row_sets.append([tuple(row) for row in result.all()])
@@ -322,11 +342,11 @@ class SyncCallLog:
     def joint_refusal(
         self, *, candidate_sets: Mapping[str, Iterable[Collection[str]]]
     ) -> reads.JointRefusal | None:
-        """Raises ``ValueError`` on an empty candidate set, before any query."""
-        reads.validate_candidate_sets(candidate_sets)
+        """Raises ``ValueError`` on a malformed candidate set, before any query."""
+        named = reads.validate_candidate_sets(candidate_sets)
         return self._read(
             lambda: [reads.joint_refusal()],
-            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=candidate_sets),
+            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
             what="joint refusal",
         )
 
@@ -362,6 +382,7 @@ class SyncCallLog:
         try:
             row_sets = []
             with engine_module.get_sync_engine().connect() as conn:
+                conn.execution_options(**ONE_SNAPSHOT)
                 for statement in build():
                     row_sets.append([tuple(row) for row in conn.execute(statement).all()])
             return shape(*row_sets)

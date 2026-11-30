@@ -37,21 +37,6 @@ def sql(statement) -> str:
     return str(statement.compile(dialect=postgresql.dialect()))
 
 
-def sql_literal(statement) -> str:
-    """
-    The statement with every bound constant rendered inline.
-
-    #24 §6d's reason, applied to the reads: a constant left in a bind parameter
-    is invisible to a compiled-SQL literal, so a test can pin the enum values a
-    predicate compares against only once they are rendered inline.
-    """
-    return str(
-        statement.compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-        )
-    )
-
-
 RUN_A = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 RUN_B = uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 
@@ -282,25 +267,36 @@ def test_the_distribution_is_split_by_declared_deadline_and_never_pooled():
     assert read.by_deadline == {120.0: {1: 30, 2: 4}, None: {1: 9, 3: 1}}
 
 
-def test_a_seen_call_with_no_attempt_rows_stays_in_the_distribution_as_a_zero():
-    """``seam_matched > 0`` with no attempt children is a write gap, and visible."""
-    rows = [("openrouter", 1, True, None, 0, 2)]
+def test_a_call_with_fewer_attempt_rows_than_matches_is_a_write_gap_not_fewer_retries():
+    """
+    #34: ``seam_matched > attempts`` is a write gap. Left in the distribution,
+    a call that matched three requests and kept two rows would read as a call
+    that retried once, so storage loss would pass for fewer retries.
+    """
+    rows = [
+        ("openrouter", 1, True, None, 0, 2),
+        ("openrouter", 3, True, None, 2, 1),
+        ("openrouter", 2, True, None, 2, 5),
+    ]
 
     read = reads.shape_attempts_per_call(rows, llm_server="openrouter")
 
-    assert read.by_deadline == {None: {0: 2}}
+    assert read.by_deadline == {None: {2: 5}}
+    assert read.n_write_gap == 3
 
 
 def test_every_excluded_call_is_counted_once_under_its_first_ground():
     """
-    Three grounds, in order: another server, headerless, undeclared deadline.
-    The headerless row here is also undeclared and is counted only as
-    headerless, so read plus excluded is every call there was: 5 + 7 + 11 + 13.
+    Four grounds, in order: another server, headerless, write gap, undeclared
+    deadline. The headerless row is also undeclared and the write-gap row is
+    also undeclared, and each is counted once, under its first ground. So read
+    plus excluded is every call there was: 5 + 7 + 11 + 3 + 13.
     """
     rows = [
         ("openrouter", 1, True, 60.0, 1, 5),
         ("groq", 0, False, None, 0, 7),
         ("openrouter", 0, False, None, 0, 11),
+        ("openrouter", 2, False, None, 1, 3),
         ("openrouter", 1, False, None, 1, 13),
     ]
 
@@ -310,6 +306,7 @@ def test_every_excluded_call_is_counted_once_under_its_first_ground():
         by_deadline={60.0: {1: 5}},
         n_other_server=7,
         n_headerless=11,
+        n_write_gap=3,
         n_undeclared_deadline=13,
     )
 
@@ -491,6 +488,24 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     assert sum(g.n_attempts for g in variance.groups.values()) == 1
 
 
+def test_an_unreadable_only_is_an_unknown_regime_and_never_split_into_letters():
+    """
+    ``set("Baidu")`` is five one-letter providers. A routing request whose
+    ``only`` is not a list of strings, or which is not an object at all, does
+    not say what the call asked for, so it is an unknown regime.
+    """
+    rows = [
+        (RUN_A, False, "m", {"only": "Baidu"}, "injected", "Baidu", 1),
+        (RUN_A, False, "m", {"only": [3]}, "injected", "Baidu", 2),
+        (RUN_A, False, "m", ["only"], "injected", "Baidu", 4),
+    ]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert variance.groups == {}
+    assert variance.n_unknown_regime == 7
+
+
 def test_header_carried_is_injected_or_caller_enabled_and_nothing_else():
     """Written as literals: a caller's ``disabled`` is ``caller_other`` (#34)."""
     assert reads.HEADER_CARRIED == frozenset({"injected", "caller_enabled"})
@@ -647,6 +662,15 @@ def test_every_attempt_without_a_readable_chain_is_counted_once_under_its_first_
     )
 
 
+def test_a_chain_under_an_unreadable_only_is_an_unknown_regime():
+    rows = [(False, MINIMAX, {"only": "Venice"}, False, [entry("Venice", 429)], 1)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
+
+    assert read.groups == {}
+    assert read.n_unknown_regime == 1
+
+
 def test_a_model_with_no_candidate_set_named_yields_no_group():
     rows = [(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 1)]
 
@@ -661,6 +685,12 @@ def test_an_empty_candidate_set_is_refused_rather_than_vacuously_refusing():
     """
     with pytest.raises(ValueError, match="empty candidate set"):
         reads.shape_joint_refusal([], candidate_sets={MINIMAX: [set()]})
+
+
+def test_a_bare_string_is_refused_as_a_candidate_set():
+    """``"Venice"`` would otherwise be read as the six providers V, e, n, i, c, e."""
+    with pytest.raises(ValueError, match="not a string"):
+        reads.shape_joint_refusal([], candidate_sets={MINIMAX: ["Venice"]})
 
 
 # --------------------------------------------------------------------------
@@ -714,6 +744,11 @@ class _Rows:
     def __init__(self, answers: list[list[tuple]]):
         self.answers = list(answers)
         self.executed: list = []
+        self.options: list = []
+
+    def execution_options(self, **options):
+        self.options.append(options)
+        return self
 
     def execute(self, statement):
         self.executed.append(statement)
@@ -728,6 +763,9 @@ class _Rows:
 
 
 class _AsyncRows(_Rows):
+    async def execution_options(self, **options):
+        return _Rows.execution_options(self, **options)
+
     async def execute(self, statement):
         return _Rows.execute(self, statement)
 
@@ -827,3 +865,37 @@ def test_an_empty_candidate_set_raises_to_the_caller_before_any_query(flavour, e
     with pytest.raises(ValueError, match="empty candidate set"):
         resolve(flavour().joint_refusal(candidate_sets={MINIMAX: [()]}))
     assert LEDGER.attempted == 0
+
+
+def test_a_read_takes_one_snapshot_for_all_of_its_statements(flavour, enabled, monkeypatch):
+    """
+    True cost runs two statements. Under ``READ COMMITTED`` each takes its own
+    snapshot, so rows landing between them would make the two levels disagree
+    by construction. ``REPEATABLE READ`` holds one snapshot for both.
+    """
+    connection = answering(monkeypatch, flavour, [[], []])
+
+    resolve(flavour().true_cost_per_run())
+
+    assert connection.options == [{"isolation_level": "REPEATABLE READ"}]
+
+
+def test_candidate_sets_given_as_a_generator_are_read_and_not_used_up(
+    flavour, enabled, monkeypatch
+):
+    """
+    The sets are validated before the query and read again by the shaping. A
+    generator consumed by the first pass would leave the second with nothing,
+    and the model would silently yield no group.
+    """
+    answering(monkeypatch, flavour, [[(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 1)]])
+
+    read = resolve(flavour().joint_refusal(
+        candidate_sets={MINIMAX: (members for members in [{"Venice"}])}
+    ))
+
+    assert read.groups == {
+        (MINIMAX, None, ("Venice",)): reads.RefusalCount(
+            n_covering=1, n_joint_refusal=1, n_not_covering=0
+        )
+    }

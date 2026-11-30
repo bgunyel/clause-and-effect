@@ -18,8 +18,9 @@ with no database (``tests/test_db_reads.py``).
 
 **No filter is silent.** Every read returns its value together with the counts
 it excluded. Where a read depends on a predicate, such as *header carried*,
-*deadline declared* or *regime known*, its statement **groups by** the
-predicate rather than filtering on it in ``WHERE``. The shaping then sorts each
+*deadline declared* or *regime known*, its statement **groups by** the raw
+column, or by a parameter-free expression such as ``cost IS NULL``, rather than
+filtering on it in ``WHERE``. The shaping then sorts each
 group into the read or into a named exclusion count. A ``WHERE`` would drop
 rows that nothing could count afterwards. A row excluded on two grounds is
 counted once, under the first ground in the order each result documents, so
@@ -42,7 +43,8 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
+from typing import Any
 
 from sqlalchemy import Select, func, select
 
@@ -282,8 +284,7 @@ class AttemptsPerCall:
     declared outer deadline in seconds, with ``None`` for *declared none*, to a
     distribution ``{attempts: calls}``. A deadline truncates exactly the retry
     storms this counts, so two deadlines are two conditions and are never
-    pooled (R-g). A ``0`` bucket is a call the seam saw that has no attempt rows,
-    which is storage loss and is left in on purpose.
+    pooled (R-g).
 
     Excluded, each call once, under the first ground in this order:
 
@@ -291,6 +292,9 @@ class AttemptsPerCall:
       captures OpenRouter alone, so such a call has no attempts to count.
     - ``n_headerless``: ``seam_matched = 0``. The seam never saw the call, so
       its attempt count says nothing about retries (#34).
+    - ``n_write_gap``: ``seam_matched`` greater than the call's attempt rows
+      (#34). Some attempts the seam saw did not land, so the row count is a
+      lower bound. Left in, storage loss would read as fewer retries.
     - ``n_undeclared_deadline``: ``outer_deadline_declared`` is false. A
       forgotten declaration must not read as *no deadline* (#385).
     """
@@ -298,6 +302,7 @@ class AttemptsPerCall:
     by_deadline: dict[float | None, dict[int, int]]
     n_other_server: int
     n_headerless: int
+    n_write_gap: int
     n_undeclared_deadline: int
 
 
@@ -362,12 +367,14 @@ def shape_attempts_per_call(
 ) -> AttemptsPerCall:
     """``llm_server`` is the ``LlmServers.value`` the socket captures."""
     by_deadline: dict[float | None, dict[int, int]] = {}
-    n_other_server = n_headerless = n_undeclared_deadline = 0
+    n_other_server = n_headerless = n_write_gap = n_undeclared_deadline = 0
     for server, seam_matched, declared, deadline, n_attempts, n_calls in rows:
         if server != llm_server:
             n_other_server += n_calls
         elif seam_matched == 0:
             n_headerless += n_calls
+        elif seam_matched > n_attempts:
+            n_write_gap += n_calls
         elif not declared:
             n_undeclared_deadline += n_calls
         else:
@@ -377,6 +384,7 @@ def shape_attempts_per_call(
         by_deadline=by_deadline,
         n_other_server=n_other_server,
         n_headerless=n_headerless,
+        n_write_gap=n_write_gap,
         n_undeclared_deadline=n_undeclared_deadline,
     )
 
@@ -499,8 +507,9 @@ class ProviderVariance:
     - ``n_unattributed``: no call row to reach the model through. That is a
       bypass, which the bypass read reports, or a call write that has not
       landed.
-    - ``n_unknown_regime``: ``requested_provider`` is null, so what the call
-      asked for is not recorded.
+    - ``n_unknown_regime``: ``requested_provider`` is null, or holds no
+      readable ``only`` (see ``_only_of``), so what the call asked for is not
+      known.
     - ``n_headerless``: the request did not carry the header. Under it,
       ``served_provider`` may be read from the body alone, a different
       observation state, so the two conditions are not pooled.
@@ -552,11 +561,28 @@ def provider_variance() -> Select:
     )
 
 
-def _only_of(requested_provider: dict[str, Any]) -> tuple[str, ...] | None:
-    """``only``'s contents as a sorted tuple of distinct names, or ``None``."""
+# Returned by `_only_of` for a routing request it cannot read, which is then
+# an unknown regime. A sentinel and not `None`, which is a readable answer:
+# routing with no `only`.
+_UNREADABLE = object()
+
+
+def _only_of(requested_provider: Any) -> Any:
+    """
+    ``only``'s contents as a sorted tuple of distinct names, ``None`` when the
+    request sent no ``only``, or ``_UNREADABLE``.
+
+    Unreadable is a request that is not an object, or an ``only`` that is not a
+    list of strings. ``set("Baidu")`` is five one-letter providers, so a string
+    is refused here rather than iterated.
+    """
+    if not isinstance(requested_provider, dict):
+        return _UNREADABLE
     only = requested_provider.get("only")
     if only is None:
         return None
+    if not isinstance(only, list) or not all(isinstance(name, str) for name in only):
+        return _UNREADABLE
     return tuple(sorted(set(only)))
 
 
@@ -566,7 +592,7 @@ def shape_provider_variance(rows: Iterable[tuple[Any, ...]]) -> ProviderVariance
     for run_id, unattributed, model, requested_provider, header, provider, n in rows:
         if unattributed:
             n_unattributed += n
-        elif requested_provider is None:
+        elif requested_provider is None or _only_of(requested_provider) is _UNREADABLE:
             n_unknown_regime += n
         elif header not in HEADER_CARRIED:
             n_headerless += n
@@ -649,7 +675,7 @@ class JointRefusal:
 
     Excluded, each attempt once, under the first ground in this order:
     ``n_unattributed`` (no call row), ``n_unknown_regime`` (``requested_provider``
-    null), ``n_unswept`` (``enriched_at`` null, since the chain is phase 2),
+    null or unreadable, as in :class:`ProviderVariance`), ``n_unswept`` (``enriched_at`` null, since the chain is phase 2),
     ``n_no_chain`` (swept and no chain, or an empty one), and
     ``n_unreadable_chain`` (not a list of objects each with a string
     ``provider_name`` and an integer ``status``). This read is entirely a
@@ -720,20 +746,25 @@ def validate_candidate_sets(
     candidate_sets: Mapping[str, Iterable[Collection[str]]],
 ) -> dict[str, list[tuple[str, ...]]]:
     """
-    The sets as sorted tuples, or ``ValueError`` on an empty one.
+    The sets as sorted tuples, or ``ValueError`` on an empty one or a string.
 
     ``all([])`` is ``True``, so an empty set would read as covered and jointly
-    refused by every chain. The repository calls this before it reaches the
-    database, so a caller's bug raises to the caller and is not absorbed as a
-    failed read.
+    refused by every chain. A string is a collection of its letters, so
+    ``"Venice"`` would be six providers. The repository calls this before it
+    reaches the database and hands the shaping what it returns, so a caller's
+    bug raises to the caller and is not absorbed as a failed read, and a
+    generator is read once and not used up.
     """
-    named = {
-        model: [tuple(sorted(set(members))) for members in sets]
-        for model, sets in candidate_sets.items()
-    }
-    for model, sets in named.items():
-        if any(not members for members in sets):
-            raise ValueError(f"empty candidate set for {model!r}")
+    named: dict[str, list[tuple[str, ...]]] = {}
+    for model, sets in candidate_sets.items():
+        named[model] = []
+        for members in sets:
+            if isinstance(members, str):
+                raise ValueError(f"candidate set for {model!r} is not a string: {members!r}")
+            normalised = tuple(sorted(set(members)))
+            if not normalised:
+                raise ValueError(f"empty candidate set for {model!r}")
+            named[model].append(normalised)
     return named
 
 
@@ -753,7 +784,8 @@ def shape_joint_refusal(
         if unattributed:
             n_unattributed += n
             continue
-        if requested_provider is None:
+        only = None if requested_provider is None else _only_of(requested_provider)
+        if requested_provider is None or only is _UNREADABLE:
             n_unknown_regime += n
             continue
         if unswept:
@@ -766,7 +798,6 @@ def shape_joint_refusal(
         if refused is None:
             n_unreadable += n
             continue
-        only = _only_of(requested_provider)
         for members in named.get(model, []):
             tally = counts.setdefault((model, only, members), [0, 0, 0])
             if all(member in refused for member in members):

@@ -1494,11 +1494,12 @@ judged against are pre-registered in
 [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md),
 and the module cites them rather than restating them.
 
-Three rules hold across all seven:
+Four rules hold across all seven:
 
 - **No filter is silent.** A read that depends on a predicate, such as *header
   carried*, *deadline declared*, *regime known* or *swept*, groups by the raw
-  columns instead of filtering in `WHERE`. The shaping function sorts each group
+  column, or by a parameter-free expression such as `cost IS NULL`, instead of
+  filtering in `WHERE`. The shaping function sorts each group
   into the read or into a named exclusion count. A row excluded on two grounds
   is counted once, under the first ground in the order its result documents.
   So what was read plus what was excluded is always what was there.
@@ -1511,7 +1512,16 @@ Three rules hold across all seven:
 - **A failed read is `None`**, not an empty result. That differs from
   `pending_enrichment`, whose empty list is harmless when it is wrong. An empty
   bypass count is a clean bill of health, and a read that did not run must not
-  be able to issue one.
+  be able to issue one. The failure is counted in `LEDGER`, the ledger
+  `pending_enrichment` already reports to. So a failed read shows in the run's
+  ledger line as a write that did not land.
+- **One snapshot per read.** Every statement of a read runs in one
+  `REPEATABLE READ` transaction. True cost runs two statements, and under
+  `READ COMMITTED` rows landing between them would make its two levels
+  disagree by construction.
+
+The reads return their exclusion counts and print nothing. Printing them in a
+run's report belongs to whoever calls them.
 
 **`only` and `served_provider` are not known to share a namespace.**
 `served_provider` is OpenRouter's display name, verbatim (`Baidu`). A pin's
