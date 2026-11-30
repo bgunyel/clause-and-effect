@@ -94,8 +94,9 @@ logical call) / `llm_attempt` (per upstream HTTP request). It sits directly unde
 `src/` because both the product and judge paths make model calls. `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage. See `docs/design/llm-call-log.md` for what is built and
-what is still specification — `llm_call_sync()`, the socket patch and the
-enrichment sweep do not exist yet, so `llm_attempt` is never written.
+what is still specification — `llm_call_sync()`, the socket patch, the seam
+that installs it and the enrichment sweep do not exist yet, so `llm_attempt` is
+never written.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so

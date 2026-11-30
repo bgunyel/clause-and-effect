@@ -29,7 +29,8 @@ predicate — and the query's ``WHERE`` implies the index's, which is all a
 partial index needs.
 
 **Applied to the live instance 2026-11-30** (#431), after the acceptance reads
-(#429, #430) had had the chance to surface a schema gap. All three tables were
+(#429, #430) had been written against this revision's schema, which is how they
+could have surfaced a gap; none had run against live data. All three tables were
 counted at 0 rows immediately before ``upgrade head``, so the ``NOT NULL``
 columns without a default needed no back-fill. The ``alembic check`` that
 followed came back empty. The commands and their output are on #431. Before

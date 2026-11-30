@@ -6,8 +6,8 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, just after the second revision's apply (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set now writes `llm_run` and `llm_call` rows that nothing deletes |
-> | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, just after the second revision's apply (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point and writes `llm_run.seam_*` at `finish_run`, the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1885,12 +1885,19 @@ match, and no number was spent.
 - **Only the logical-call half captures.** The async `llm_call()` wrapper and
   the capture contexts (`src/db/capture/`) are built and wired at all five
   judge stages. With the schema live since 2026-11-30 (#431), a judged run with
-  `DB_URL` set writes an `llm_run` row and an `llm_call` row per logical call.
-  The socket patch, `llm_call_sync()`, the entry-point seam and the sweep are
-  unbuilt. So `llm_attempt` is never written, the product path is not logged,
-  and each `llm_call` row carries the constants recorded below in place of the
-  call context's values. Until they exist, this document is still partly a
-  specification.
+  `DB_URL` set should write an `llm_run` row and an `llm_call` row per logical
+  call. That is **reasoned** from the code (`src/llm/call.py` →
+  `recorder.record_call`), not observed live: a wrapper-built `llm_call` row has
+  landed at head only on the throwaway Postgres 17 (#428), and the live
+  repository writes were observed on 2026-08-26 at the first revision's column
+  set. A refusal only the live instance makes would be counted in `LEDGER`, not
+  raised, so the first judged run with `DB_URL` set is the observation, and its
+  rows want counting. `llm_call_sync()`, the socket patch, the seam that
+  installs it from an entry point and writes `llm_run.seam_*` at `finish_run`,
+  and the enrichment sweep are unbuilt. So `llm_attempt` is never written, the
+  product path is not logged, and each `llm_call` row carries the constants
+  recorded below in place of the call context's values. Until they exist, this
+  document is still partly a specification.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular
@@ -1964,11 +1971,12 @@ applied once, and refused: `routing_chain` cannot be cast to JSONB without a
 [#431](https://github.com/bgunyel/clause-and-effect/issues/431).**
 
 Between the models reaching the map's column set (#428) and this apply, the
-code and the live tables disagreed. A judged run with `DB_URL` set had each
-`llm_call` insert refused, because the insert names `seam_matched` and the live
-table lacked it. The refusal was counted in `LEDGER`. The run's `llm_run` row
-was not refused, since its insert names none of the new columns. So each such
-run would have left an `llm_run` row with no `llm_call` children.
+code and the live tables disagreed. Reasoned from the code, and not observed: a
+judged run with `DB_URL` set in that window would have had each `llm_call`
+insert refused, because the insert names `seam_matched` and the live table
+lacked it, and counted in `LEDGER`; its `llm_run` row, whose insert names none
+of the new columns, would have landed. Such a run leaves an `llm_run` row with
+no `llm_call` children, which is why those were counted below.
 
 What was checked on the live instance:
 
@@ -1996,9 +2004,12 @@ The full commands and their output are on the ticket.
 **Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
 storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
 the migration environment 9, the repositories 33), each file mutation-swept with
-no survivors. **The capture half is verified against nothing, because it does
-not exist**: every statement about the wrapper, the `contextvar`, the socket
-patch and the enrichment sweep is a specification.
+no survivors. At that commit the capture half did not exist. Its logical-call
+half — the wrapper, the contexts and the recorder — has been built since, and is
+tested over fakes; a wrapper-built `llm_call` row has been written at head on a
+throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
+Every statement about the socket patch, its seam, `llm_call_sync()` and the
+enrichment sweep is still a specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
