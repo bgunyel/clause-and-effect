@@ -3,9 +3,9 @@ Which run, which call, which case — and how the socket gets to know.
 
 Three scopes, each with a different lifetime and a different owner:
 
-- **The run** is the process. Built once, lazily, by the first call that needs
-  it, so no entry point has to remember to open one and a script that never
-  calls a model never writes a row.
+- **The run** is the process. Built once, lazily, by the first call or attempt
+  row that needs it, so no entry point has to remember to open one and a script
+  that never calls a model never writes a row.
 - **The case** is set by whoever is iterating cases — a probe, the judge driver
   — and read by every call underneath it. It is a `contextvar` rather than an
   argument because the five stage functions take a question and an answer, not a

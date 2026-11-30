@@ -258,7 +258,10 @@ def test_unset_columns_are_omitted_so_the_server_defaults_apply():
 
 
 def test_a_run_insert_does_nothing_when_the_run_is_already_open():
-    """Lazily created by the first call that needs it; every later call conflicts."""
+    """
+    Lazily created by the first call or attempt row that needs it; every later
+    open conflicts.
+    """
     compiled = sql(statements.insert_run(a_run()))
 
     assert "INSERT INTO llm_run" in compiled

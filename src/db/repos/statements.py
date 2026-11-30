@@ -141,11 +141,11 @@ def insert_run(run: LlmRun) -> PostgresInsert:
 
     Design §Schema: created lazily by the first write that needs one — a call
     row's, or since #432 an attempt row's — so no entry point has to remember
-    to open a run. Every call after the first then hits
+    to open a run. Every open after the first then hits
     the conflict, which is why this is ``DO NOTHING`` and not ``DO UPDATE`` —
     the row's later columns (``finished_at``) belong to :func:`finish_run`, and
     an upsert here would overwrite a finished run's own timestamps with the
-    values the first call happened to carry.
+    values the first writer happened to carry.
     """
     _require_id(run.run_id, "run_id")
     return insert(LlmRun.__table__).values(values_of(run)).on_conflict_do_nothing(

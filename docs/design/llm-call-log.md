@@ -413,7 +413,8 @@ for exactly this reason.
 ### The timed region excludes the write
 
 The measurement the eval cares about is the model's latency, so the timer
-brackets the bare invocation and stops before anything is written. A run's wall
+brackets the bare invocation and stops before the call row is written; the
+socket's attempt writes, which fall inside it, are taken back out (below). A run's wall
 clock does include the writes; the per-call latency column does not. This was
 Bertan's correction on 2025-08-25 and it survives the redesign unchanged.
 
@@ -1051,8 +1052,8 @@ a long-lived server is not a script invocation.
 | `seam_unmatched` | the socket, to be written at `finish_run` by the seam — requests the patch saw and passed through uncaptured |
 | `created_at`, `updated_at` | **departure 4** — row lifecycle, on every table |
 
-Created lazily by the first call that needs it (`ON CONFLICT DO NOTHING`), so no
-entry point has to remember to open one.
+Created lazily by the first call or attempt row that needs it (`ON CONFLICT DO
+NOTHING`), so no entry point has to remember to open one.
 
 **`llm_call`** — one row per logical call, written by the wrapper.
 
