@@ -6,8 +6,8 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
-> | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a production caller of the repositories' `finish_run` (only tests call it; the seam is to extend it to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -876,7 +876,7 @@ retrofitting Alembic onto a table with rows in it is worse than starting with it
 
 **Built 2026-08-26**: `alembic.ini`, `migrations/env.py`, and one revision,
 `f5c1763874f3`, applied to the live instance. A second, `6c0e1d2a9b47`, brings
-the tables to the map's column set and is written but **not applied** (#428).
+the tables to the map's column set (#428), and was applied on 2026-11-30 (#431).
 Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
@@ -1882,10 +1882,31 @@ match, and no number was spent.
 
 ## Known gaps
 
-- **Nothing captures anything yet.** The tables exist and are empty and the
-  repositories can write to them, but the wrapper, the `contextvar`, the socket
-  patch and the sweep are unbuilt, so nothing calls them outside a probe. Until
-  they exist this document is still partly a specification.
+- **Only the logical-call half captures.** The async `llm_call()` wrapper and
+  the capture contexts (`src/db/capture/`) are built and wired at all five
+  judge stages. With the schema live since 2026-11-30 (#431), a judged run with
+  `DB_URL` set should write an `llm_run` row and an `llm_call` row per logical
+  call. That is **reasoned** from the code (`src/llm/call.py` →
+  `recorder.record_call`), not observed live: a wrapper-built `llm_call` row has
+  landed at head only on the throwaway Postgres 17 (#428), and the live
+  repository writes were observed on 2026-08-26 at the first revision's column
+  set. A refusal only the live instance makes would be counted in `LEDGER`, not
+  raised, and no entry point reports that count yet (#447), so the first judged
+  run with `DB_URL` set is the observation, and its rows want counting. `llm_call_sync()`, the socket patch, the seam that
+  installs it from an entry point, a production caller of the repositories'
+  `finish_run` (the seam is to extend `finish_run` to write
+  `llm_run.seam_*`), and the enrichment sweep are unbuilt.
+  So `llm_attempt` is never written, the product path is not logged, and each
+  `llm_call` row carries the constants recorded below in place of the call
+  context's values. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
+  (`src/db/repos/call_log.py`, over `statements.finish_run`) have no production
+  caller: nothing in `src/` outside `src/db/repos/` calls them, only
+  `tests/test_db_repos.py` does. So every `llm_run` row a judged run writes
+  keeps `finished_at` null, which the map (§*Schema*, `llm_run`) and
+  `statements.finish_run`'s docstring give the meaning *a run that did not
+  finish*: until a production caller exists, no read can tell a completed run
+  from a crashed one. Until these exist, this document is still
+  partly a specification.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular
@@ -1896,22 +1917,20 @@ match, and no number was spent.
   descriptive acceptance reads*). They are tested as compiled SQL and over
   literal rows, and none has been executed against a database. Cost per case
   and per provider is still written nowhere.
+- **The sweep's index is proven eligible, not chosen at scale.** The live
+  `EXPLAIN` of `pending_enrichment` (2026-11-30, #431) ran on an empty
+  `llm_attempt`. It shows that the query's `WHERE` implies the partial index's
+  predicate. It does not show what the planner picks once the table holds rows
+  and statistics. Nor does it bound the `Sort`: the index is keyed on
+  `llm_server` alone, so every pending row for that server is read and sorted
+  on `started_at` before the `LIMIT` applies, and a backlog makes each sweep
+  pass cost its size. That wants re-reading once the socket has written a
+  working set, and is the sweep's (#436) to weigh.
 - **Autogenerate does not compare server defaults.** `compare_server_default`
   is off — Alembic's default, and left there because turning it on produces
   spurious diffs from Postgres rewriting default expressions. A change to
   `created_at`/`updated_at`'s `server_default=func.now()` will pass the
   empty-diff check silently, and its migration has to be written by hand.
-- **The schema is ahead of the live instance.** Revision `6c0e1d2a9b47` brings
-  the models to the column set above and is **not applied** to the live
-  database; that is its own step, blocked on the acceptance reads, so that a
-  schema gap surfaces before rows accumulate under it. Until it is applied, a
-  judged run with `DB_URL` set has its `llm_call` writes refused by the database
-  — the insert names `seam_matched`, which the live table lacks — and counted in
-  `LEDGER`; nothing raises. The tables held 0 rows when last counted, on
-  2026-11-30, so this is accepted. The run row is not refused: `record_call`
-  writes it first, through `record_run`, and its insert names none of the new
-  `llm_run` columns, which are null and dropped. So each such run leaves an
-  `llm_run` row with no `llm_call` children.
 - **The wrapper writes the three new `llm_call` columns as constants** —
   `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
   Each is the true value while no socket and no `deadline_in_force` exist, and
@@ -1925,7 +1944,7 @@ match, and no number was spent.
   `native_finish_reason` or `generation_time`, which are phase 1 and would
   otherwise be erased by every stamp. `llm_run.seam_matched` and
   `seam_unmatched` are likewise null on every row until the seam extends
-  `finish_run`.
+  `finish_run` and production code calls it (the first bullet above).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -1948,8 +1967,8 @@ match, and no number was spent.
 
 ---
 
-**The second revision, `6c0e1d2a9b47`, is verified against a throwaway local
-Postgres 17, not the live instance** — 2026-11-30, on
+**The second revision, `6c0e1d2a9b47`, was verified first against a throwaway
+local Postgres 17, and only then applied live** (next paragraph) — 2026-11-30, on
 [#428](https://github.com/bgunyel/clause-and-effect/issues/428): `upgrade head`
 from `f5c1763874f3`, an autogenerate that came back empty, `downgrade` and
 `upgrade` again, the partial index's predicate read back from `pg_indexes`
@@ -1958,15 +1977,60 @@ using ix_llm_attempt_pending_enrichment` (empty table, `enable_seqscan` off), an
 a wrapper-built `llm_call` row and an `llm_attempt` row landing at head and the
 call row refused at `f5c1763874f3`. The unedited autogenerate output was also
 applied once, and refused: `routing_chain` cannot be cast to JSONB without a
-`USING` clause. The live `upgrade`, its empty autogenerate and its `EXPLAIN` are
-the live-apply step's to record.
+`USING` clause.
+
+**The live apply, 2026-11-30, on
+[#431](https://github.com/bgunyel/clause-and-effect/issues/431).**
+
+Between the models reaching the map's column set (#428) and this apply, the
+code and the live tables disagreed. Reasoned from the code, and not observed: a
+judged run with `DB_URL` set in that window would have had each `llm_call`
+insert refused, because the insert names `seam_matched` and the live table
+lacked it, and counted in `LEDGER`; its `llm_run` row, whose insert names none
+of the new columns, would have landed. Such a run leaves an `llm_run` row with
+no `llm_call` children, which is why those were counted below.
+
+What was checked on the live instance:
+
+- **Row counts.** All three tables, and the `llm_run` rows with no `llm_call`,
+  were counted at 0 immediately before `upgrade head`. The window left nothing
+  behind, and the `NOT NULL` columns without a default needed no back-fill.
+  The same count, run again after the apply, `alembic check` and the read-only
+  `EXPLAIN` re-run, read 0 in all four, with `alembic_version` at
+  `6c0e1d2a9b47`. The count prints no time; that it ran within 6½ minutes of
+  `upgrade head` is a bound from when #431's correction comment was posted.
+- **The apply.** `upgrade head` ran from `f5c1763874f3`. `alembic check`, which
+  is autogenerate's comparison writing no file, then reported *No new upgrade
+  operations detected.*
+- **The index.** `EXPLAIN` of `pending_enrichment('openrouter', limit=100)`
+  read:
+
+  ```
+  Limit  (cost=2.38..2.38 rows=1 width=56)
+    ->  Sort  (cost=2.38..2.38 rows=1 width=56)
+          Sort Key: started_at
+          ->  Index Scan using ix_llm_attempt_pending_enrichment on llm_attempt  (cost=0.14..2.37 rows=1 width=56)
+                Index Cond: ((llm_server)::text = 'openrouter'::text)
+                Filter: ((last_enrich_attempt_at IS NULL) OR (last_enrich_attempt_at < (now() - '00:01:00'::interval)))
+  ```
+
+  It read the same under the planner's defaults and with `enable_seqscan` off.
+  The partial index is chosen, and the 60 s floor is applied as a filter on it.
+  *Known gaps* records what this plan does not show.
+
+The full commands and their output are on the ticket.
 
 **Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
 storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
 the migration environment 9, the repositories 33), each file mutation-swept with
-no survivors. **The capture half is verified against nothing, because it does
-not exist**: every statement about the wrapper, the `contextvar`, the socket
-patch and the enrichment sweep is a specification.
+no survivors. At that commit the capture half did not exist. Its logical-call
+half — the wrapper, the contexts and the recorder — has been built since, and is
+tested over fakes; the statements about it here were checked against the code at
+`dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
+throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
+Every statement about the socket patch, its seam, `llm_call_sync()`, a
+production caller of the repositories' `finish_run` and the enrichment sweep is
+still a specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
@@ -1974,8 +2038,14 @@ via `create_all` into a throwaway schema and then via `upgrade head` for real,
 the schema read back from `information_schema` and `pg_indexes`, the empty
 autogenerate, the `include_object` filter against a real foreign table, the
 repositories writing and reading back every real row shape, and every latency
-figure quoted above. The rows those probes wrote were deleted afterwards; the
-tables hold nothing.
+figure quoted above. The rows those probes wrote were deleted afterwards.
+
+On 2026-11-30, at `dev-06` `10b8430`, the second revision was applied to the
+same instance (the *live apply* record above). The following were read there, live:
+
+- the three row counts and the zero-call runs, before the apply and again after it, 0 each time (*Row counts*, in that record)
+- the empty `alembic check`
+- the `EXPLAIN` plan
 
 The pre-build measurements were taken on 2026-08-25 and 2026-08-26 at commit
 `4768ce9`, against `langchain_openrouter` and `langsmith 0.11.1` as pinned in

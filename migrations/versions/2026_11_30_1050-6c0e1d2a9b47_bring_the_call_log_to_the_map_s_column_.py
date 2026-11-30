@@ -28,9 +28,13 @@ predicate. The sweep's 60 s floor on ``last_enrich_attempt_at`` is query-only â€
 predicate â€” and the query's ``WHERE`` implies the index's, which is all a
 partial index needs.
 
-**Not applied to the live instance.** That is its own ticket, blocked on the
-acceptance reads, so that a schema gap surfaces before rows accumulate under
-it. Verified on the throwaway instance only: ``upgrade head`` from
+**Applied to the live instance 2026-11-30** (#431), after the acceptance reads
+(#429, #430) had been written against this revision's schema, which is how they
+could have surfaced a gap; none had run against live data. All three tables were
+counted at 0 rows immediately before ``upgrade head``, so the ``NOT NULL``
+columns without a default needed no back-fill. The ``alembic check`` that
+followed came back empty. The commands and their output are on #431. Before
+that, the revision was verified on a throwaway instance: ``upgrade head`` from
 ``f5c1763874f3``, an autogenerate that came back empty, and ``downgrade`` back
 to ``f5c1763874f3`` and up again.
 """
