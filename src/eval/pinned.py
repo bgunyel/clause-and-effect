@@ -1,0 +1,129 @@
+"""
+What acquisition reads out of git **by hash**: the pinned case text, and commit
+ancestry.
+
+**Case text.** The case-text amendment of the provider-acceptance
+pre-registration (2026-11-25, #412) fixes acquisition's case text to
+``data/tier-1`` at one git tree, *"by hash, never from the working copy"*, and
+requires that ``llm_call.case_id`` *"is resolved only against that tree"*.
+:func:`src.eval.dataset.load_tier1` reads the working copy by default, and the
+golden set goes on being corrected there, so it is the wrong source by
+construction. :func:`load_pinned_cases` reads the tree's blobs with ``git
+cat-file`` and has no path to the working copy at all. Which tree is the
+pre-registration's to name; this module takes it as a parameter and names none.
+
+**Ancestry.** R-i counts, for a re-test, only rows whose ``llm_run.commit_sha``
+descends from the commit that records the cause, and the lapsed-pass amendment
+reads a cause against the rows it may reach the same way. That is a question
+about the commit graph, which no column holds, so it is asked of git.
+:func:`git_is_ancestor` is the default the pin read is given.
+
+Stdlib only, so importing this costs nothing the judge path would notice.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_CASE_FILE = re.compile(r"article_.*_test_cases\.json")
+
+
+@dataclass(frozen=True)
+class PinnedCase:
+    """One case's text as the pinned tree holds it."""
+
+    case_id: str
+    question: str
+    answer: str
+    supporting_quote: str
+
+
+@dataclass(frozen=True)
+class PinnedCases:
+    """
+    Every case at one tree, keyed by case id in the golden-set loader's order.
+
+    ``tree`` is the full hash the cases were read from, so a read that takes
+    this can say which tree it resolved against.
+    """
+
+    tree: str
+    cases: Mapping[str, PinnedCase]
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
+
+
+def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
+    """
+    The cases in the ``article_*_test_cases.json`` files of ``tree``.
+
+    ``tree`` must be a **full** 40-hex hash naming a tree object. An
+    abbreviation is refused because it can come to name another object as the
+    store grows, and a commit is refused because the pre-registration pins the
+    directory's tree, not a commit's.
+
+    Case ids are ``gdpr_art<article_number>_case<position>``, files in name
+    order, exactly as :func:`src.eval.dataset.load_tier1` builds them, so an id
+    the log carries means the same case here.
+    """
+    if not isinstance(tree, str) or not _FULL_SHA.fullmatch(tree):
+        raise ValueError(f"a pinned tree is named by its full 40 hex hash: {tree!r}")
+    kind = _git(repo, "cat-file", "-t", tree)
+    if kind.returncode != 0 or kind.stdout.strip() != b"tree":
+        raise ValueError(f"{tree} is not a tree in {repo}")
+    listing = _git(repo, "ls-tree", "-z", tree)
+    if listing.returncode != 0:
+        raise ValueError(f"cannot list tree {tree}: {listing.stderr.decode(errors='replace')}")
+    blobs: list[tuple[str, str]] = []
+    for entry in listing.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, name = entry.decode().split("\t", 1)
+        _mode, kind_, sha = meta.split(" ")
+        if kind_ == "blob" and _CASE_FILE.fullmatch(name):
+            blobs.append((name, sha))
+    cases: dict[str, PinnedCase] = {}
+    for _name, sha in sorted(blobs):
+        blob = _git(repo, "cat-file", "blob", sha)
+        if blob.returncode != 0:
+            raise ValueError(f"cannot read blob {sha} of tree {tree}")
+        payload = json.loads(blob.stdout.decode("utf-8"))
+        number = str(payload["article_number"])
+        for i, raw in enumerate(payload.get("test_cases", []), start=1):
+            case_id = f"gdpr_art{number}_case{i}"
+            cases[case_id] = PinnedCase(
+                case_id=case_id,
+                question=raw["question"],
+                answer=raw["answer"],
+                supporting_quote=raw.get("supporting_quote", ""),
+            )
+    return PinnedCases(tree=tree, cases=MappingProxyType(cases))
+
+
+def git_is_ancestor(ancestor: str, descendant: str, *, repo: Path = _REPO_ROOT) -> bool:
+    """
+    Whether ``ancestor`` is ``descendant`` or one of its ancestors.
+
+    ``git merge-base --is-ancestor`` exits 0 for yes and 1 for no. Anything
+    else, an unknown object above all, raises ``ValueError``: *does not
+    descend* and *cannot tell* are different answers, and reading the second
+    as the first would silently drop a re-test's rows or keep a lapsed pass.
+    """
+    result = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise ValueError(
+        f"git cannot read the ancestry of {ancestor!r} and {descendant!r}: "
+        f"{result.stderr.decode(errors='replace').strip()}"
+    )

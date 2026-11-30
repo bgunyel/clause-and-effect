@@ -21,11 +21,14 @@ ignore it, which is the common case and the reason the return type is a plain
 The acceptance reads (#429) return their shaped result, or ``None`` when the
 read did not run, and count a failure in the same ledger. That is the ledger
 :meth:`pending_enrichment` already reports to, so a read that fails shows in
-the run's ledger line as a write that did not land. The exception is the two
-reads that take a parameter: ``attempts_per_call`` raises ``ValueError`` on an
-``llm_server`` that is not a name, and ``joint_refusal`` on a malformed
-candidate set, both before any query. That is the caller's bug, raised where
-it was made, and reads are not on a judged call's path.
+the run's ledger line as a write that did not land. The exception is every read
+that takes a parameter: ``attempts_per_call`` raises ``ValueError`` on an
+``llm_server`` that is not a name, ``joint_refusal`` on a malformed candidate
+set, and the reads of #430 (:mod:`src.db.repos.pin_read`) on a malformed
+declaration, regime, scope or name, all before any query. That is the caller's
+bug, raised where it was made, and reads are not on a judged call's path. The
+pin read's ``regime`` has no default, so omitting it is a ``TypeError`` at the
+call site.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -69,6 +72,7 @@ from sqlalchemy import Executable
 
 from src.db import engine as engine_module
 from src.db.models import LlmAttempt, LlmCall, LlmRun
+from src.db.repos import pin_read as pins
 from src.db.repos import reads, statements
 from src.db.repos.ledger import LEDGER
 
@@ -87,10 +91,17 @@ ONE_SNAPSHOT = {"isolation_level": "REPEATABLE READ"}
 T = TypeVar("T")
 
 
+def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
+    """Deferred, so importing the repository runs no git and loads nothing more."""
+    from src.eval.pinned import git_is_ancestor
+
+    return git_is_ancestor(ancestor, descendant)
+
+
 class AsyncCallLog:
     """
     The judge path's repository. Every method is a coroutine, and none raise
-    except the two parameterised reads on a malformed parameter.
+    except the parameterised reads on a malformed parameter.
     """
 
     async def record_run(self, run: LlmRun) -> bool:
@@ -212,6 +223,74 @@ class AsyncCallLog:
     async def identity_floor(self) -> reads.IdentityFloor | None:
         return await self._read(
             lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
+        )
+
+    # --- the pin read and the reads that share its case resolution (#430) ---
+    # Each validates its parameters before any query, so a caller's bug raises
+    # to the caller, and a failed read is `None` and counted, as above.
+
+    async def pin_read(
+        self,
+        *,
+        declaration: pins.PinDeclaration,
+        regime: pins.Regime,
+        run_ids: Collection[uuid.UUID],
+        ancestry: Callable[[str, str], bool] | None = None,
+    ) -> pins.PinRead | None:
+        """
+        One acceptance cell under one regime. ``regime`` has **no default**:
+        forced and organic never pool, so omitting it is a ``TypeError`` at
+        the call site. ``ancestry`` defaults to git's, read in the shaping, so
+        a git that cannot answer costs the read and not the caller.
+        """
+        regime = pins.require_regime(regime)
+        declared = pins.validate_declaration(declaration)
+        scope = pins.require_run_ids(run_ids)
+        is_ancestor = ancestry or _git_is_ancestor
+        return await self._read(
+            lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
+            lambda attempts, bypass: pins.shape_pin_read(
+                attempts, bypass, declaration=declared, regime=regime, ancestry=is_ancestor
+            ),
+            what="pin read",
+        )
+
+    async def positive_control(
+        self,
+        *,
+        model: Any,
+        channel: Any,
+        reference: Any,
+        comparisons: Collection[Any],
+        run_ids: Collection[uuid.UUID],
+    ) -> pins.PositiveControl | None:
+        name = reads.canonical_name(model, what="model")
+        channel, reference, others = pins.validate_control(channel, reference, comparisons)
+        scope = pins.require_run_ids(run_ids)
+        return await self._read(
+            lambda: [pins.pin_read_attempts(name, scope)],
+            lambda rows: pins.shape_positive_control(
+                rows, channel=channel, reference=reference, comparisons=others
+            ),
+            what="positive control",
+        )
+
+    async def failure_rate_against_difficulty(
+        self,
+        *,
+        regime: pins.Regime,
+        run_ids: Collection[uuid.UUID],
+        cases: Any,
+        count_tokens: Callable[[str], int],
+    ) -> pins.FailureByDifficulty | None:
+        regime = pins.require_regime(regime)
+        scope = pins.require_run_ids(run_ids)
+        return await self._read(
+            lambda: [pins.difficulty_attempts(scope)],
+            lambda rows: pins.shape_failure_by_difficulty(
+                rows, regime=regime, cases=cases, count_tokens=count_tokens
+            ),
+            what="failure rate against difficulty",
         )
 
     async def _read(
@@ -372,6 +451,75 @@ class SyncCallLog:
     def identity_floor(self) -> reads.IdentityFloor | None:
         return self._read(
             lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
+        )
+
+
+    # --- the pin read and the reads that share its case resolution (#430) ---
+    # See AsyncCallLog. Each validates its parameters before any query, so a caller's bug raises
+    # to the caller, and a failed read is `None` and counted, as above.
+
+    def pin_read(
+        self,
+        *,
+        declaration: pins.PinDeclaration,
+        regime: pins.Regime,
+        run_ids: Collection[uuid.UUID],
+        ancestry: Callable[[str, str], bool] | None = None,
+    ) -> pins.PinRead | None:
+        """
+        One acceptance cell under one regime. ``regime`` has **no default**:
+        forced and organic never pool, so omitting it is a ``TypeError`` at
+        the call site. ``ancestry`` defaults to git's, read in the shaping, so
+        a git that cannot answer costs the read and not the caller.
+        """
+        regime = pins.require_regime(regime)
+        declared = pins.validate_declaration(declaration)
+        scope = pins.require_run_ids(run_ids)
+        is_ancestor = ancestry or _git_is_ancestor
+        return self._read(
+            lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
+            lambda attempts, bypass: pins.shape_pin_read(
+                attempts, bypass, declaration=declared, regime=regime, ancestry=is_ancestor
+            ),
+            what="pin read",
+        )
+
+    def positive_control(
+        self,
+        *,
+        model: Any,
+        channel: Any,
+        reference: Any,
+        comparisons: Collection[Any],
+        run_ids: Collection[uuid.UUID],
+    ) -> pins.PositiveControl | None:
+        name = reads.canonical_name(model, what="model")
+        channel, reference, others = pins.validate_control(channel, reference, comparisons)
+        scope = pins.require_run_ids(run_ids)
+        return self._read(
+            lambda: [pins.pin_read_attempts(name, scope)],
+            lambda rows: pins.shape_positive_control(
+                rows, channel=channel, reference=reference, comparisons=others
+            ),
+            what="positive control",
+        )
+
+    def failure_rate_against_difficulty(
+        self,
+        *,
+        regime: pins.Regime,
+        run_ids: Collection[uuid.UUID],
+        cases: Any,
+        count_tokens: Callable[[str], int],
+    ) -> pins.FailureByDifficulty | None:
+        regime = pins.require_regime(regime)
+        scope = pins.require_run_ids(run_ids)
+        return self._read(
+            lambda: [pins.difficulty_attempts(scope)],
+            lambda rows: pins.shape_failure_by_difficulty(
+                rows, regime=regime, cases=cases, count_tokens=count_tokens
+            ),
+            what="failure rate against difficulty",
         )
 
     def _read(
