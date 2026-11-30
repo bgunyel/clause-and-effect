@@ -6,7 +6,7 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set, **no rows** — every probe has deleted its own, and the count before the second revision's apply, 2026-11-30 (#431), was 0 in all three |
+> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, just after the second revision's apply (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set now writes `llm_run` and `llm_call` rows that nothing deletes |
 > | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
@@ -1896,6 +1896,12 @@ match, and no number was spent.
   descriptive acceptance reads*). They are tested as compiled SQL and over
   literal rows, and none has been executed against a database. Cost per case
   and per provider is still written nowhere.
+- **The sweep's index is proven eligible, not chosen at scale.** The live
+  `EXPLAIN` of `pending_enrichment` (2026-11-30, #431) ran on an empty
+  `llm_attempt`. It shows that the query's `WHERE` implies the partial index's
+  predicate. It does not show what the planner picks once the table holds rows
+  and statistics. That wants re-reading once the socket has written a working
+  set.
 - **Autogenerate does not compare server defaults.** `compare_server_default`
   is off — Alembic's default, and left there because turning it on produces
   spurious diffs from Postgres rewriting default expressions. A change to
@@ -1937,8 +1943,8 @@ match, and no number was spent.
 
 ---
 
-**The second revision, `6c0e1d2a9b47`, is verified against a throwaway local
-Postgres 17, not the live instance** — 2026-11-30, on
+**The second revision, `6c0e1d2a9b47`, was verified first against a throwaway
+local Postgres 17, and only then applied live** (next paragraph) — 2026-11-30, on
 [#428](https://github.com/bgunyel/clause-and-effect/issues/428): `upgrade head`
 from `f5c1763874f3`, an autogenerate that came back empty, `downgrade` and
 `upgrade` again, the partial index's predicate read back from `pg_indexes`
@@ -1951,11 +1957,36 @@ applied once, and refused: `routing_chain` cannot be cast to JSONB without a
 
 **The live apply, 2026-11-30, on
 [#431](https://github.com/bgunyel/clause-and-effect/issues/431).**
-- All three tables, and the `llm_run` rows with no `llm_call`, were counted at 0 immediately before `upgrade head`. The window in which a judged run's `llm_call` inserts were refused for lacking `seam_matched` left nothing behind.
-- `upgrade head` ran from `f5c1763874f3`, and `alembic check` came back empty.
-- `EXPLAIN` of `pending_enrichment` chose `Index Scan using ix_llm_attempt_pending_enrichment` under the planner's defaults, as well as with `enable_seqscan` off, with the 60 s floor applied as a `Filter`.
 
-The table was empty, so that plan shows the index is eligible. It does not show what the planner will choose once `llm_attempt` holds rows and statistics, which wants re-reading once the socket has written a working set. The commands and their output are on the ticket.
+Between the models reaching the map's column set (#428) and this apply, the
+code and the live tables disagreed. A judged run with `DB_URL` set had each
+`llm_call` insert refused, because the insert names `seam_matched` and the live
+table lacked it. The refusal was counted in `LEDGER`. The run's `llm_run` row
+was not refused, since its insert names none of the new columns. So each such
+run would have left an `llm_run` row with no `llm_call` children.
+
+What was checked on the live instance:
+
+- **Row counts.** All three tables, and the `llm_run` rows with no `llm_call`,
+  were counted at 0 immediately before `upgrade head`. The window left nothing
+  behind, and the `NOT NULL` columns without a default needed no back-fill.
+- **The apply.** `upgrade head` ran from `f5c1763874f3`. `alembic check`, which
+  is autogenerate's comparison writing no file, then reported *No new upgrade
+  operations detected.*
+- **The index.** `EXPLAIN` of `pending_enrichment('openrouter', limit=100)`
+  read:
+
+  ```
+  ->  Index Scan using ix_llm_attempt_pending_enrichment on llm_attempt
+        Index Cond: ((llm_server)::text = 'openrouter'::text)
+        Filter: ((last_enrich_attempt_at IS NULL) OR (last_enrich_attempt_at < (now() - '00:01:00'::interval)))
+  ```
+
+  It read the same under the planner's defaults and with `enable_seqscan` off.
+  The partial index is chosen, and the 60 s floor is applied as a filter on it.
+  *Known gaps* records what this plan does not show.
+
+The full commands and their output are on the ticket.
 
 **Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
 storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
@@ -1970,8 +2001,14 @@ via `create_all` into a throwaway schema and then via `upgrade head` for real,
 the schema read back from `information_schema` and `pg_indexes`, the empty
 autogenerate, the `include_object` filter against a real foreign table, the
 repositories writing and reading back every real row shape, and every latency
-figure quoted above. The rows those probes wrote were deleted afterwards; the
-tables hold nothing.
+figure quoted above. The rows those probes wrote were deleted afterwards.
+
+On 2026-11-30, at `dev-06` `10b8430`, the second revision was applied to the
+same instance (§*The live apply* above). The following were read there, live:
+
+- the three row counts, before the apply and again after it, 0 each time
+- the empty `alembic check`
+- the `EXPLAIN` plan
 
 The pre-build measurements were taken on 2026-08-25 and 2026-08-26 at commit
 `4768ce9`, against `langchain_openrouter` and `langsmith 0.11.1` as pinned in
