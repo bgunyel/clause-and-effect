@@ -682,6 +682,64 @@ def test_a_cancellation_under_asyncio_timeout_still_surfaces_as_timeout_error(ro
     assert rows[0].http_status is None
 
 
+def test_a_deadline_during_the_request_waits_for_the_whole_write(rows, monkeypatch):
+    """
+    The trade's second case: the deadline fires while the request hangs, and
+    the socket writes the row — unbounded — before the `TimeoutError` reaches
+    the caller. A real clock, and only a lower bound on it, which load cannot
+    make fail.
+    """
+    import time
+
+    async def slow_write(self, attempt):
+        await asyncio.sleep(0.2)
+        rows.append(attempt)
+        return True
+
+    async def never(request):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", slow_write)
+    transport = Transport(never)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await post_async(transport)
+
+    began = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+    waited = time.monotonic() - began
+
+    assert len(rows) == 1
+    assert rows[0].error_type == "asyncio.exceptions.CancelledError"
+    assert waited >= 0.25
+
+
+def test_a_deadline_during_the_write_loses_the_row_and_the_answer(rows, monkeypatch):
+    """
+    The trade's first case: the request was answered, the deadline fires while
+    the row is being written, and the caller gets `TimeoutError` with the row
+    counted as lost.
+    """
+    async def stalled_write(self, attempt):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", stalled_write)
+    transport = Transport(ok)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await post_async(transport)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert len(transport.seen) == 1
+    assert rows == []
+    assert LEDGER.failures == {"CancelledError": 1}
+
+
 def test_a_second_interrupt_during_the_write_is_counted_and_propagates(rows, monkeypatch):
     class Interrupt(BaseException):
         pass
@@ -1048,13 +1106,35 @@ def test_the_socket_charges_its_write_to_the_call_and_not_to_the_request(
     assert context.tally.write_seconds == (0.6875 if outcome == "answered" else 0.625)
 
 
-def test_a_bare_attempt_charges_no_call(slow_writes, clock):
+def test_a_bare_attempt_beside_a_live_call_is_charged_to_no_call(slow_writes, clock):
+    """
+    A call is live in one task while another task sends outside any call. The
+    contextvar keeps them apart: the bare attempt's row names no call, and the
+    live call's tally is neither counted nor charged for it.
+    """
+    live = a_call()
     transport = Transport(ok)
 
-    post_sync(transport)
+    async def main():
+        sent = asyncio.Event()
+
+        async def holding_a_call():
+            with call_context(live):
+                await sent.wait()
+
+        async def bare():
+            await asyncio.sleep(0)
+            await post_async(transport)
+            sent.set()
+
+        await asyncio.gather(holding_a_call(), bare())
+
+    asyncio.run(main())
 
     assert len(slow_writes) == 1
     assert slow_writes[0].call_id is None
+    assert live.tally.matched == 0
+    assert live.tally.write_seconds == 0.0
 
 
 def test_the_call_counts_its_matches_and_their_distinct_timeouts(rows):

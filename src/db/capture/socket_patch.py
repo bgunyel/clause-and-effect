@@ -110,10 +110,18 @@ steps 0-4 before the send, which parse the request body — measured
 with a 60 KB prompt; the first request in a process also imports the models,
 208 ms, which :func:`~src.llm.call.llm_call` has already paid before its timer
 starts — and the time an outer deadline spends
-waiting on the write. **That last is a trade, stated rather than fixed**: a
-deadline that fires during the write cancels it, the row is counted as lost,
-and the caller gets ``TimeoutError`` for a request that was answered and
-billed. Moving the write off the request's path means a queue, which design
+waiting on the write. **That last is a trade, stated rather than fixed, and it
+has two cases.** A deadline that fires *during the write* cancels it: the row
+is counted as lost, and the caller gets ``TimeoutError`` for a request that was
+answered and billed. A deadline that fires *during the request* reaches the
+socket as ``CancelledError``, and the socket awaits the row — the run opened,
+the row written — before it re-raises. Nothing in the socket bounds that wait;
+what ends a stalled write is the engine's own connect, statement and pool
+timeouts (design decision 20). So the caller's ``TimeoutError`` arrives a whole
+write after its deadline. :func:`~src.llm.call.llm_call` does the same for the
+call row, awaiting its record before its bare ``raise``, so this is decision
+9's trade and the socket adds a second write to it. Bounding the write would
+cancel it, which loses the row the inline write exists to keep. Moving the write off the request's path means a queue, which design
 decision 9 (*Writes are awaited inline*, Bertan, 2026-08-26) rejected because
 a queue loses rows at exit; #385 then fixed the write inline, before the
 response or the exception reaches the caller.

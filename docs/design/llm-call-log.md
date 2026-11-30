@@ -428,11 +428,20 @@ sum does not overlap. What stays inside is the socket's work *before* each send,
 which parses the request body: 0.02 ms median for a 615-byte body and 0.10 ms
 with a 60 KB prompt (measured 2026-11-30).
 
-The write is also inside any **outer deadline**, and that is not taken back out:
-a deadline that fires during an attempt write cancels it, the row is counted as
-lost, and the caller sees `TimeoutError` for a request that was answered and
-billed. The alternative, moving the write off the request's path, is the queue
-the next paragraph rejects. The trade is put to Bertan on #432's pull request.
+The write is also inside any **outer deadline**, and that is not taken back out.
+The trade has two cases. A deadline that fires *during an attempt write*
+cancels it: the row is counted as lost, and the caller sees `TimeoutError` for
+a request that was answered and billed. A deadline that fires *during the
+request* reaches the socket as `CancelledError`, and the socket awaits the row
+(the run opened, the row written) before it re-raises. Nothing in the socket
+bounds that wait. What ends a stalled write is the engine's own connect,
+statement and pool timeouts (decision 20), so the caller's `TimeoutError`
+arrives a whole write after its deadline. `llm_call()` already does the same
+for the call row, awaiting its record before its bare `raise`, so the socket
+adds a second write to a trade decision 9 took. Bounding the write would cancel
+it and lose the row. The alternative, moving the write off the request's path,
+is the queue the next paragraph rejects. The trade is put to Bertan on #432's
+pull request.
 
 **Writes are awaited inline, on both paths** — Bertan, 2026-08-26. A remote
 insert of tens of milliseconds against a call that takes seconds is noise, it is
