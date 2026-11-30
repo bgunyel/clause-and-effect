@@ -151,6 +151,13 @@ class CallStatus(Enum):
 # The three vocabularies below are `llm_attempt`'s, and each is a plain `Enum`
 # for `CallStatus`'s reason: the column is text (decision 12) and the
 # repository writes `.value`.
+#
+# **Their case differs on purpose.** Each is spelled as its ticket lists it:
+# lowercase for #14's and #34's observation states, uppercase for #23's
+# outcomes, like `CallStatus`. Checked against all three tickets on 2026-11-30.
+# So `MetadataHeader.ABSENT` is `absent` and `EnrichmentOutcome.ABSENT` is
+# `ABSENT`. Those are members of two different vocabularies and not one fact,
+# and the case of one says nothing about the other.
 
 
 class ServedProviderSource(Enum):
@@ -328,11 +335,12 @@ class LlmCall(Base):
     # matched while this call was active. **Specified, not built.** The wrapper
     # is to zero a per-call counter and the socket to increment it, so that 0 is
     # a real zero and not a missing value. Today no socket exists and the
-    # recorder writes the constant 0, which is true: nothing matched. `llm_server = 'openrouter' AND seam_matched = 0` is headerless (a
-    # skipped seam, or transport drift); `seam_matched > COUNT(attempt
-    # children)` is a write gap. Named after `llm_run.seam_matched` on purpose:
-    # the same meaning at finer grain. No default — a writer that forgot it is
-    # refused and counted, rather than recorded as headerless.
+    # recorder writes the constant 0, which is true: nothing matched.
+    # `llm_server = 'openrouter' AND seam_matched = 0` is headerless (a skipped
+    # seam, or transport drift); `seam_matched > COUNT(attempt children)` is a
+    # write gap. Named after `llm_run.seam_matched` on purpose: the same meaning
+    # at finer grain. No default — a writer that forgot it is refused and
+    # counted, rather than recorded as headerless.
     seam_matched: Mapped[int] = mapped_column(Integer, nullable=False)
 
     # The deadline in force (#385), stored as **columns rather than wrapper-owned
@@ -391,9 +399,9 @@ class LlmAttempt(Base):
     # those are exactly the rows the socket will write when the wrapper never
     # ran, the ones a bypass count by `(entry_point, model)` most needs to
     # reach. Required, because the socket will always know the process's run.
-    # Carries no
-    # foreign key for 3a's own reason: the run row is opened lazily by the first
-    # *call* row, which lands after that call's attempts are written.
+    # Carries no foreign key for 3a's own reason: the run row is opened lazily
+    # by the first *call* row, which lands after that call's attempts are
+    # written.
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     # Order within the call. Not unique against `call_id`, since `call_id` is
     # nullable and the socket cannot sequence requests it cannot attribute.

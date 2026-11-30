@@ -209,11 +209,12 @@ def enrich_attempt(
     ``native_finish_reason`` and ``generation_time`` were findings of this
     statement until #24 moved them to phase 1, where the socket is to write
     them off the response body; left in, every stamp would bind them to NULL
-    and erase what the socket recorded. ``generation_record``, ``enrichment_outcome``,
-    ``enrich_attempts`` and ``last_enrich_attempt_at`` are the sweep step's to
-    add, with the second statement builder #23 calls for — so this builder does
-    **not** yet keep ``enrichment_outcome IS NULL`` exactly when ``enriched_at
-    IS NULL``, and the sweep must not be built on it as it stands.
+    and erase what the socket recorded. ``generation_record``,
+    ``enrichment_outcome``, ``enrich_attempts`` and ``last_enrich_attempt_at``
+    are the sweep step's to add, with the second statement builder #23 calls
+    for — so this builder does **not** yet keep ``enrichment_outcome IS NULL``
+    exactly when ``enriched_at IS NULL``, and the sweep must not be built on it
+    as it stands.
     """
     return (
         update(LlmAttempt.__table__)

@@ -913,11 +913,13 @@ someone can forget; `tests/test_migrations.py` covers the part that is visible
 in the text — every table, column and index in `Base.metadata` appears in the
 migration chain and the reverse — without Alembic and without a connection. It
 folds the chain over the six operations a column revision uses and **refuses any
-other**, rather than skipping it. For the second revision it also pins, as
-literals, every added column's type and nullability, `enrich_attempts`'s server
-default, `routing_chain`'s explicit `USING` cast in both directions, and the
-partial index's predicate as unchanged. What it cannot see is whether any of it
-was ever applied, and types for any revision but the one it pins.
+other**, rather than skipping it. It compares every index's predicate between
+model and migration, not only the names. For the second revision it also pins
+literals: every added column as its whole `sa.Column(...)` call, so type
+arguments, server default and nullability are all read, plus `routing_chain`'s
+explicit `USING` cast in both directions and the partial index's predicate as
+unchanged. What it cannot see is whether any of it was ever applied, and types
+for any revision but the one it pins.
 
 ---
 
@@ -1101,8 +1103,8 @@ entries**; when it is not, the entries keep their own `model` key and the siblin
 is absent. A reader tells the two apart by whether the sibling is there, so the
 anomaly is carried in the data. It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts writes and would acquire a
-second meaning with an opposite remedy. A `logger.warning` names the model and the
-distinct spellings. Measured cost of the degraded form: **1,998 bytes against 988**.
+second meaning with an opposite remedy. The socket is to name the model and the
+distinct spellings in a `logger.warning`. Measured cost of the degraded form: **1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were
 stable across #13's three dumps and everything from position 5 moved. Reading
@@ -1437,11 +1439,12 @@ explicitly unmeasured** — 4.62–6.84 s at n=1 bounds nothing — and is regis
 as unmeasured so that it is not later cited as a measured window.
 
 `enrichment_outcome` is a plain `String` per decision 12: a Python `Enum` whose
-`.value` the repository writes, never `sqlalchemy.Enum` — the native form creates
-the database type decision 12 forbids and the non-native form stores `.name`,
-which is the wrong string. The repository enforces the invariant at the only
-point rows enter: **`enrichment_outcome IS NULL` exactly when `enriched_at IS
-NULL`.**
+`.value` is written, never `sqlalchemy.Enum` — the native form creates the
+database type decision 12 forbids and the non-native form stores `.name`, which
+is the wrong string. The repository must enforce the invariant at the only point
+rows enter: **`enrichment_outcome IS NULL` exactly when `enriched_at IS NULL`.**
+**It does not yet.** `enrich_attempt` stamps `enriched_at` and writes no
+outcome; the sweep step adds both (see *Known gaps*).
 
 **A 60 s floor bounds the re-fetch rate**, and it is a different kind of bound
 from the give-up: *a bound on state must be a property of the subject; a bound on
@@ -1449,8 +1452,8 @@ rate is legitimately a property of the operator.* *This generation is permanentl
 gone* is a claim about OpenRouter and cannot be derived from how often a command
 was run; *do not re-ask more than once a minute* claims nothing about the row.
 The exposure it closes is not one looped mop-up — the working set is **global**
-and every entry point sweeps at exit, so N processes finishing together sweep
-overlapping pending rows, and the panel is that case by default.
+and every entry point is to sweep at exit, so N processes finishing together
+would sweep overlapping pending rows, and the panel is that case by default.
 
 ### What is deliberately not stored
 
@@ -1695,8 +1698,9 @@ argued in `src/db/models/llm_log.py`.
 
 6. **`llm_attempt` gains `run_id`.** Its cause is departure 3a rather than join
    convenience: with `call_id` nullable, an attempt written outside any call has
-   no path to its run at all — and those are exactly the rows the socket wrote
-   when the wrapper never got to run, the ones a cost total most needs to reach.
+   no path to its run at all — and those are exactly the rows the socket will
+   write when the wrapper never gets to run, the ones a cost total most needs to
+   reach.
    Eight bytes on a table whose parent reference is deliberately unenforced.
 
 Every other column the second revision added is an **amendment**, not a
@@ -1731,7 +1735,11 @@ match, and no number was spent.
   schema gap surfaces before rows accumulate under it. Until it is applied, a
   judged run with `DB_URL` set has its `llm_call` writes refused by the database
   — the insert names `seam_matched`, which the live table lacks — and counted in
-  `LEDGER`; nothing raises. The tables hold 0 rows, so this is accepted.
+  `LEDGER`; nothing raises. The tables hold 0 rows, so this is accepted. The
+  run row is not refused: `record_call` writes it first, through `record_run`,
+  and its insert names none of the new `llm_run` columns, which are null and
+  dropped. So each such run leaves an `llm_run` row with no `llm_call`
+  children.
 - **The wrapper writes the three new `llm_call` columns as constants** —
   `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
   Each is the true value while no socket and no `deadline_in_force` exist, and

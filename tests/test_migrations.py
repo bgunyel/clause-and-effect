@@ -171,8 +171,8 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
     tracks names, and the one index predicate this schema has, because those
     are what an edit that skipped autogenerate gets wrong. Types, defaults and
     nullability are asserted against literals for the map's revision only,
-    below, and the live
-    empty-autogenerate check is still the only thing that sees the database.
+    below, and the live empty-autogenerate check is still the only thing that
+    sees the database.
     """
     tables: dict[str, set[str]] = {}
     indexes: dict[str, str | None] = {}
