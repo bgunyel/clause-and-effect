@@ -264,6 +264,7 @@ class AsyncCallLog:
         comparisons: Collection[Any],
         run_ids: Collection[uuid.UUID],
     ) -> pins.PositiveControl | None:
+        """§7's control on organic rows; *not run* is its own outcome (§8)."""
         name = reads.canonical_name(model, what="model")
         channel, reference, others = pins.validate_control(channel, reference, comparisons)
         scope = pins.require_run_ids(run_ids)
@@ -283,8 +284,13 @@ class AsyncCallLog:
         cases: Any,
         count_tokens: Callable[[str], int],
     ) -> pins.FailureByDifficulty | None:
+        """
+        #7's read 7, pooled across cells of one regime, cases resolved only in
+        ``cases``' pinned tree. ``regime`` has no default, as for the pin read.
+        """
         regime = pins.require_regime(regime)
         scope = pins.require_run_ids(run_ids)
+        pins.require_pinned_cases(cases)
         return await self._read(
             lambda: [pins.difficulty_attempts(scope)],
             lambda rows: pins.shape_failure_by_difficulty(
@@ -493,6 +499,7 @@ class SyncCallLog:
         comparisons: Collection[Any],
         run_ids: Collection[uuid.UUID],
     ) -> pins.PositiveControl | None:
+        """§7's control on organic rows; *not run* is its own outcome (§8)."""
         name = reads.canonical_name(model, what="model")
         channel, reference, others = pins.validate_control(channel, reference, comparisons)
         scope = pins.require_run_ids(run_ids)
@@ -512,8 +519,13 @@ class SyncCallLog:
         cases: Any,
         count_tokens: Callable[[str], int],
     ) -> pins.FailureByDifficulty | None:
+        """
+        #7's read 7, pooled across cells of one regime, cases resolved only in
+        ``cases``' pinned tree. ``regime`` has no default, as for the pin read.
+        """
         regime = pins.require_regime(regime)
         scope = pins.require_run_ids(run_ids)
+        pins.require_pinned_cases(cases)
         return self._read(
             lambda: [pins.difficulty_attempts(scope)],
             lambda rows: pins.shape_failure_by_difficulty(

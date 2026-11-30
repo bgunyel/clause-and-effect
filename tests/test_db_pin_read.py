@@ -17,6 +17,7 @@ green. The code under test takes every one of them as a parameter.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import itertools
 import uuid
@@ -184,6 +185,9 @@ PINNED = PinnedCases(
     tree="f" * 40,
     cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in CASES}),
 )
+# The digest a declaration carries for CASES, taken here with hashlib over the
+# ids joined with "\n", as the pre-registration takes its own.
+CASES_SHA256 = hashlib.sha256("\n".join(CASES).encode("utf-8")).hexdigest()
 # m = 1 at 10%: the registered n.
 N = int(registered("| 1 | 29 | 59 |", "29"))
 FORCED_PIN = {"only": [VENICE], "allow_fallbacks": False, "require_parameters": True}
@@ -266,7 +270,8 @@ def unserved(**fields) -> tuple:
 def declaration(**fields) -> pr.PinDeclaration:
     values = dict(
         model=MODEL, channel=CHANNEL, provider=VENICE, tolerance=TEN, alpha=ALPHA,
-        m=1, j=0, n=N, case_list=CASES, cases=PINNED, re_test_cause=None, causes=(),
+        m=1, j=0, n=N, case_list=CASES, case_list_sha256=CASES_SHA256, cases=PINNED,
+        re_test_cause=None, re_test_permaslug=None, causes=(), after_organic_rule_in=False,
     )
     values.update(fields)
     return pr.PinDeclaration(**values)
@@ -849,24 +854,38 @@ def test_a_provider_offered_and_never_served_is_offered_not_served():
     assert result.rate is None
 
 
+ONLY_VENICE = {"model": PERMA, "available": [{"provider": VENICE, "model": PERMA, "selected": True}]}
+
+
 def test_a_one_provider_pool_reads_no_alternative_observed_and_keeps_its_rate():
     """R-d: the cell stays in, its rate is reported, and the read recommends nothing."""
-    only_venice = {"model": PERMA, "available": [{"provider": VENICE, "model": PERMA, "selected": True}]}
+    result = read(cell(requested_provider=ORGANIC, endpoints=ONLY_VENICE), regime=pr.Regime.ORGANIC)
 
-    result = read(cell(endpoints=only_venice))
-
-    assert result.outcome is pr.Outcome.MEMBER
+    assert result.outcome is pr.Outcome.ORGANIC_RULE_IN
     assert result.pool == pr.Pool(providers=(VENICE,), n_pools=29, exposure=29)
     assert result.pool.no_alternative_observed is True
     assert (result.rate, result.n) == (Fraction(0), 29)
-    assert result.label == "member; no alternative observed"
+    assert result.label == "organic rule-in, not a member; no alternative observed"
+
+
+def test_a_pinned_pool_is_not_an_observed_alternative_or_its_absence():
+    """
+    R-d reads the pools the router chose from. A pool under a measurement pin
+    is shaped by our own ``only``, so a forced-only scope has observed none.
+    """
+    result = read(cell(endpoints=ONLY_VENICE))
+
+    assert result.pool == pr.Pool(providers=(), n_pools=0, exposure=29)
+    assert result.pool.no_alternative_observed is False
+    assert result.label == "member"
 
 
 def test_a_second_provider_in_one_pool_is_an_alternative_observed():
-    only_venice = {"model": PERMA, "available": [{"provider": VENICE, "model": PERMA, "selected": True}]}
-    rows = cell(N - 1, endpoints=only_venice) + [attempt(case_id=CASES[N - 1])]
+    rows = cell(N - 1, requested_provider=ORGANIC, endpoints=ONLY_VENICE) + [
+        attempt(case_id=CASES[N - 1], requested_provider=ORGANIC)
+    ]
 
-    assert read(rows).pool.no_alternative_observed is False
+    assert read(rows, regime=pr.Regime.ORGANIC).pool.no_alternative_observed is False
 
 
 def test_two_endpoints_of_one_provider_are_one_provider():
@@ -879,7 +898,9 @@ def test_two_endpoints_of_one_provider_are_one_provider():
         ],
     }
 
-    assert read(cell(endpoints=twice)).pool.providers == (VENICE,)
+    rows = cell(requested_provider=ORGANIC, endpoints=twice)
+
+    assert read(rows, regime=pr.Regime.ORGANIC).pool.providers == (VENICE,)
 
 
 # --------------------------------------------------------------------------
@@ -961,7 +982,11 @@ def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
     short = PinnedCases(tree="f" * 40, cases=MappingProxyType({c: PINNED.cases[c] for c in CASES[:10]}))
 
     with pytest.raises(ValueError, match="stop rule"):
-        pr.validate_declaration(declaration(case_list=CASES[:10], cases=short))
+        pr.validate_declaration(declaration(
+            case_list=CASES[:10],
+            case_list_sha256=hashlib.sha256("\n".join(CASES[:10]).encode("utf-8")).hexdigest(),
+            cases=short,
+        ))
 
 
 # --------------------------------------------------------------------------
@@ -973,10 +998,9 @@ PLANTED = [attempt(requested_provider={"only": [VENICE], "allow_fallbacks": Fals
 
 
 def organic(provider: str, count: int, **fields) -> list[tuple]:
-    return [
-        attempt(requested_provider=ORGANIC, served_provider=provider, routing_chain=chain((provider, 200)), **fields)
-        for _ in range(count)
-    ]
+    values = dict(requested_provider=ORGANIC, served_provider=provider, routing_chain=chain((provider, 200)))
+    values.update(fields)
+    return [attempt(**values) for _ in range(count)]
 
 
 def control(rows, comparisons=(VENICE, CORE)):
@@ -1046,8 +1070,9 @@ def test_malformed_comparisons_are_refused(comparisons):
 
 
 def test_the_acceptable_set_admits_passing_cells_and_prints_the_distinct_provider_count():
-    member = read(cell())
-    failed = read(cell(N - 1) + [attempt(case_id=CASES[N - 1], status="STRUCTURE_PROBLEM")])
+    routed = organic(PARASAIL, 1)
+    member = read(cell() + routed)
+    failed = read(cell(N - 1) + [attempt(case_id=CASES[N - 1], status="STRUCTURE_PROBLEM")] + routed)
 
     result = pr.acceptable_set([member, failed])
 
@@ -1056,9 +1081,9 @@ def test_the_acceptable_set_admits_passing_cells_and_prints_the_distinct_provide
 
 
 def test_a_one_provider_family_has_max_k_1_and_no_alternative_observed():
-    only_venice = {"model": PERMA, "available": [{"provider": VENICE, "model": PERMA, "selected": True}]}
-
-    result = pr.acceptable_set([read(cell(endpoints=only_venice))])
+    result = pr.acceptable_set(
+        [read(cell(requested_provider=ORGANIC, endpoints=ONLY_VENICE), regime=pr.Regime.ORGANIC)]
+    )
 
     assert result.max_k == 1
     assert result.no_alternative_observed is True
@@ -1097,8 +1122,8 @@ def words(quote: str) -> int:
     return len(quote.split())
 
 
-def served(case_id, *, status="OK", seq=1, call=None, routing=ORGANIC, provider=VENICE, http=200):
-    return (call or uuid.uuid4(), seq, case_id, status, routing, provider, http, None)
+def served(case_id, *, status="OK", seq=1, call="new", routing=ORGANIC, provider=VENICE, http=200):
+    return (uuid.uuid4() if call == "new" else call, seq, case_id, status, routing, provider, http, None)
 
 
 def test_failure_against_difficulty_reads_attempts_with_their_call_case():
@@ -1106,7 +1131,7 @@ def test_failure_against_difficulty_reads_attempts_with_their_call_case():
         "SELECT llm_attempt.call_id, llm_attempt.seq, llm_call.case_id, llm_call.status, "
         "llm_call.requested_provider, llm_attempt.served_provider, llm_attempt.http_status, "
         "llm_attempt.error_type \n"
-        "FROM llm_attempt JOIN llm_call ON llm_call.call_id = llm_attempt.call_id \n"
+        "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id \n"
         "WHERE llm_attempt.run_id IN (__[POSTCOMPILE_run_id_1]) "
         "ORDER BY llm_call.case_id, llm_attempt.call_id, llm_attempt.seq"
     )
@@ -1130,6 +1155,7 @@ def test_failures_are_pooled_across_providers_per_case_in_difficulty_order():
 
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     rows = [
+        (None, 1, None, None, None, None, 200, None),
         served("gdpr_art5_case1", routing=None),
         served("gdpr_art5_case1", routing={"only": [VENICE], "allow_fallbacks": False}),
         served("gdpr_art5_case1", provider=None, http=None),
@@ -1142,9 +1168,9 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
 
     assert (
-        result.n_unknown_regime, result.n_other_regime, result.n_not_served,
-        result.n_no_case, result.n_unresolved_case,
-    ) == (1, 1, 1, 1, 2)
+        result.n_unattributed, result.n_unknown_regime, result.n_other_regime,
+        result.n_not_served, result.n_no_case, result.n_unresolved_case,
+    ) == (1, 1, 1, 1, 1, 2)
     assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
 
 
@@ -1457,6 +1483,151 @@ def test_an_unserved_attempt_pinned_to_the_cells_provider_touches_the_cell():
 
 
 def test_max_k_counts_providers_not_reads():
-    result = pr.acceptable_set([read(cell())])
+    result = pr.acceptable_set([read(cell(requested_provider=ORGANIC), regime=pr.Regime.ORGANIC)])
 
     assert result.max_k == 2
+
+
+# --------------------------------------------------------------------------
+# Review round 1 (spec and standards axes)
+# --------------------------------------------------------------------------
+
+
+def test_a_case_list_that_does_not_reproduce_its_declared_digest_is_refused():
+    """A reordered list names the same cases and is a different list."""
+    reordered = (CASES[1], CASES[0]) + CASES[2:]
+
+    with pytest.raises(ValueError, match="sha256"):
+        pr.validate_declaration(declaration(case_list=reordered))
+
+
+def test_a_re_test_whose_rows_carry_the_old_permaslug_is_mixed_and_not_a_pass():
+    """
+    The mixed-cell amendment's re-test counts only rows carrying the new
+    permaslug, and a row carrying any other makes it mixed.
+    """
+    rows = cell(36, commit_sha=AFTER)
+
+    result = read(rows, j=1, n=36, re_test_cause=CAUSE, re_test_permaslug=NEW_PERMA)
+
+    assert result.outcome is pr.Outcome.MIXED
+    assert result.mixed_permaslugs == (PERMA, NEW_PERMA)
+    assert result.passed is False
+
+
+def test_a_re_test_whose_rows_carry_the_new_permaslug_can_pass():
+    rows = cell(36, commit_sha=AFTER, endpoints=dict(POOL, model=NEW_PERMA))
+
+    result = read(rows, j=1, n=36, re_test_cause=CAUSE, re_test_permaslug=NEW_PERMA)
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.passed is True
+
+
+def test_a_re_test_permaslug_without_a_re_test_is_refused():
+    with pytest.raises(ValueError, match="re_test_cause"):
+        pr.validate_declaration(declaration(re_test_permaslug=NEW_PERMA))
+
+
+def test_two_permaslugs_with_a_recorded_cause_between_them_end_the_acquisition():
+    """*Mixed* is two permaslugs with **no** recorded cause between them."""
+    rows = cell(10) + cell(N - 10, start=10, commit_sha=AFTER, endpoints=dict(POOL, model=NEW_PERMA))
+
+    result = read(rows, causes=(pr.Cause(sha=CAUSE, reaches=None),))
+
+    assert result.outcome is pr.Outcome.ENDED_BY_CAUSE
+    assert result.ended_by == CAUSE
+    assert result.mixed_permaslugs == ()
+
+
+def test_a_forced_run_after_an_organic_rule_in_stops_as_rule_in_no_response_unresolved():
+    """The forced-membership amendment's labels table: the *rule-in* is the organic one."""
+    rows = cell(3) + [unserved()]
+
+    result = read(rows, after_organic_rule_in=True)
+
+    assert result.outcome is pr.Outcome.RULE_IN_NO_RESPONSE_UNRESOLVED
+    assert result.label == "rule-in, no-response unresolved"
+
+
+def test_after_an_organic_rule_in_describes_only_a_forced_read():
+    with pytest.raises(ValueError, match="forced acquisition"):
+        read(cell(requested_provider=ORGANIC), regime=pr.Regime.ORGANIC, after_organic_rule_in=True)
+
+
+def test_passed_rows_with_no_permaslug_are_lapsed_by_any_permaslug_seen_after():
+    """They carry none to match, so any permaslug seen is other than theirs."""
+    rows = cell(endpoints=None, routing_chain=None) + [attempt(channel="json_schema", requested_provider=ORGANIC)]
+
+    result = read(rows)
+
+    assert result.outcome is pr.Outcome.LAPSED
+    assert result.lapse == pr.Lapse(cause=None, permaslug=PERMA)
+
+
+def test_r_g_s_count_is_reported_for_a_cell_that_never_reached_n():
+    """Dropping it is the survivorship R-g closes, so it does not wait for a rule-in point."""
+    rows = cell(5, requested_provider=ORGANIC) + [unserved(requested_provider=ORGANIC, http_status=503)]
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert result.outcome is pr.Outcome.INCOMPLETE
+    assert result.share is None
+    assert result.non_served == {"5xx": 1}
+
+
+def test_r_b_s_served_count_includes_attempts_past_the_rule_in_point():
+    result = read(cell(N + 1))
+
+    assert (result.n, result.n_served) == (29, 30)
+
+
+def test_the_control_counts_structure_failures_only():
+    """§7's finding is a structure-failure rate; a served 502 is not one."""
+    rows = (
+        PLANTED
+        + organic(PARASAIL, 1, status="STRUCTURE_PROBLEM") + organic(PARASAIL, 1)
+        + organic(VENICE, 1, http_status=502, status="TRANSPORT_PROBLEM") + organic(VENICE, 1)
+        + organic(CORE, 2)
+    )
+
+    result = control(rows)
+
+    assert result.rates == {PARASAIL: (1, 2), VENICE: (0, 2), CORE: (0, 2)}
+    assert result.outcome is pr.ControlOutcome.AGREES
+
+
+def test_the_control_is_not_run_when_organic_routing_reaches_no_named_provider():
+    """With no organic row to check, the chain check has nothing to say; §8 says *not run*."""
+    result = control(PLANTED + organic("Fireworks", 3))
+
+    assert result.outcome is pr.ControlOutcome.NOT_RUN
+    assert result.unserved == (PARASAIL, VENICE, CORE)
+
+
+def test_the_difficulty_read_refuses_unpinned_cases_before_any_query(flavour, enabled):
+    with pytest.raises(ValueError, match="pinned tree"):
+        resolve(flavour().failure_rate_against_difficulty(
+            regime=pr.Regime.ORGANIC, run_ids=[RUN], cases=dict(QUOTES.cases), count_tokens=words
+        ))
+    assert LEDGER.attempted == 0
+
+
+def test_r_g_s_count_under_a_pin_is_the_cells_own_non_served_attempts():
+    """Forced: attributed to the pinned condition (R-g), whatever the outcome."""
+    result = read(cell() + [unserved(http_status=429)])
+
+    assert result.non_served == {"4xx": 1}
+
+
+def test_a_control_with_no_planted_pin_is_unchecked_even_where_a_provider_is_missing():
+    """§6 runs before any reproduction, so *not run* is not reached unchecked."""
+    rows = organic(VENICE, 2) + organic(CORE, 2)
+
+    assert control(rows).outcome is pr.ControlOutcome.ATTRIBUTION_UNCHECKED
+
+
+def test_a_control_whose_chain_could_not_be_read_is_unchecked():
+    rows = PLANTED + organic(PARASAIL, 1, routing_chain=None) + organic(PARASAIL, 1) + organic(VENICE, 2) + organic(CORE, 2)
+
+    assert control(rows).outcome is pr.ControlOutcome.ATTRIBUTION_UNCHECKED

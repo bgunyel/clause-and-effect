@@ -140,3 +140,19 @@ def test_an_unknown_commit_raises_rather_than_reading_as_not_an_ancestor(repo):
 
     with pytest.raises(ValueError, match="ancestry"):
         pinned.git_is_ancestor("0" * 40, first, repo=repo)
+
+
+def test_a_case_with_no_supporting_quote_is_refused_rather_than_read_as_empty(repo):
+    """An empty quote would be measured as 0 tokens: a missing value read as zero."""
+    body = json.dumps({"article_number": 5, "test_cases": [{"question": "q", "answer": "a"}]})
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": body})
+
+    with pytest.raises(ValueError, match="supporting_quote"):
+        pinned.load_pinned_cases(tree, repo=repo)
+
+
+def test_a_case_file_with_no_cases_key_is_refused(repo):
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": json.dumps({"article_number": 5})})
+
+    with pytest.raises(ValueError, match="test_cases"):
+        pinned.load_pinned_cases(tree, repo=repo)

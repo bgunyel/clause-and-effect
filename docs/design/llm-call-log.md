@@ -1545,12 +1545,13 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
 (#425), and cites it. None restates its numerals.
 
 - **Every numeral is declared.** α, the tolerance in force, R1's m, the
-  reserve slot j, R2's n and the case list arrive in a `PinDeclaration`, built
-  by whoever runs acquisition. The level α/(m·2ʲ), the binding n, k\* and the
+  reserve slot j, R2's n, the case list and its registered sha256 arrive in a
+  `PinDeclaration`, built by whoever runs acquisition. The level α/(m·2ʲ), the binding n, k\* and the
   rule-out run are computed from them. A declared n that is not the binding
   rule's n, a float tolerance, a case list that does not name exactly the
-  pinned tree's cases, and an n beyond the list (the stop rule) are refused
-  with `ValueError` before any query.
+  pinned tree's cases or does not reproduce its declared digest, and an n
+  beyond the list (the stop rule) are all refused with `ValueError` before any
+  query.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions
@@ -1574,11 +1575,18 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   in R-g's buckets plus `other` for a response that named no provider.
 - **The outcomes are distinct labels**: member, organic rule-in (not a
   member), failed, ruled out, mixed, *passed, lapsed by cause `<sha>`* (or by
-  a detected permaslug), no-response unresolved, ended by cause, incomplete,
+  a detected permaslug), no-response unresolved and *rule-in, no-response
+  unresolved* (a forced run after an organic rule-in), ended by cause (two
+  permaslugs with a recorded cause between them land here, not under mixed),
+  incomplete,
   `NOT_IN_POOL` and `OFFERED_NOT_SERVED`. *No alternative observed* (R-d) is a
-  qualifier on the label and not an outcome, because the rate stays. The
-  control's *not run* is its own outcome, beside *attribution broken* and
-  *attribution not checked*.
+  qualifier on the label and not an outcome, because the rate stays. R-d reads
+  only the pools the router chose from, never a pool under a measurement pin,
+  which our own `only` shaped. The control's *not run* is its own outcome,
+  beside *attribution broken* and *attribution not checked*, and the control
+  counts structure failures only, §7's quantity.
+- **Nothing is reported only on a pass.** R-g's non-served count, by bucket, and
+  R-b's served total are on every read, whatever its outcome.
 - **The pass is `PinRead.passed`**: a member, with every admissibility
   predicate holding. Those are #430's five, regime uniform and no unknown
   regime, bypass clean, n exactly the declared n (and under a pin, no further),
@@ -1607,6 +1615,10 @@ Decided here, and flagged on the pull request rather than settled silently:
 - **The positive control is not run when any named provider was never
   served**, not only the reference. A comparison that never appeared did not
   create the condition either.
+- **Handoff is not bounded.** The lapsed-pass amendment lapses a pass on a cause
+  recorded *before the acceptance read is handed off*, and where handoff falls is
+  open on map #6. Until it is decided, every declared cause after the pass
+  lapses it, which is the direction that blocks a pin.
 
 ---
 

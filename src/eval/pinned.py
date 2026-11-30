@@ -97,15 +97,23 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
         if blob.returncode != 0:
             raise ValueError(f"cannot read blob {sha} of tree {tree}")
         payload = json.loads(blob.stdout.decode("utf-8"))
-        number = str(payload["article_number"])
-        for i, raw in enumerate(payload.get("test_cases", []), start=1):
-            case_id = f"gdpr_art{number}_case{i}"
-            cases[case_id] = PinnedCase(
-                case_id=case_id,
-                question=raw["question"],
-                answer=raw["answer"],
-                supporting_quote=raw.get("supporting_quote", ""),
-            )
+        # Strict where `load_tier1` is lenient. It defaults a missing quote to
+        # "" and missing cases to [], and here "" would be measured as a quote
+        # of 0 tokens: a missing value read as zero. A file the tree holds
+        # that lacks either is refused instead.
+        try:
+            number = str(payload["article_number"])
+            raws = payload["test_cases"]
+            for i, raw in enumerate(raws, start=1):
+                case_id = f"gdpr_art{number}_case{i}"
+                cases[case_id] = PinnedCase(
+                    case_id=case_id,
+                    question=raw["question"],
+                    answer=raw["answer"],
+                    supporting_quote=raw["supporting_quote"],
+                )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"{_name} at tree {tree} is not a case file: missing {exc}") from exc
     return PinnedCases(tree=tree, cases=MappingProxyType(cases))
 
 

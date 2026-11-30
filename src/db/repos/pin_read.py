@@ -45,7 +45,9 @@ from typing import Any, NamedTuple
 from sqlalchemy import Select, func, select
 
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
-from src.db.repos.reads import HEADER_CARRIED, canonical_name
+import hashlib
+
+from src.db.repos.reads import _UNREADABLE, HEADER_CARRIED, _only_of, canonical_name
 
 # --------------------------------------------------------------------------
 # The statistics
@@ -217,17 +219,24 @@ class _Routing(Enum):
 
 
 def _routing(requested_provider: Any) -> tuple[_Routing, str | None]:
-    """The routing a call asked for, and for a measurement pin the provider pinned."""
-    if not isinstance(requested_provider, dict):
+    """
+    The routing a call asked for, and for a measurement pin the provider pinned.
+
+    ``only`` is read by the descriptive reads' own reader, ``reads._only_of``,
+    so the two never disagree on what an unreadable request is.
+    """
+    only = _only_of(requested_provider)
+    if only is _UNREADABLE:
         return _Routing.UNKNOWN, None
-    only = requested_provider.get("only")
     if only is None:
         return _Routing.ORGANIC, None
-    if not isinstance(only, list) or not all(isinstance(name, str) for name in only):
-        return _Routing.UNKNOWN, None
-    if len(set(only)) == 1 and requested_provider.get("allow_fallbacks") is False:
+    if len(only) == 1 and requested_provider.get("allow_fallbacks") is False:
         return _Routing.FORCED, only[0]
     return _Routing.OTHER, None
+
+
+def _wanted(regime: Regime) -> _Routing:
+    return _Routing.FORCED if regime is Regime.FORCED else _Routing.ORGANIC
 
 
 class _Attempt(NamedTuple):
@@ -373,9 +382,18 @@ class PinDeclaration:
     - ``case_list``: the whole case list, in list order. ``cases``: the pinned
       tree's cases, from :func:`src.eval.pinned.load_pinned_cases`. The list
       must name exactly the tree's cases, so every id resolves only there.
+    - ``case_list_sha256``: the digest the pre-registration registers for the
+      list, over its ids joined with ``\\n``. The list is refused unless it
+      reproduces it, so a reordered or substituted list never reaches a read.
     - ``re_test_cause``: for a re-test under R-i, the commit recording its
-      cause; ``None`` otherwise. ``causes``: every recorded cause in the family
-      that the read must weigh for an ended acquisition or a lapsed pass.
+      cause; ``None`` otherwise. ``re_test_permaslug``: for a re-test whose
+      cause is a permaslug change, the new permaslug, which every counted row
+      must carry or be null (the mixed-cell amendment's re-test); ``None``
+      otherwise. ``causes``: every recorded cause in the family that the read
+      must weigh for an ended acquisition or a lapsed pass.
+    - ``after_organic_rule_in``: whether this forced acquisition follows an
+      organic rule-in, which decides the early stop's label (the
+      forced-membership amendment's labels table).
     """
 
     model: Any
@@ -387,9 +405,12 @@ class PinDeclaration:
     j: int
     n: int
     case_list: Sequence[str]
+    case_list_sha256: str
     cases: Any
     re_test_cause: str | None
+    re_test_permaslug: str | None
     causes: Sequence[Cause]
+    after_organic_rule_in: bool
 
 
 def _sha(value: Any, *, what: str) -> str:
@@ -408,8 +429,6 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     tree lacks is a case resolved against something else, and a list shorter
     than n is the case-list amendment's stop rule.
     """
-    from src.eval.pinned import PinnedCases
-
     if not isinstance(declaration, PinDeclaration):
         raise ValueError(f"not a PinDeclaration: {declaration!r}")
     d = declaration
@@ -424,8 +443,7 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
         raise ValueError(
             f"declared n {d.n} is not the binding rule's n {binding} at this tolerance and level"
         )
-    if not isinstance(d.cases, PinnedCases):
-        raise ValueError("cases must be read from a pinned tree (src.eval.pinned.load_pinned_cases)")
+    require_pinned_cases(d.cases)
     if isinstance(d.case_list, (str, bytes)) or not all(isinstance(c, str) for c in d.case_list):
         raise ValueError("case_list must be a sequence of case ids")
     case_list = tuple(d.case_list)
@@ -436,9 +454,19 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
             f"case_list does not name exactly the cases of tree {d.cases.tree}; "
             "a case id resolves only against the pinned tree"
         )
+    digest = hashlib.sha256("\n".join(case_list).encode("utf-8")).hexdigest()
+    if digest != d.case_list_sha256:
+        raise ValueError(f"case_list's sha256 is {digest}, not the declared {d.case_list_sha256!r}")
     if d.n > len(case_list):
         raise ValueError(f"n {d.n} exceeds the case list's {len(case_list)} cases (the stop rule)")
     re_test_cause = None if d.re_test_cause is None else _sha(d.re_test_cause, what="re_test_cause")
+    if d.re_test_permaslug is not None:
+        if re_test_cause is None:
+            raise ValueError("re_test_permaslug names a re-test, so it needs a re_test_cause")
+        if not isinstance(d.re_test_permaslug, str):
+            raise ValueError(f"re_test_permaslug is not a string: {d.re_test_permaslug!r}")
+    if not isinstance(d.after_organic_rule_in, bool):
+        raise ValueError(f"after_organic_rule_in must be a bool: {d.after_organic_rule_in!r}")
     causes = tuple(d.causes)
     for cause in causes:
         if not isinstance(cause, Cause):
@@ -453,6 +481,21 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
         re_test_cause=re_test_cause,
         causes=causes,
     )
+
+
+def require_pinned_cases(cases: Any) -> Any:
+    """
+    ``cases`` if it was read from a pinned tree, or ``ValueError``.
+
+    The import is deferred on purpose. ``src.eval``'s ``__init__`` loads the
+    golden-set modules, and ``src/db`` serves the product path as well as the
+    judge, so the repository layer takes no import-time dependency on it.
+    """
+    from src.eval.pinned import PinnedCases
+
+    if not isinstance(cases, PinnedCases):
+        raise ValueError("cases must be read from a pinned tree (src.eval.pinned.load_pinned_cases)")
+    return cases
 
 
 def require_regime(regime: Any) -> Regime:
@@ -573,8 +616,11 @@ class Outcome(Enum):
     MIXED = "mixed"
     # The lapsed-pass amendment: a pass a recorded or detected cause reached.
     LAPSED = "passed, lapsed"
-    # The share-timing amendment's early stop.
+    # The share-timing amendment's early stop, for a cell pinned from the start
+    # and for one whose forced run follows an organic rule-in. The forced-
+    # membership amendment labels them apart.
     NO_RESPONSE_UNRESOLVED = "no-response unresolved"
+    RULE_IN_NO_RESPONSE_UNRESOLVED = "rule-in, no-response unresolved"
     # The lapsed-pass amendment: a cause reached the cell before R3 evaluated.
     ENDED_BY_CAUSE = "ended by cause"
     # Fewer than n served so far, and nothing else decided.
@@ -765,7 +811,10 @@ class PinRead:
     ``(rate, n, n_unknown_regime)`` is #7's return: ``rate`` is the failure
     rate over the ``n`` counted served attempts, ``None`` when ``n`` is 0,
     never 0/0. Beside it, everything the read excluded is a count, and every
-    predicate a pass needs is in ``admissibility``. ``outcome`` is what the
+    predicate a pass needs is in ``admissibility``. R-b's triple is
+    ``(pool.exposure, n_served, n - n_failed)``, ``n_served`` counting every
+    served attempt in scope and not only the counted ones. ``non_served`` is
+    R-g's count by bucket, reported whatever the outcome. ``outcome`` is what the
     rows say; :attr:`passed` is whether they license a member.
     """
 
@@ -781,6 +830,8 @@ class PinRead:
     invariants: Invariants
     bypass: dict[tuple[uuid.UUID, str | None], int]
     share: Share | None
+    non_served: dict[str, int]
+    n_served: int
     rule_out: RuleOut | None
     lapse: Lapse | None
     ended_by: str | None
@@ -942,6 +993,8 @@ def shape_pin_read(
     """
     regime = require_regime(regime)
     d = validate_declaration(declaration)
+    if d.after_organic_rule_in and regime is Regime.ORGANIC:
+        raise ValueError("after_organic_rule_in describes a forced acquisition, not an organic read")
     tolerance = _probability(d.tolerance, what="tolerance")
     at = level(d.alpha, m=d.m, j=d.j)
     rows = [_Attempt(*row) for row in attempt_rows]
@@ -961,7 +1014,7 @@ def shape_pin_read(
     family = [(a, *_routing(a.requested_provider)) for a in family_rows]
 
     # 2. Regime.
-    wanted = _Routing.FORCED if regime is Regime.FORCED else _Routing.ORGANIC
+    wanted = _wanted(regime)
 
     def touches_cell(a: _Attempt, kind: _Routing, pinned: str | None) -> bool:
         if a.served_provider == d.provider or pinned == d.provider:
@@ -1018,6 +1071,17 @@ def shape_pin_read(
     else:
         share = None
 
+    # R-g's count, printed beside the cell whether or not it reached n: every
+    # non-served attempt of the regime in scope, organic on the whole
+    # (model, channel), forced on the cell's own pin. Never a denominator.
+    if regime is Regime.FORCED:
+        all_unserved = [a for a in cell if a.served_provider is None]
+    else:
+        all_unserved = [
+            a for a, kind, _ in family if kind is _Routing.ORGANIC and a.served_provider is None
+        ]
+    non_served = dict(Counter(_bucket(a) for a in all_unserved))
+
     # 4. Rule-out.
     rule_out = None
     run_length = rule_out_run(tolerance, d.alpha)
@@ -1030,17 +1094,21 @@ def shape_pin_read(
             )
             break
 
-    # The pools, R-d and R-b.
+    # The pools, R-d and R-b. R-d reads the pools the router chose from, so a
+    # pool under a measurement pin is left out of it: that pool is shaped by
+    # our own `only`, and whether OpenRouter filters `available` by it is not
+    # observed. Exposure is counted within the read's own regime.
     pools = [(a, kind, _pool(a)) for a, kind, _ in family]
-    providers = sorted({name for _, _, pool in pools if pool is not None for name in pool})
+    routed = [pool for _, kind, pool in pools if kind is not _Routing.FORCED and pool is not None]
     pool = Pool(
-        providers=tuple(providers),
-        n_pools=sum(pool is not None for _, _, pool in pools),
+        providers=tuple(sorted({name for p in routed for name in p})),
+        n_pools=len(routed),
         exposure=sum(kind is wanted and pool is not None and d.provider in pool for _, kind, pool in pools),
     )
 
     # Causes the declaration records, against the attempts read so far.
-    ended_by = None
+    between = None  # a cause some of the rows descend from and some do not
+    ended_by = None  # a cause after an acquisition that had not reached n
     lapse = None
     acquisition = [a for a in read if a in cell]
     for cause in d.causes:
@@ -1053,7 +1121,9 @@ def shape_pin_read(
         flags = [descends(cause.sha, a) for a in acquisition]
         if all(flags):
             continue  # recorded before this acquisition began
-        if any(flags) or point is None:
+        if any(flags):
+            between = between or cause.sha
+        elif point is None:
             ended_by = ended_by or cause.sha
         elif lapse is None:
             lapse = Lapse(cause=cause.sha, permaslug=None)
@@ -1061,13 +1131,28 @@ def shape_pin_read(
     # 5. The outcome.
     n = len(counted)
     n_failed = sum(not _clean(a, last_seq) for a in counted)
-    mixed = tuple(sorted({s for s in map(_permaslug, counted) if s is not None}))
+    # The mix is read over values only. A re-test of a permaslug change names
+    # the new one, and a counted row carrying any other makes it mixed (the
+    # mixed-cell amendment's re-test), so it joins the values read.
+    values = {s for s in map(_permaslug, counted) if s is not None}
+    if d.re_test_permaslug is not None and counted:
+        values.add(d.re_test_permaslug)
+    mixed = tuple(sorted(values))
     if rule_out is not None:
         outcome = Outcome.RULED_OUT
+    elif between is not None:
+        # Two permaslugs with a recorded cause between them are not a mix: the
+        # cause ended the acquisition (the mixed-cell and lapsed-pass amendments).
+        outcome = Outcome.ENDED_BY_CAUSE
+        ended_by = between
     elif len(mixed) > 1:
         outcome = Outcome.MIXED
     elif early_stop:
-        outcome = Outcome.NO_RESPONSE_UNRESOLVED
+        outcome = (
+            Outcome.RULE_IN_NO_RESPONSE_UNRESOLVED
+            if d.after_organic_rule_in
+            else Outcome.NO_RESPONSE_UNRESOLVED
+        )
     elif not served_cell and regime is Regime.ORGANIC:
         outcome = Outcome.NOT_IN_POOL if pool.exposure == 0 else Outcome.OFFERED_NOT_SERVED
     elif ended_by is not None:
@@ -1085,16 +1170,20 @@ def shape_pin_read(
         # is an early stop"* (the share-timing amendment).
         outcome = Outcome.MEMBER
     if outcome in (Outcome.MEMBER, Outcome.ORGANIC_RULE_IN):
-        if lapse is None and len(mixed) == 1:
+        if lapse is None:
             # Detection after a pass: any row of the model, on any channel, from
-            # the acquisition's first counted attempt on, carrying another
-            # permaslug. A null is no permaslug, so it is never one.
+            # the acquisition's first counted attempt on, carrying a permaslug
+            # other than the passed rows'. A null is no permaslug, so it is
+            # never one. Passed rows that are all null carry none to match, so
+            # any permaslug seen is other than theirs: the direction that
+            # blocks a pin.
+            passed_slug = mixed[0] if mixed else None
             start = position[counted[0].attempt_id]
             seen = sorted(
                 {
                     s
                     for a in rows[start:]
-                    if (s := _permaslug(a)) is not None and s != mixed[0]
+                    if (s := _permaslug(a)) is not None and s != passed_slug
                 }
             )
             if seen:
@@ -1135,6 +1224,8 @@ def shape_pin_read(
         invariants=invariants,
         bypass=bypass,
         share=share,
+        non_served=non_served,
+        n_served=len(served_cell),
         rule_out=rule_out,
         lapse=lapse,
         ended_by=ended_by if outcome is Outcome.ENDED_BY_CAUSE else None,
@@ -1216,7 +1307,7 @@ def shape_positive_control(
     organic routing never served one of the named providers, the condition was
     never created, and the control neither passes nor fails. It is never
     retried until the provider shows up, which is the failure mode the table
-    exists to close. Failures are attributed as in the pin read.
+    exists to close. Failures are structure failures, §7's quantity.
     """
     channel, reference, others = validate_control(channel, reference, comparisons)
     rows = [_Attempt(*row) for row in attempt_rows]
@@ -1225,20 +1316,32 @@ def shape_positive_control(
     named = (reference, *others)
     organic = [a for a, kind, _ in family if kind is _Routing.ORGANIC and a.served_provider in named]
     invariants = _invariants(family, organic)
+    # §7's finding is a structure-failure rate, so the control counts only
+    # STRUCTURE_PROBLEM, charged to its call's last attempt. A transport
+    # failure is the pin read's to count, and not what 2026-08-25 observed.
     rates = {
         name: (
-            sum(not _clean(a, last_seq) for a in organic if a.served_provider == name),
+            sum(
+                a.seq == last_seq[a.call_id] and a.status == CallStatus.STRUCTURE_PROBLEM.value
+                for a in organic
+                if a.served_provider == name
+            ),
             sum(a.served_provider == name for a in organic),
         )
         for name in named
     }
     missing = tuple(name for name in named if rates[name][1] == 0)
+    # The ground-truth check first. *Not run* is read before the chain check is
+    # required to have passed: with no organic row of a named provider there
+    # is no chain to check, and the condition was simply never created.
     if Invariant.FAILED in (invariants.pin, invariants.chain):
         outcome = ControlOutcome.ATTRIBUTION_BROKEN
-    elif not invariants.passed:
+    elif invariants.pin is not Invariant.PASSED:
         outcome = ControlOutcome.ATTRIBUTION_UNCHECKED
     elif missing:
         outcome = ControlOutcome.NOT_RUN
+    elif invariants.chain is not Invariant.PASSED:
+        outcome = ControlOutcome.ATTRIBUTION_UNCHECKED
     else:
         worse = all(
             Fraction(*rates[reference]) > Fraction(*rates[other]) for other in others
@@ -1320,6 +1423,7 @@ class FailureByDifficulty:
     fixed the variable so it could not be chosen to suit a gradient.
 
     Excluded, each attempt once, under the first ground in this order:
+    ``n_unattributed`` (no call row: a bypass, which has no case to place),
     ``n_unknown_regime``, ``n_other_regime``, ``n_not_served`` (no provider
     served it, so it is in no rate, R-g), ``n_no_case`` (a call with no case,
     such as the product path's), and ``n_unresolved_case`` (an id the pinned
@@ -1329,6 +1433,7 @@ class FailureByDifficulty:
     regime: Regime
     tree: str
     points: tuple[DifficultyPoint, ...]
+    n_unattributed: int
     n_unknown_regime: int
     n_other_regime: int
     n_not_served: int
@@ -1336,8 +1441,29 @@ class FailureByDifficulty:
     n_unresolved_case: int
 
 
+class _Served(NamedTuple):
+    """
+    One row of :func:`difficulty_attempts`. It carries the fields
+    :func:`_clean` and :func:`_last_seqs` read, and nothing invented to look
+    like a pin read's row.
+    """
+
+    call_id: uuid.UUID | None
+    seq: int
+    case_id: str | None
+    status: str | None
+    requested_provider: Any
+    served_provider: str | None
+    http_status: int | None
+    error_type: str | None
+
+
 def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
-    """Every attempt with a call in the scope's runs, with what attribution reads."""
+    """
+    Every attempt in the scope's runs, with what attribution reads. An outer
+    join, so an attempt written outside any call reaches the shaping and is
+    counted there rather than dropped by the join.
+    """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c
     return (
@@ -1351,7 +1477,7 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
             attempt.http_status,
             attempt.error_type,
         )
-        .select_from(LlmAttempt.__table__.join(LlmCall.__table__, call.call_id == attempt.call_id))
+        .select_from(LlmAttempt.__table__.outerjoin(LlmCall.__table__, call.call_id == attempt.call_id))
         .where(attempt.run_id.in_(list(run_ids)))
         .order_by(call.case_id, attempt.call_id, attempt.seq)
     )
@@ -1371,23 +1497,12 @@ def shape_failure_by_difficulty(
     variable and not the tokenizer, so this read takes it rather than choose
     one. ``regime`` has no default, for the pin read's reason.
     """
-    from src.eval.pinned import PinnedCases
-
     regime = require_regime(regime)
-    if not isinstance(cases, PinnedCases):
-        raise ValueError("cases must be read from a pinned tree (src.eval.pinned.load_pinned_cases)")
-    wanted = _Routing.FORCED if regime is Regime.FORCED else _Routing.ORGANIC
-    attempts = [
-        _Attempt(
-            attempt_id=None, call_id=call_id, run_id=None, commit_sha=None, seq=seq,
-            started_at=None, channel=None, case_id=case_id, status=status,
-            requested_provider=requested_provider, outer_deadline_declared=False,
-            outer_deadline_seconds=None, metadata_header="", served_provider=served_provider,
-            http_status=http_status, error_type=error_type, endpoints=None,
-            routing_chain=None, requested_slug=None, model_alias=None, system_fingerprint=None,
-        )
-        for call_id, seq, case_id, status, requested_provider, served_provider, http_status, error_type in rows
-    ]
+    require_pinned_cases(cases)
+    wanted = _wanted(regime)
+    rows = [_Served(*row) for row in rows]
+    attempts = [a for a in rows if a.call_id is not None]
+    n_unattributed = len(rows) - len(attempts)
     last_seq = _last_seqs(attempts)
     counts: dict[str, list[int]] = {}
     n_unknown = n_other = n_not_served = n_no_case = n_unresolved = 0
@@ -1418,6 +1533,7 @@ def shape_failure_by_difficulty(
         regime=regime,
         tree=cases.tree,
         points=tuple(points),
+        n_unattributed=n_unattributed,
         n_unknown_regime=n_unknown,
         n_other_regime=n_other,
         n_not_served=n_not_served,
