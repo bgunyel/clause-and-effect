@@ -22,8 +22,11 @@ and httpx2 2.12.0; the versions moved and the split did not.) So a patch on
 that is by design: OpenRouter is reached through ``openrouter``. What would
 break this silently is a lock that moves ``openrouter`` onto ``httpx2``, which
 is why ``test_the_openrouter_client_resolves_the_httpx_the_patch_wraps`` exists:
-``make upgrade-safe`` runs no tests, and that test goes red in the pull request
-that changes the lock rather than months later in an empty table.
+``make upgrade-safe`` runs no tests, and that test goes red on the first
+``make test`` against the moved lock rather than months later in an empty
+table. *First run*, not *the pull request*: no workflow under
+``.github/workflows/`` runs pytest today, so the red is only as early as
+someone runs the suite on the branch that moved the lock.
 
 **Rejected: patching both distributions.** It would make the reach total and
 would put a monkey-patch on a second HTTP library's internals for traffic this
@@ -80,8 +83,16 @@ original rides as its ``__context__``.
 
 **Installed only by an explicit call, never on import**, and at most once:
 :func:`install` checks for its own mark on the methods it would wrap, so two
-installs leave one wrapping and every attempt is written once. It never
-uninstalls.
+installs leave one wrapping and every attempt is written once.
+
+**The writer follows the client, not the process.** An ``AsyncClient`` writes
+through ``AsyncCallLog`` and a ``Client`` through ``SyncCallLog``, because a
+sync ``send`` cannot await and an async one must not block its loop. A process
+that sends through both — a sync client inside an async judge run — therefore
+builds both engines, against :mod:`src.db.engine`'s *only one is ever built*.
+No such caller exists: ``openrouter`` builds the client its caller's method
+calls for, and the judge path calls ``ainvoke``. It is accepted rather than
+guarded, because the alternative is dropping that request's row.
 
 Import cost: ``httpx`` (0.08 s) and the stdlib-only capture modules. The models
 and repositories — SQLAlchemy — are imported inside the functions that write,
@@ -95,7 +106,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -118,13 +129,17 @@ _MARK = "__clause_and_effect_socket_patch__"
 
 
 def capture(request: httpx.Request) -> str | None:
-    """The ``llm_server`` a request is captured as, or ``None`` to pass it through."""
+    """
+    The **capture predicate**: the ``llm_server`` a request is captured as, or
+    ``None`` to pass it through. Named for the predicate #14 names, not as a verb.
+    """
     return CAPTURE.get((request.url.host, request.url.path))
 
 
 def mutate(llm_server: str) -> bool:
     """
-    ``mutate(r) ⟺ capture(r) ∧ openrouter(r)`` — the second half, since this is
+    The **mutation predicate** — whether, not how; :func:`_begin` does the
+    mutating. ``mutate(r) ⟺ capture(r) ∧ openrouter(r)`` — the second half, since this is
     only ever asked of a captured request. Separate from :func:`capture` so a
     future captured server that is not OpenRouter is never sent its header.
     """
@@ -183,9 +198,17 @@ def _request_body(request: httpx.Request) -> Any:
         return None
 
 
-def resolve_served_provider(body: Any) -> tuple[str | None, str | None, str | None]:
+class ServedProvider(NamedTuple):
+    """The three ``served_provider*`` columns, resolved together (#14)."""
+
+    served_provider: str | None
+    source: str | None
+    alt: str | None
+
+
+def resolve_served_provider(body: Any) -> ServedProvider:
     """
-    ``(served_provider, served_provider_source, served_provider_alt)`` (#14).
+    The three ``served_provider*`` columns of one response body (#14).
 
     Resolved by :data:`~src.db.capture.response.SERVED_PROVIDER_PRECEDENCE`, and
     **resolved is not tidied**: the winning string is written exactly as spelled,
@@ -193,6 +216,10 @@ def resolve_served_provider(body: Any) -> tuple[str | None, str | None, str | No
     readings are compared byte for byte, so ``Baidu`` and ``baidu`` *differ*.
     More than one distinct ``selected`` provider is not a reading at all: it is
     warned about and treated as absent, since picking one would be our opinion.
+    **That is a decision this module took, not one a ticket did**, and it bends
+    ``body_only``, which the enum says is not the same fact as a null pool:
+    here it also covers *a pool that named two*. Never observed — every
+    captured pool marks exactly one (#20) — and flagged on #432's pull request.
     """
     from src.db.models import ServedProviderSource
 
@@ -207,13 +234,17 @@ def resolve_served_provider(body: Any) -> tuple[str | None, str | None, str | No
     top = wire.provider_of_body(body)
     if pool is not None and top is not None:
         if pool == top:
-            return pool, ServedProviderSource.BOTH_AGREE.value, None
-        return pool, ServedProviderSource.BOTH_DIFFER.value, top
+            return ServedProvider(pool, ServedProviderSource.BOTH_AGREE.value, None)
+        return ServedProvider(pool, ServedProviderSource.BOTH_DIFFER.value, top)
     if pool is not None:
-        return pool, ServedProviderSource.ENDPOINTS_ONLY.value, None
+        return ServedProvider(pool, ServedProviderSource.ENDPOINTS_ONLY.value, None)
     if top is not None:
-        return top, ServedProviderSource.BODY_ONLY.value, None
-    return None, None, None
+        return ServedProvider(top, ServedProviderSource.BODY_ONLY.value, None)
+    return ServedProvider(None, None, None)
+
+
+# A sentinel for an entry with no ``model`` key, which is not the same as a null one.
+_MISSING = object()
 
 
 def pool_of(body: Any) -> dict | None:
@@ -247,9 +278,9 @@ def pool_of(body: Any) -> dict | None:
         present = sorted(str(s) for s in slugs if s is not _MISSING)
         if len(slugs) > 1:
             logger.warning(
-                "OpenRouter pool entries disagree on the permaslug (%s); "
+                "OpenRouter pool for %s: entries disagree on the permaslug (%s); "
                 "endpoints is stored with each entry's own model.",
-                ", ".join(present),
+                wire.model_of_body(body), ", ".join(present),
             )
         return pool
     (slug,) = slugs
@@ -259,8 +290,6 @@ def pool_of(body: Any) -> dict | None:
     ]
     return pool
 
-
-_MISSING = object()
 
 
 @dataclass
@@ -283,11 +312,11 @@ def _begin(request: httpx.Request) -> _Pending | None:
     Returns ``None`` — and counts the failure — if the bookkeeping itself
     raises, so that a defect here costs the row and never the request.
     """
-    llm_server = capture(request)
-    if llm_server is None:
-        RUN.count_unmatched()
-        return None
     try:
+        llm_server = capture(request)
+        if llm_server is None:
+            RUN.count_unmatched()
+            return None
         context = current_call()
         seq = RUN.count_matched(attributed=context is not None)
         if context is not None:
@@ -359,12 +388,12 @@ def _finish(
             return row
 
         body = _json(response.content) if body_read else None
-        served, source, alt = resolve_served_provider(body)
+        served = resolve_served_provider(body)
         row.http_status = response.status_code
         row.generation_id = wire.generation_id_of_body(body)
-        row.served_provider = served
-        row.served_provider_source = source
-        row.served_provider_alt = alt
+        row.served_provider = served.served_provider
+        row.served_provider_source = served.source
+        row.served_provider_alt = served.alt
         row.model_alias = wire.model_of_body(body)
         row.system_fingerprint = wire.system_fingerprint_of_body(body)
         row.endpoints = pool_of(body)
@@ -383,10 +412,26 @@ def _finish(
 
 
 def _count_failure(exc: BaseException) -> None:
-    from src.db import engine as engine_module
-    from src.db.repos.ledger import LEDGER
+    """
+    Count one lost attempt in ``LEDGER``, under the repository's own label.
 
-    LEDGER.record_failed(exc, what="llm_attempt", where=engine_module.safe_target())
+    ``"attempt"``, the label ``record_attempt`` counts under, so a row lost
+    before the repository and a row lost inside it are one kind in the report.
+    **Guarded itself**, because every safety net in this module calls it: the
+    target and the redaction read settings, and a settings failure here would
+    otherwise escape the net it sits in, into a judged call. If counting fails,
+    the loss is still logged — never silent, and never raised.
+    """
+    try:
+        from src.db import engine as engine_module
+        from src.db.repos.ledger import LEDGER
+
+        LEDGER.record_failed(exc, what="attempt", where=engine_module.safe_target())
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Call log: an attempt was lost (%s) and could not be counted.",
+            type(exc).__name__,
+        )
 
 
 async def _write_async(row) -> None:
@@ -494,8 +539,14 @@ def install() -> None:
 
     The guard is the mark on the method itself rather than a module flag, so it
     holds even against a second copy of this module: a method already wrapped is
-    left alone, and two installs leave one wrapping. There is no uninstall — the
-    entry-point seam's lifecycle states why.
+    left alone, and two installs leave one wrapping.
+
+    **There is no uninstall, and that is deliberate.** The patch's lifetime is
+    the process's, as the run's is: an uninstall mid-process would let every
+    later request in it go uncaptured with nothing saying so, which is the
+    silent under-capture ``llm_run.seam_*`` exists to expose. A test restores
+    the original methods itself (``monkeypatch``); production code has no
+    reason to.
     """
     if not hasattr(httpx.AsyncClient.send, _MARK):
         httpx.AsyncClient.send = _wrap_async(httpx.AsyncClient.send)  # type: ignore[method-assign]

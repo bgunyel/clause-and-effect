@@ -112,10 +112,14 @@ def values_of(row: Base) -> dict[Any, Any]:
 
 def _require_id(value: uuid.UUID | None, name: str) -> uuid.UUID:
     """
-    Refuse to build a statement whose primary key the caller left to the column
-    default.
+    Refuse to build a statement missing an id the caller must supply.
 
-    The columns carry ``default=uuid.uuid4``, so an insert without an id would
+    Two cases, one rule. A **primary key** left to the column default would be
+    generated and never learned by the caller. A **required reference** with no
+    default — ``llm_attempt.run_id`` (#432) — would be dropped by
+    :func:`values_of` as unset and refused only by the database.
+
+    The key columns carry ``default=uuid.uuid4``, so an insert without an id would
     succeed and generate one — and the caller would never learn it. That is
     fatal for this schema rather than untidy: ``call_id`` travels in a
     contextvar to the socket, which writes attempt rows referencing it *before*

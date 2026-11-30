@@ -1125,8 +1125,8 @@ entries**; when it is not, the entries keep their own `model` key and the siblin
 is absent. A reader tells the two apart by whether the sibling is there, so the
 anomaly is carried in the data. It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts writes and would acquire a
-second meaning with an opposite remedy. The socket is to name the model and the
-distinct spellings in a `logger.warning`. Measured cost of the degraded form:
+second meaning with an opposite remedy. The socket names the model and the
+distinct spellings in a `logger.warning` (`socket_patch.pool_of`, #432). Measured cost of the degraded form:
 **1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were
@@ -2054,7 +2054,7 @@ tested over fakes; the statements about it here were checked against the code at
 `dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
 throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
 The socket patch's statements were checked against the code at the commit
-that added it (#432), by the 33 tests of `tests/test_db_socket.py`, which
+that added it (#432), by the 34 tests of `tests/test_db_socket.py`, which
 replay the committed OpenRouter bodies and were mutation-swept with no
 survivors; none against live OpenRouter. Every statement about its seam, `llm_call_sync()`, a production
 caller of the repositories' `finish_run` and the enrichment sweep is still a

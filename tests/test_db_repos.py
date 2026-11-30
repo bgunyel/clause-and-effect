@@ -396,11 +396,14 @@ def test_an_attempt_without_a_run_id_is_refused_before_the_database_sees_it():
 
 
 def test_a_complete_attempt_names_every_column_the_schema_requires():
+    """Read as the insert's column list, not as substrings: `seq` is in `request_seconds`."""
     compiled = sql(statements.insert_attempt(an_attempt()))
+    columns = compiled.split("INSERT INTO llm_attempt (", 1)[1].split(")", 1)[0].split(", ")
 
-    for column in ("attempt_id", "run_id", "seq", "llm_server", "started_at",
-                   "request_seconds", "metadata_header"):
-        assert column in compiled
+    assert columns == [
+        "attempt_id", "call_id", "run_id", "seq", "llm_server", "started_at",
+        "metadata_header", "request_seconds",
+    ]
 
 
 def test_an_attempt_without_a_call_id_is_allowed():

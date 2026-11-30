@@ -384,16 +384,27 @@ def test_a_captured_request_the_mutation_predicate_refuses_is_absent(rows, monke
     ],
 )
 def test_an_unmatched_request_passes_through_byte_identical(rows, url):
-    sent_headers = {"Authorization": "Bearer k", "X-Title": "t"}
+    """
+    Every raw header, in order and in its own case, plus the URL and the body:
+    what the transport received is what the caller built, byte for byte.
+    """
     transport = Transport(lambda r: httpx.Response(200, content=b'{"provider": "Baidu"}'))
 
-    response = asyncio.run(post_async(transport, url=url, headers=sent_headers, content=b'{"a": 1}'))
+    async def run():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            request = client.build_request(
+                "POST", url, headers={"Authorization": "Bearer k", "X-Title": "t"},
+                content=b'{"a": 1}',
+            )
+            built = (list(request.headers.raw), bytes(request.url.raw_path), request.content)
+            return built, await client.send(request)
+
+    built, response = asyncio.run(run())
 
     seen = transport.seen[0]
+    assert (list(seen.headers.raw), bytes(seen.url.raw_path), seen.content) == built
+    assert (b"X-Title", b"t") in built[0]
     assert str(seen.url) == url
-    assert seen.content == b'{"a": 1}'
-    assert "x-openrouter-metadata" not in seen.headers
-    assert seen.headers["authorization"] == "Bearer k"
     assert response.content == b'{"provider": "Baidu"}'
     assert rows == []
     assert RUN.seam_unmatched == 1
@@ -656,14 +667,26 @@ def test_the_call_counts_its_matches_and_their_distinct_timeouts(rows):
     assert RUN.seam_unmatched == 0
 
 
-def test_nothing_is_wrapped_until_install_is_called(monkeypatch):
-    monkeypatch.setattr(httpx.AsyncClient, "send", httpx.AsyncClient.send)
-    monkeypatch.setattr(httpx.Client, "send", httpx.Client.send)
-    import importlib
+def test_importing_the_patch_installs_nothing():
+    """
+    Never on import (#427). A fresh interpreter, because this one has had the
+    patch installed by the fixtures above; the two `send` methods must come
+    back unmarked from a bare import.
+    """
+    import subprocess
+    import sys
 
-    importlib.reload(socket_patch)
+    probe = (
+        "import httpx\n"
+        "import src.db.capture.socket_patch as p\n"
+        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__clause_and_effect_socket_patch__'))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
+    )
 
-    assert socket_patch.installed() is False
+    assert result.stdout.strip() == "False False"
 
 
 # --------------------------------------------------------------------------
@@ -742,3 +765,54 @@ def test_the_sync_client_catches_a_base_exception_too(rows):
     assert raised.value is interrupt
     assert rows[0].error_type.endswith("Interrupt")
     assert rows[0].http_status is None
+
+
+def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatch):
+    """
+    #427's seam 1 end to end: `llm_call()` around a runnable that makes two
+    real `httpx` requests, as a retry would. The wrapper, the contextvar, the
+    socket and the recorder are all real; only the two writers are lists.
+    """
+    from types import SimpleNamespace
+
+    from src.db import engine as engine_module
+    from src.db.capture import recorder
+    from src.llm.call import llm_call
+
+    calls = []
+
+    async def record_call(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
+    monkeypatch.setattr(recorder, "record_call", record_call)
+    transport = Transport(ok)
+
+    class Runnable:
+        async def ainvoke(self, prompt):
+            async with httpx.AsyncClient(transport=transport.async_()) as client:
+                await client.post(COMPLETIONS, content=b"{}")
+                await client.post(COMPLETIONS, content=b"{}", timeout=30.0)
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    asyncio.run(llm_call(
+        Runnable(), "the prompt", stage="A2",
+        model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+    ))
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.run_id == RUN_ID
+    assert [r.call_id for r in rows] == [call.call_id, call.call_id]
+    assert [r.seq for r in rows] == [1, 2]
+    assert call.seam_matched == 2
+    assert call.request_timeouts == [
+        {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
+        {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0},
+    ]

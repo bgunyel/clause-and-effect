@@ -94,7 +94,7 @@ logical call) / `llm_attempt` (per upstream HTTP request). It sits directly unde
 `src/` because both the product and judge paths make model calls. `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
-writes `llm_attempt`, built and installed by nothing yet. See
+writes `llm_attempt` — built, though nothing installs it yet. See
 `docs/design/llm-call-log.md` for what is built and what is still specification
 — `llm_call_sync()`, the seam that installs the patch, a production caller of
 the repositories' `finish_run` and the enrichment sweep do not exist yet, so

@@ -188,7 +188,8 @@ _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 # own key is `model`, and the hoisted sibling keeps that name. Stated once, in
 # the reader module the socket writes it from (#432), so writer and reader
 # cannot name two different keys; it is imported from there at the top of
-# this module.
+# this module. Storage importing from capture inverts the usual direction, and
+# costs nothing: `capture/response.py` imports only `typing`.
 
 
 class Regime(Enum):
