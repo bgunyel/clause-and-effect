@@ -30,6 +30,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from types import SimpleNamespace
+
+from src.db import engine as engine_module
 from src.db.capture import context as context_module
 from src.db.capture import socket_patch
 from src.db.capture.context import CallContext, call_context, reset_run, RUN
@@ -120,11 +123,18 @@ def _clean():
 @pytest.fixture
 def rows(monkeypatch):
     """
-    Install the patch, fix the run, and collect attempts at the repository.
+    Enable the log, install the patch, fix the run, and collect attempts at the
+    repository.
 
     Both repository flavours are replaced, because the async client writes
     through ``AsyncCallLog`` and the sync client through ``SyncCallLog``, and a
-    test of one would leave the other covered by nothing.
+    test of one would leave the other covered by nothing. ``record_run`` is
+    replaced too, because the writers open the run; :func:`opened` records it.
+
+    **The log is enabled by the gate's own inputs**, not by replacing
+    ``is_enabled``: ``_under_pytest`` is made false and ``DB_URL`` an
+    unroutable literal, so the real gate is what the socket asks, and a write
+    that escaped the fakes would fail rather than reach the ``.env`` database.
     """
     collected = []
 
@@ -136,8 +146,21 @@ def rows(monkeypatch):
         collected.append(attempt)
         return True
 
+    async def open_async(self, run):
+        return True
+
+    def open_sync(self, run):
+        return True
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
     monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
     monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
     monkeypatch.setattr(
         context_module, "_build_run_row",
         lambda: LlmRun(
@@ -149,6 +172,39 @@ def rows(monkeypatch):
     monkeypatch.setattr(httpx.Client, "send", httpx.Client.send)
     socket_patch.install()
     return collected
+
+
+@pytest.fixture
+def opened(rows, monkeypatch):
+    """
+    Every write the socket makes, in order: ``("run", run_id)`` for an open and
+    ``("attempt", seq)`` for a row. Layered over :func:`rows`.
+    """
+    events = []
+
+    async def open_async(self, run):
+        events.append(("run", run.run_id))
+        return True
+
+    def open_sync(self, run):
+        events.append(("run", run.run_id))
+        return True
+
+    async def record_async(self, attempt):
+        events.append(("attempt", attempt.seq))
+        rows.append(attempt)
+        return True
+
+    def record_sync(self, attempt):
+        events.append(("attempt", attempt.seq))
+        rows.append(attempt)
+        return True
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_run", open_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", open_sync)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    return events
 
 
 def a_call() -> CallContext:
@@ -345,6 +401,16 @@ def ok(request):
             {"x-openrouter-experimental-metadata": "disabled"},
             "caller_other",
         ),
+        (
+            {"X-OpenRouter-Metadata": "enabled", "X-OpenRouter-Experimental-Metadata": "disabled"},
+            {"x-openrouter-metadata": "enabled", "x-openrouter-experimental-metadata": "disabled"},
+            "caller_other",
+        ),
+        (
+            {"X-OpenRouter-Metadata": "enabled", "X-OpenRouter-Experimental-Metadata": "enabled"},
+            {"x-openrouter-metadata": "enabled", "x-openrouter-experimental-metadata": "enabled"},
+            "caller_enabled",
+        ),
     ],
 )
 def test_the_header_is_added_only_when_absent_and_recorded_as_sent(rows, sent, on_the_wire, state):
@@ -357,6 +423,52 @@ def test_the_header_is_added_only_when_absent_and_recorded_as_sent(rows, sent, o
     }
     assert sent_metadata == on_the_wire
     assert rows[0].metadata_header == state
+
+
+def test_a_retry_of_the_same_request_object_is_still_injected(rows):
+    """
+    The `openrouter` SDK retries by sending the *same* `Request` again, so the
+    second attempt finds the header the first one added. It is still ours.
+    """
+    transport = Transport(ok)
+
+    async def twice():
+        async with httpx.AsyncClient(transport=transport.async_()) as client:
+            request = client.build_request("POST", COMPLETIONS, content=b"{}")
+            await client.send(request)
+            await client.send(request)
+
+    asyncio.run(twice())
+
+    assert [r.metadata_header for r in rows] == ["injected", "injected"]
+    assert [r.headers.get_list("x-openrouter-metadata") for r in transport.seen] == [
+        ["enabled"], ["enabled"],
+    ]
+
+
+def test_the_sync_client_records_a_retry_as_injected_too(rows):
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        client.send(request)
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["injected", "injected"]
+
+
+def test_a_caller_header_on_a_retried_request_stays_the_callers(rows):
+    """The mark is set only when the patch adds the header; a caller's never acquires it."""
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request(
+            "POST", COMPLETIONS, content=b"{}", headers={"X-OpenRouter-Metadata": "enabled"},
+        )
+        client.send(request)
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["caller_enabled", "caller_enabled"]
 
 
 def test_a_captured_request_the_mutation_predicate_refuses_is_absent(rows, monkeypatch):
@@ -409,6 +521,76 @@ def test_an_unmatched_request_passes_through_byte_identical(rows, url):
     assert rows == []
     assert RUN.seam_unmatched == 1
     assert RUN.seam_matched == 0
+
+
+class _Streamed(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """
+    A body both clients receive as a stream. `httpx.Response(content=...)` is
+    read on construction, so it cannot tell a caller's `stream=False` from a
+    forwarded `stream=True`; this can.
+    """
+
+    def __init__(self, content: bytes):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+    def __iter__(self):
+        yield self.content
+
+
+GROQ = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def test_an_unmatched_request_reaches_the_caller_read_as_it_asked(rows):
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    response = asyncio.run(post_async(transport, url=GROQ))
+
+    assert response.content == b"hello"
+    assert RUN.seam_unmatched == 1
+
+
+def test_the_sync_client_reads_an_unmatched_body_as_the_caller_asked(rows):
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    response = post_sync(transport, url=GROQ)
+
+    assert response.content == b"hello"
+    assert RUN.seam_unmatched == 1
+
+
+# --------------------------------------------------------------------------
+# The log's gate (step 0)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_disabled_log_leaves_every_request_as_the_caller_made_it(rows, monkeypatch, client):
+    """
+    No count, no header, no row, no run built — and the caller's `stream`
+    still honoured. `_under_pytest` back to true is the gate's own default here.
+    """
+    built = []
+    real_build = context_module._build_run_row
+    monkeypatch.setattr(
+        context_module, "_build_run_row", lambda: built.append(1) or real_build(),
+    )
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+    transport = Transport(lambda r: httpx.Response(200, stream=_Streamed(b"hello")))
+
+    if client == "async":
+        response = asyncio.run(post_async(transport))
+    else:
+        response = post_sync(transport)
+
+    assert response.content == b"hello"
+    assert "x-openrouter-metadata" not in transport.seen[0].headers
+    assert rows == []
+    assert built == []
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+    assert LEDGER.attempted == 0
 
 
 # --------------------------------------------------------------------------
@@ -547,6 +729,64 @@ def test_a_write_that_fails_with_an_exception_is_counted_and_the_call_goes_on(ro
     assert LEDGER.failures == {"RuntimeError": 1}
 
 
+def test_the_sync_client_counts_a_second_interrupt_and_lets_it_propagate(rows, monkeypatch):
+    class Interrupt(BaseException):
+        pass
+
+    def interrupted(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted)
+
+    with pytest.raises(Interrupt):
+        post_sync(Transport(ok))
+
+    assert LEDGER.failed == 1
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
+def test_the_sync_client_counts_a_failed_write_and_the_call_goes_on(rows, monkeypatch):
+    def broken(self, attempt):
+        raise RuntimeError("repository defect")
+
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", broken)
+
+    response = post_sync(Transport(ok))
+
+    assert response.status_code == 200
+    assert LEDGER.failures == {"RuntimeError": 1}
+
+
+def _raise_reader_defect(body):
+    raise RuntimeError("reader defect")
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize(
+    "reader",
+    # `requested_slug_of_body` is read in `_begin`, `cost_of_body` in `_finish`.
+    ["requested_slug_of_body", "cost_of_body"],
+)
+def test_a_bookkeeping_defect_costs_the_row_is_counted_and_never_the_request(
+    rows, monkeypatch, caplog, client, reader,
+):
+    """Both bookkeeping nets count under `attempt`, the repository's own label."""
+    monkeypatch.setattr(socket_patch.wire, reader, _raise_reader_defect)
+    transport = Transport(ok)
+
+    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+        if client == "async":
+            response = asyncio.run(post_async(transport))
+        else:
+            response = post_sync(transport)
+
+    assert response.status_code == 200
+    assert len(transport.seen) == 1
+    assert rows == []
+    assert LEDGER.failures == {"RuntimeError": 1}
+    assert "Call log write failed (attempt)" in caplog.text
+
+
 # --------------------------------------------------------------------------
 # What the caller receives
 # --------------------------------------------------------------------------
@@ -601,6 +841,25 @@ def test_a_stream_true_caller_receives_an_unread_response_and_a_header_only_row(
     assert rows[0].generation_id is None
 
 
+def test_the_sync_client_hands_a_stream_true_caller_an_unread_response(rows):
+    wire = observed("hdr-1")
+    plain = replay(wire)
+    transport = Transport(
+        lambda r: httpx.Response(200, headers=plain.headers, stream=_Streamed(plain.content))
+    )
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        response = client.send(request, stream=True)
+        consumed = response.is_stream_consumed
+        response.read()
+
+    assert consumed is False
+    assert response.json()["provider"] == "Baidu"
+    assert rows[0].http_status == 200
+    assert rows[0].generation_id is None
+
+
 def test_the_sync_client_writes_the_same_row_and_returns_a_read_response(rows):
     wire = observed("hdr-1")
     transport = Transport(lambda r: replay(wire))
@@ -641,6 +900,47 @@ def test_a_bare_request_outside_any_wrapper_is_attributed_to_the_run_only(rows):
     assert [r.call_id for r in rows] == [None, None]
     assert [r.run_id for r in rows] == [RUN_ID, RUN_ID]
     assert [r.seq for r in rows] == [1, 2]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_bare_request_opens_the_run_before_its_row_and_only_once(opened, client):
+    """Story 37's bypass count joins attempts to `llm_run`, so the run must land."""
+    transport = Transport(ok)
+
+    for _ in range(2):
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert opened == [("run", RUN_ID), ("attempt", 1), ("attempt", 2)]
+    assert RUN.written is True
+
+
+def test_an_attempt_inside_a_call_opens_the_run_too(opened):
+    """The recorder opens the run only after the call ends; its attempts come first."""
+    with call_context(a_call()):
+        post_sync(Transport(ok))
+
+    assert opened == [("run", RUN_ID), ("attempt", 1)]
+
+
+def test_a_failed_run_open_is_retried_by_the_next_attempt(opened, monkeypatch):
+    tries = []
+
+    def refuse_then_open(self, run):
+        tries.append(run.run_id)
+        return len(tries) > 1
+
+    monkeypatch.setattr(call_log.SyncCallLog, "record_run", refuse_then_open)
+    transport = Transport(ok)
+
+    post_sync(transport)
+    post_sync(transport)
+    post_sync(transport)
+
+    assert tries == [RUN_ID, RUN_ID]
+    assert [e for e in opened if e[0] == "attempt"] == [("attempt", 1), ("attempt", 2), ("attempt", 3)]
 
 
 def test_the_call_counts_its_matches_and_their_distinct_timeouts(rows):
@@ -698,8 +998,8 @@ def test_the_openrouter_client_resolves_the_httpx_the_patch_wraps():
     """
     A lock that moves `openrouter` onto `httpx2` leaves this patch wrapping a
     module nothing calls, and every attempt row stops appearing with no error
-    anywhere. `make upgrade-safe` runs no tests; this does, in the pull request
-    that changes the lock.
+    anywhere. `make upgrade-safe` runs no tests; this does, on the first
+    `make test` against the moved lock — no workflow runs pytest, so not in CI.
     """
     import openrouter.sdk
 

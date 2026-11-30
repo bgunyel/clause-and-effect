@@ -349,8 +349,8 @@ def test_the_bypass_read_reaches_the_run_through_the_attempts_own_run_id():
     """
     Through ``llm_attempt.run_id``, never through ``call_id``: the rows this
     read is about are exactly the ones whose ``call_id`` is null (#7 §7). A
-    left outer join, because the run row is opened lazily by the first *call*,
-    and a process that only ever bypassed has none.
+    left outer join, because opening the run is a write that can fail, and an
+    attempt whose run never landed must still be counted (#432).
     """
     compiled = sql(reads.bypass_by_entry_point())
 

@@ -399,9 +399,10 @@ class LlmAttempt(Base):
     # those are exactly the rows the socket will write when the wrapper never
     # ran, the ones a bypass count by `(entry_point, model)` most needs to
     # reach. Required, because the socket will always know the process's run.
-    # Carries no foreign key for 3a's own reason: the run row is opened lazily
-    # by the first *call* row, which lands after that call's attempts are
-    # written.
+    # Carries no foreign key for 3a's own reason: the socket opens the run
+    # before its first attempt row (#432), but that open is a write like any
+    # other and can fail, and a foreign key would then reject every attempt
+    # after it — the failure policy turned into lost rows.
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     # Order within the call: the call's own count of matched requests. Outside
     # any call (`call_id` null) it is the attempt's order among this run's

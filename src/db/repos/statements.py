@@ -139,8 +139,9 @@ def insert_run(run: LlmRun) -> PostgresInsert:
     """
     Insert a run, or do nothing if it is already there.
 
-    Design §Schema: created lazily by the first call that needs one, so no entry
-    point has to remember to open a run. Every call after the first then hits
+    Design §Schema: created lazily by the first write that needs one — a call
+    row's, or since #432 an attempt row's — so no entry point has to remember
+    to open a run. Every call after the first then hits
     the conflict, which is why this is ``DO NOTHING`` and not ``DO UPDATE`` —
     the row's later columns (``finished_at``) belong to :func:`finish_run`, and
     an upsert here would overwrite a finished run's own timestamps with the

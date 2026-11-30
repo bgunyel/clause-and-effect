@@ -483,7 +483,7 @@ The cost is stated rather than glossed. A process-wide patch of
 `httpx.AsyncClient.send` / `httpx.Client.send` is a monkey-patch: it is
 sensitive to httpx's internals, it affects every HTTP client in the process
 rather than only the model ones, and a library upgrade can break it silently.
-Four things contain that:
+Five things contain that:
 
 1. It is installed only by an explicit call, `socket_patch.install()`, never on
    import, and at most once: the installer looks for its own mark on the method
@@ -506,8 +506,10 @@ Four things contain that:
    distributions was rejected: every request it would see there is unmatched,
    so it adds a second breakage surface to buy a counter. What would break the
    reach silently is a lock that moves `openrouter` onto `httpx2`, and
-   `tests/test_db_socket.py`'s module-identity test goes red in the pull
-   request that does it — `make upgrade-safe` runs no tests.
+   `tests/test_db_socket.py`'s module-identity test goes red on the first
+   `make test` against that lock. `make upgrade-safe` runs no tests, and no
+   workflow under `.github/workflows/` runs pytest, so the red is only as early
+   as someone runs the suite on the branch that moved the lock.
 3. **A matched request is not passed on unchanged: it is mutated.** The socket
    adds `X-OpenRouter-Metadata: enabled` to an OpenRouter completion that carries
    neither that header nor the legacy `X-OpenRouter-Experimental-Metadata`, and
@@ -520,10 +522,25 @@ Four things contain that:
    fails closed, so a stray header would shape traffic. With today's one-row
    table the two select the same requests. **The patch is therefore not
    read-only**, but what it writes is bounded by what it captures, so a request
-   it does not capture is never changed.
+   it does not capture is never changed. Because the header is written into the
+   caller's own `Request`, the patch also marks that it wrote it, in
+   `request.extensions`: the `openrouter` SDK retries by sending the same
+   `Request` object again, and without the mark the retry would find the header
+   and record it as `caller_enabled` rather than `injected`.
 4. `scripts/probe_wire_params.py` already establishes the same technique in this
    repository, for the same reason — *the socket is the last point the request is
    ours* — so this is an existing pattern rather than a new one.
+5. **It is inert while the log is disabled.** Each request first asks
+   `engine.is_enabled()`, the gate `llm_call()` asks, and when it is false the
+   request goes to the original `send` exactly as the caller made it: nothing
+   counted, no header added, no row, and no run built, since building one runs
+   git. The seam should install the patch only when the log is enabled, too;
+   this gate does not depend on it.
+
+The socket's writers open the run before their first row, as the recorder does
+before its first call row. A process whose every request bypasses the wrapper
+therefore still has an `llm_run` row for the bypass read to join to, and so do
+a call's attempts, which are written before the recorder runs.
 
 The header condition is recorded per row — `llm_call.seam_matched`,
 `llm_attempt.metadata_header` — and a comparison across conditions reads it

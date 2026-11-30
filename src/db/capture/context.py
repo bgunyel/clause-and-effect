@@ -162,8 +162,9 @@ class RunRegistry:
 
     **Built lazily and written even more lazily.** Constructing the row shells
     out to git, so a process that never calls a model never pays for it; and the
-    row is only *written* when a call is about to be recorded, so a run with no
-    calls leaves nothing behind.
+    row is only *written* when a call or an attempt is about to be recorded —
+    by the recorder or by the socket patch's writers (#432) — so a run that
+    recorded nothing leaves nothing behind.
 
     ``written`` is set only after a successful insert. A failed one leaves the
     flag down so the next call retries — which matters because ``llm_call.run_id``

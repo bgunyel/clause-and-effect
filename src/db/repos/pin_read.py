@@ -602,7 +602,7 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
 
     An inner join to the call, because a model is reached only through one; an
     attempt with no call is the bypass statement's. An outer join to the run,
-    because the run row is opened lazily and an attempt can land before it.
+    because opening the run is a write that can fail while the attempt lands.
     """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c

@@ -46,6 +46,17 @@ mode per probe would put fault injection on the path every judged call takes.
 
 How the patch behaves, in the order #385 fixes for one matched send:
 
+0. **The log's gate.** Nothing below happens while
+   :func:`src.db.engine.is_enabled` is false — no count, no header, no row,
+   and no run built, since building one shells out to git. The request goes to
+   the original ``send`` exactly as the caller made it, ``stream`` included.
+   This is the gate :func:`src.llm.call.llm_call` asks before it builds a
+   context, and for the same reason: a fresh clone with no ``DB_URL`` must not
+   run a subprocess to make a model call. The seam (#433) should also install
+   the patch only when the log is enabled; this gate is the backstop that does
+   not depend on its installer. Its own cost is the one :func:`llm_call` pays
+   too: asking imports :mod:`src.db.engine`, and with it SQLAlchemy, once per
+   process (0.28 s, measured 2026-11-30).
 1. **Capture predicate.** An exact table with one row, ``openrouter.ai`` +
    ``/api/v1/chat/completions``, the host compared by ``url.host`` equality —
    never a substring, so ``openrouter.ai.evil.com`` is not OpenRouter — and no
@@ -60,6 +71,12 @@ How the patch behaves, in the order #385 fixes for one matched send:
    ``X-OpenRouter-Experimental-Metadata`` is present, and never overwrite one a
    caller set (#34, #92). Capture fails open and mutation fails closed, which
    is why they are two predicates even while they select the same requests.
+   **The header is the one thing the patch writes into a caller's request**,
+   so the fact that the patch wrote it is recorded beside it, in
+   ``request.extensions``: the ``openrouter`` SDK retries by sending the *same*
+   ``Request`` object again (``basesdk.py``, ``do_request``'s ``do()``), and
+   without the mark its second attempt would find our header and record it as
+   ``caller_enabled``.
 4. **Read** ``metadata_header`` and ``requested_slug`` off the request *as
    sent*.
 5. **Send with ``stream=True``** and take the headers, then read the body
@@ -84,6 +101,13 @@ original rides as its ``__context__``.
 **Installed only by an explicit call, never on import**, and at most once:
 :func:`install` checks for its own mark on the methods it would wrap, so two
 installs leave one wrapping and every attempt is written once.
+
+**The writer opens the run before its first row**, as the recorder does
+before its first call row: ``llm_attempt.run_id`` carries no foreign key, but a
+reader joins it to ``llm_run`` all the same, and a process whose requests all
+bypass the wrapper — the planted bypass of story 37 — would otherwise write
+attempts naming a run that never lands. Attributed attempts are no exception:
+they are written while the call is in flight, before the recorder opens the run.
 
 **The writer follows the client, not the process.** An ``AsyncClient`` writes
 through ``AsyncCallLog`` and a ``Client`` through ``SyncCallLog``, because a
@@ -123,6 +147,10 @@ CAPTURE: dict[tuple[str, str], str] = {
 METADATA_HEADER = "X-OpenRouter-Metadata"
 LEGACY_METADATA_HEADER = "X-OpenRouter-Experimental-Metadata"
 ENABLED = "enabled"
+
+# The `request.extensions` key that says this patch wrote the header, so that a
+# retry re-sending the same `Request` records `injected` again (see step 3).
+INJECTED_MARK = "clause_and_effect.metadata_header_injected"
 
 # Set on the replacement functions, so an install can recognise its own work.
 _MARK = "__clause_and_effect_socket_patch__"
@@ -305,14 +333,43 @@ class _Pending:
     started: float
 
 
+def _log_enabled() -> bool:
+    """Step 0: the call log's own gate, asked per request (settings are cached)."""
+    from src.db import engine as engine_module
+
+    return engine_module.is_enabled()
+
+
+def _inject(request: httpx.Request) -> bool:
+    """
+    Step 3: add the header if absent, and say whether the header *as sent* is ours.
+
+    Ours when this send added it, or when an earlier send of the same
+    ``Request`` did — the mark in ``request.extensions`` — and the header still
+    holds exactly what was added, with no legacy name beside it.
+    """
+    headers = request.headers
+    if METADATA_HEADER not in headers and LEGACY_METADATA_HEADER not in headers:
+        headers[METADATA_HEADER] = ENABLED
+        request.extensions[INJECTED_MARK] = True
+        return True
+    return (
+        request.extensions.get(INJECTED_MARK) is True
+        and headers.get_list(METADATA_HEADER) == [ENABLED]
+        and LEGACY_METADATA_HEADER not in headers
+    )
+
+
 def _begin(request: httpx.Request) -> _Pending | None:
     """
-    Steps 1-4: classify, count, mutate, read. ``None`` means pass through.
+    Steps 0-4: gate, classify, count, mutate, read. ``None`` means pass through.
 
     Returns ``None`` — and counts the failure — if the bookkeeping itself
     raises, so that a defect here costs the row and never the request.
     """
     try:
+        if not _log_enabled():
+            return None
         llm_server = capture(request)
         if llm_server is None:
             RUN.count_unmatched()
@@ -321,12 +378,7 @@ def _begin(request: httpx.Request) -> _Pending | None:
         seq = RUN.count_matched(attributed=context is not None)
         if context is not None:
             seq = context.tally.count_match()
-        injected = False
-        if mutate(llm_server) and not (
-            METADATA_HEADER in request.headers or LEGACY_METADATA_HEADER in request.headers
-        ):
-            request.headers[METADATA_HEADER] = ENABLED
-            injected = True
+        injected = _inject(request) if mutate(llm_server) else False
         return _Pending(
             llm_server=llm_server,
             context=context,
@@ -415,8 +467,9 @@ def _count_failure(exc: BaseException) -> None:
     """
     Count one lost attempt in ``LEDGER``, under the repository's own label.
 
-    ``"attempt"``, the label ``record_attempt`` counts under, so a row lost
-    before the repository and a row lost inside it are one kind in the report.
+    ``"attempt"``, the label ``record_attempt`` logs under, so a row lost
+    before the repository and a row lost inside it carry one label in the log.
+    (``LEDGER.report()`` groups by exception type and shows no label at all.)
     **Guarded itself**, because every safety net in this module calls it: the
     target and the redaction read settings, and a settings failure here would
     otherwise escape the net it sits in, into a judged call. If counting fails,
@@ -438,6 +491,9 @@ async def _write_async(row) -> None:
     """
     Write through the judge path's repository. Never raises an ``Exception``.
 
+    Opens the run first when it is not yet open, as ``recorder.record_call``
+    does; a failed open leaves ``RUN.written`` down for the next writer to retry.
+
     A ``BaseException`` that arrives *during* the write is the one thing that
     propagates: it is counted as a failed write first, because the repository
     catches ``Exception`` only and would otherwise count it nowhere (#385, #393).
@@ -447,7 +503,10 @@ async def _write_async(row) -> None:
     try:
         from src.db.repos import AsyncCallLog
 
-        await AsyncCallLog().record_attempt(row)
+        log = AsyncCallLog()
+        if not RUN.written:
+            RUN.written = await log.record_run(RUN.row())
+        await log.record_attempt(row)
     except Exception as exc:  # noqa: BLE001 — the repository's own net, doubled
         _count_failure(exc)
     except BaseException as interrupt:
@@ -462,7 +521,10 @@ def _write_sync(row) -> None:
     try:
         from src.db.repos import SyncCallLog
 
-        SyncCallLog().record_attempt(row)
+        log = SyncCallLog()
+        if not RUN.written:
+            RUN.written = log.record_run(RUN.row())
+        log.record_attempt(row)
     except Exception as exc:  # noqa: BLE001
         _count_failure(exc)
     except BaseException as interrupt:
