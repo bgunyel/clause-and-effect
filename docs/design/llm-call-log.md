@@ -5,9 +5,9 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
 > | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
-> | **Not built** | the pin read and failure rate against difficulty (#430); `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1489,7 +1489,7 @@ repositories. There are seven: attempts per logical call, the bypass count by
 candidate set, provider variance within a run, generation-id agreement and the
 identity floor. They were written against revision `6c0e1d2a9b47` before any row
 existed, and have not yet been run against real data. The pin read and failure
-rate against difficulty are #430's, and are not built. The criteria every read is
+rate against difficulty are #430's (§*The pin read*). The criteria every read is
 judged against are pre-registered in
 [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md),
 and the module cites them rather than restating them.
@@ -1532,6 +1532,81 @@ run's report belongs to whoever calls them.
 slugs. So provider variance's *subset of `only`* compares verbatim and can fail
 on spelling alone. #430's first attribution invariant compares the same pair.
 Reported on #429. Whether `only` accepts display names is **not observed**.
+
+### The pin read
+
+Built in `src/db/repos/pin_read.py` (#430), beside the descriptive reads and in
+their shape: a statement builder, a pure shaping function, and one method on
+each repository. Four reads live there. The **pin read** judges one acceptance
+cell. The **positive control** is the pre-registration's §7 reproduction. The
+**acceptable set** is R-d's read over a family's pin reads. **Failure rate
+against difficulty** is #7's read 7. Each implements the provider-acceptance
+pre-registration **as amended through its latest dated append, 2026-11-25**
+(#425), and cites it. None restates its numerals.
+
+- **Every numeral is declared.** α, the tolerance in force, R1's m, the
+  reserve slot j, R2's n and the case list arrive in a `PinDeclaration`, built
+  by whoever runs acquisition. The level α/(m·2ʲ), the binding n, k\* and the
+  rule-out run are computed from them. A declared n that is not the binding
+  rule's n, a float tolerance, a case list that does not name exactly the
+  pinned tree's cases, and an n beyond the list (the stop rule) are refused
+  with `ValueError` before any query.
+- **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
+  when the binomial CDF at t is below the level, so rule-in, the share and
+  k\* compare `Fraction`s. The pre-registration records 782 false exceptions
+  from `beta.ppf` at the reserve's levels. This needs no scipy, which
+  `call_log.py` would otherwise import on the judge path. The bound itself is
+  printed, by bisection, and no decision reads it.
+- **`regime` has no default**, on the shaping and on both repository methods.
+  It is read off the **contents** of `only`. *Forced* is one provider with
+  `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`. Anything
+  else is another routing, counted and never pooled. That includes a config
+  pin, an `only` of one provider that allows fallbacks, and an empty `only`.
+- **The read is sequential**, one row per attempt in time order. The rule-in
+  point is the attempt that brings the cell to n. Rule-out is a run of
+  consecutive failures whose uncorrected lower bound is above t (R5), which is
+  2 at both tolerances, derived and not restated. Under a pin, the non-served
+  attempt that brings A to k\* is the early stop.
+- **Attribution** follows #7. A served attempt is clean only if it is its
+  call's last attempt, the call ended `OK`, and the attempt got a 2xx and
+  raised nothing. Every other served attempt is a failure of the provider that
+  served it. A non-served attempt is in no rate. It goes into the share's A,
+  in R-g's buckets plus `other` for a response that named no provider.
+- **The outcomes are distinct labels**: member, organic rule-in (not a
+  member), failed, ruled out, mixed, *passed, lapsed by cause `<sha>`* (or by
+  a detected permaslug), no-response unresolved, ended by cause, incomplete,
+  `NOT_IN_POOL` and `OFFERED_NOT_SERVED`. *No alternative observed* (R-d) is a
+  qualifier on the label and not an outcome, because the rate stays. The
+  control's *not run* is its own outcome, beside *attribution broken* and
+  *attribution not checked*.
+- **The pass is `PinRead.passed`**: a member, with every admissibility
+  predicate holding. Those are #430's five, regime uniform and no unknown
+  regime, bypass clean, n exactly the declared n (and under a pin, no further),
+  cases matching the case list, and both invariants passed. Two more come from
+  R-g and #34: one declared deadline, and the header carried.
+- **Scope is the caller's runs, and ancestry is git's.** Each read takes
+  `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
+  and a cause's place against the rows, are read by
+  `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
+  tell* as *does not descend*. A git that cannot answer costs the read.
+- **Case text comes from a tree, by hash.** `src.eval.pinned.load_pinned_cases`
+  reads `data/tier-1`'s blobs at a full tree hash, with no path to the working
+  copy, and builds case ids exactly as `load_tier1` does.
+
+Decided here, and flagged on the pull request rather than settled silently:
+
+- **§6's first check runs over the family's pinned rows**, not the cell's
+  alone, because it checks the recorder-to-socket seam. So an organic read with
+  no planted pin in scope has it *not run*, and its pass, which licenses
+  nothing anyway, is declined.
+- **The hoisted permaslug's key is `model`**, the key the pool entries carry
+  it under. The socket is not built, so this is the contract it is to write to.
+- **Which tokenizer measures *quote token count*** is not named by the
+  pre-registration. The difficulty read takes a `count_tokens` callable and
+  chooses none.
+- **The positive control is not run when any named provider was never
+  served**, not only the reference. A comparison that never appeared did not
+  create the condition either.
 
 ---
 
@@ -1812,12 +1887,13 @@ match, and no number was spent.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
-- **The pin read does not exist**, and the criteria it will be judged against
-  are already fixed. #7's reads 1 to 7, which are not the seven built here,
+- **The pin read has never judged a cell**, and the criteria it judges against
+  are fixed. #7's reads 1 to 7, which are not the seven built here,
   the rule-in/rule-out bars and the gate are pre-registered in
   [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md).
-  The descriptive reads are built (§*The descriptive acceptance reads*). The pin
-  read and failure rate against difficulty are #430's and are not built. Two
+  The descriptive reads are built (§*The descriptive acceptance reads*), and so
+  are the pin read and failure rate against difficulty (§*The pin read*); none
+  has been run against real data. Two
   of that entry's clauses are conditionals the build settles, not open questions:
   the tolerance depends on the judge runner's failure types, and the sampled chain
   cross-check applies only if `routing_chain` is taken from the completions body

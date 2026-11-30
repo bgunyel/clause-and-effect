@@ -9,7 +9,8 @@ only true while this stays the only write path. **The types** — a cost is
 neither of which a caller reading a float off a JSON body would do unprompted.
 
 ``statements.py`` builds what is written; ``reads.py`` builds and shapes the
-acceptance reads; ``call_log.py`` executes both; ``ledger.py`` counts what did
+descriptive acceptance reads and ``pin_read.py`` the pin read and the reads
+beside it; ``call_log.py`` executes all three; ``ledger.py`` counts what did
 not land.
 """
 from src.db.repos.call_log import AsyncCallLog, SyncCallLog

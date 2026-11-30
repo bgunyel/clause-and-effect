@@ -4,7 +4,8 @@ The descriptive acceptance reads: what the log says, with what each read left ou
 These are #7's reads 2 to 6, as amended, and #23's two: attempts per logical
 call, the bypass count, true cost per run, joint refusal, provider variance
 within a run, generation-id agreement and the identity floor. The pin read and
-failure rate against difficulty, #7's 1 and 7, are #430's. They are written
+failure rate against difficulty, #7's 1 and 7, are #430's, in
+:mod:`src.db.repos.pin_read`. These are written
 against the post-migration schema (revision ``6c0e1d2a9b47``) before any row
 exists, so the bar can be run before the first acquisition call (#427).
 

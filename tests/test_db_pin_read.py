@@ -426,7 +426,7 @@ def test_a_pass_is_declined_when_only_the_planted_pin_disagrees_with_who_served(
 
 def test_the_chain_check_runs_only_after_the_pin_check_passes_and_can_fail_alone():
     """§6 check 2: served_provider against its own chain's terminal element."""
-    rows = cell(N - 1) + [attempt(case_id=CASES[N - 1], routing_chain=chain((PARASAIL, 429), (PARASAIL, 200)))]
+    rows = cell(N - 1) + [attempt(case_id=CASES[N - 1], routing_chain=chain((VENICE, 429), (PARASAIL, 200)))]
 
     result = read(rows)
 
@@ -463,9 +463,8 @@ def test_a_pass_is_declined_when_only_the_deadline_is_not_uniform():
 
 
 def test_an_undeclared_deadline_is_not_read_as_no_deadline():
-    rows = cell(N - 1) + [attempt(case_id=CASES[N - 1], outer_deadline_declared=False)]
-
-    result = read(rows)
+    """Every attempt undeclared is one value, and still not uniform: undeclared is not *none* (#385)."""
+    result = read(cell(outer_deadline_declared=False))
 
     assert result.admissibility == holding_all_but("deadline_uniform")
 
@@ -517,8 +516,9 @@ def test_forced_and_organic_rows_never_pool():
         {"only": [VENICE], "allow_fallbacks": True},
         {"only": [VENICE]},
         {"only": [], "allow_fallbacks": False},
+        {"only": [VENICE, PARASAIL], "allow_fallbacks": False},
     ],
-    ids=["config-pin", "one-provider-with-fallbacks", "fallbacks-unstated", "empty-only"],
+    ids=["config-pin", "one-provider-with-fallbacks", "fallbacks-unstated", "empty-only", "two-without-fallbacks"],
 )
 def test_the_regime_is_read_off_only_s_contents_not_the_key_s_presence(routing):
     """
@@ -544,6 +544,7 @@ def test_an_unreadable_routing_request_is_an_unknown_regime(routing):
     result = read(cell(requested_provider=routing))
 
     assert result.n_unknown_regime == 29
+    assert result.n_other_regime == 0
     assert result.n == 0
 
 
@@ -938,6 +939,7 @@ def test_the_identity_print_counts_each_value_with_its_first_and_last_sighting()
         ({"tolerance": 0.1}, "Fraction"),
         ({"alpha": 0.05}, "Fraction"),
         ({"n": N + 1}, "binding rule"),
+        ({"n": N - 1}, "binding rule"),
         ({"m": 0}, "m must be"),
         ({"j": -1}, "j must be"),
         ({"case_list": CASES[:-1]}, "pinned tree"),
@@ -1388,3 +1390,73 @@ def test_a_pinned_pools_offer_is_not_organic_exposure():
     result = read(rows, regime=pr.Regime.ORGANIC)
 
     assert result.outcome is pr.Outcome.NOT_IN_POOL
+
+
+def test_the_binding_rule_s_bound_is_inclusive():
+    """
+    *The smallest n with (1 − t)ⁿ ≤ level.* At every registered value equality
+    never occurs (the Bonferroni amendment proves it), so these values are
+    synthetic and chosen to land on it: (1/2)² = 1/4 exactly. No tolerance of
+    the pre-registration is copied here.
+    """
+    assert pr.binding_n(Fraction(1, 2), Fraction(1, 4)) == 2
+
+
+def test_a_bound_equal_to_the_tolerance_is_not_below_it():
+    """§2's *below*: at k = 0 of 2 and t = 1/2 the CDF is 1/4, so at level 1/4 the bound is t."""
+    assert pr.bound_below(0, 2, Fraction(1, 2), Fraction(1, 4)) is False
+
+
+def test_all_failures_never_bound_below_any_tolerance():
+    assert pr.bound_below(29, 29, TEN, pr.level(ALPHA, m=1, j=0)) is False
+
+
+def test_k_star_is_zero_short_of_the_binding_n_and_grows_at_alpha_over_m_further_down():
+    """
+    One case short of the binding n, even zero non-served attempts fail to
+    clear. The re-test share amendment's rejected reading gives k* of 2 and 3
+    at n = 49 and 62, m = 1, read at α/m.
+    """
+    twenty_nine = int(registered("| 1 | 29 | 59 |", "29"))
+    two = registered("k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at", "2")
+    forty_nine = registered("k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at", "49")
+    three = registered("It is 3 at m = 1, j = 5 (n = 62", "3")
+    sixty_two = registered("It is 3 at m = 1, j = 5 (n = 62", "62")
+    at = pr.level(ALPHA, m=1, j=0)
+
+    assert pr.k_star(twenty_nine - 1, TEN, at) == 0
+    assert pr.k_star(int(forty_nine), TEN, at) == two
+    assert pr.k_star(int(sixty_two), TEN, at) == three
+
+
+def test_a_retried_attempt_that_got_a_2xx_is_charged_as_a_failure():
+    """Not expected, and charged in the direction that blocks a rule-in."""
+    call = uuid.UUID(int=9_000_003)
+    rows = cell(N - 2) + [
+        attempt(call_id=call, seq=1, case_id=CASES[N - 2]),
+        attempt(call_id=call, seq=2, case_id=CASES[N - 2]),
+    ]
+
+    assert read(rows).n_failed == 1
+
+
+def test_a_served_error_status_is_a_failure_even_where_the_call_reads_ok():
+    """Transport is read per attempt, never off the call's status."""
+    rows = cell(N - 1) + [attempt(case_id=CASES[N - 1], http_status=429)]
+
+    assert read(rows).n_failed == 1
+
+
+def test_an_unserved_attempt_pinned_to_the_cells_provider_touches_the_cell():
+    """The pin names the provider even when nobody answered it."""
+    rows = cell(requested_provider=ORGANIC) + [unserved()]
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert result.n_other_regime == 1
+
+
+def test_max_k_counts_providers_not_reads():
+    result = pr.acceptable_set([read(cell())])
+
+    assert result.max_k == 2
