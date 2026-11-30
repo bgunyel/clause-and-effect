@@ -1882,10 +1882,15 @@ match, and no number was spent.
 
 ## Known gaps
 
-- **Nothing captures anything yet.** The tables exist and are empty and the
-  repositories can write to them, but the wrapper, the `contextvar`, the socket
-  patch and the sweep are unbuilt, so nothing calls them outside a probe. Until
-  they exist this document is still partly a specification.
+- **Only the logical-call half captures.** The async `llm_call()` wrapper and
+  the capture contexts (`src/db/capture/`) are built and wired at all five
+  judge stages. With the schema live since 2026-11-30 (#431), a judged run with
+  `DB_URL` set writes an `llm_run` row and an `llm_call` row per logical call.
+  The socket patch, `llm_call_sync()`, the entry-point seam and the sweep are
+  unbuilt. So `llm_attempt` is never written, the product path is not logged,
+  and each `llm_call` row carries the constants recorded below in place of the
+  call context's values. Until they exist, this document is still partly a
+  specification.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular

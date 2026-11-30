@@ -114,5 +114,6 @@ strengths tells a reader nothing they can rely on.
   answered each model call, at what price, and whether it got there by falling
   back from one that refused. **Half built**: the engines, the tables, the
   migrations and the repository layer exist and are verified against the live
-  instance; nothing captures anything yet. The document marks which sections describe code and which
+  instance. The judge path writes `llm_run` and `llm_call` rows when `DB_URL`
+  is set, but nothing writes `llm_attempt` yet. The document marks which sections describe code and which
   specify unbuilt work, and collects the corrections the build forced.
