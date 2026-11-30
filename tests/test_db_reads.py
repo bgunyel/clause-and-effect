@@ -798,9 +798,10 @@ def test_one_model_named_twice_is_refused():
         ({MINIMAX: 5}, "are not a collection of sets"),
         ({MINIMAX: "Venice"}, "are not a collection of sets"),
         ([(MINIMAX, [{"Venice"}])], "candidate_sets is not a mapping"),
+        ({MINIMAX: {"Venice": 1}}, "is a str or bytes, not a set of providers"),
     ],
     ids=["set-not-iterable", "member-not-str", "model-not-str", "no-sets", "sets-not-iterable",
-         "sets-a-string", "not-a-mapping"],
+         "sets-a-string", "not-a-mapping", "sets-a-dict"],
 )
 def test_a_malformed_candidate_set_raises_value_error_and_nothing_else(candidate_sets, message):
     """
@@ -823,7 +824,7 @@ def test_an_empty_candidate_set_is_refused_rather_than_vacuously_refusing():
 
 def test_a_bare_string_is_refused_as_a_candidate_set():
     """``"Venice"`` would otherwise be read as the six providers V, e, n, i, c, e."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(ValueError, match="is a str or bytes, not a set of providers"):
         reads.shape_joint_refusal([], candidate_sets={MINIMAX: ["Venice"]})
 
 

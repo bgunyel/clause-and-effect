@@ -824,7 +824,9 @@ def validate_candidate_sets(
         named[model] = []
         for members in sets:
             if isinstance(members, (str, bytes)):
-                raise ValueError(f"candidate set for {model!r} is not a string: {members!r}")
+                raise ValueError(
+                    f"candidate set for {model!r} is a str or bytes, not a set of providers: {members!r}"
+                )
             if not isinstance(members, Iterable):
                 raise ValueError(f"candidate set for {model!r} is not a collection: {members!r}")
             normalised = tuple(
