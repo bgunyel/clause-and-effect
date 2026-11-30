@@ -113,8 +113,10 @@ starts — and the time an outer deadline spends
 waiting on the write. **That last is a trade, stated rather than fixed**: a
 deadline that fires during the write cancels it, the row is counted as lost,
 and the caller gets ``TimeoutError`` for a request that was answered and
-billed. Moving the write off the request's path is what #385 declined, because
-a queue loses rows at exit.
+billed. Moving the write off the request's path means a queue, which design
+decision 9 (*Writes are awaited inline*, Bertan, 2026-08-26) rejected because
+a queue loses rows at exit; #385 then fixed the write inline, before the
+response or the exception reaches the caller.
 
 **Installed only by an explicit call, never on import**, and at most once:
 :func:`install` checks for its own mark on the methods it would wrap, so two
