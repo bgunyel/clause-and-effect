@@ -115,7 +115,8 @@ strengths tells a reader nothing they can rely on.
   back from one that refused. **Half built**: the engines, the tables, the
   migrations, the repository layer, the capture contexts and recorder, and the
   async `llm_call()` wrapper wired at the five judge stages exist. Both
-  revisions are applied to the live instance (2026-11-30). The repository writes
+  revisions are applied to the live instance: `f5c1763874f3` on 2026-08-26 and
+  `6c0e1d2a9b47` on 2026-11-30. The repository writes
   were verified against the live instance at the first revision's column set,
   and at the second's only on a throwaway Postgres 17. The judge path should write
   `llm_run` and `llm_call` rows when `DB_URL` is set — reasoned from the code,

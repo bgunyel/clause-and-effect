@@ -6,8 +6,8 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN`, within 6½ minutes of `upgrade head` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a caller of `finish_run` (which the seam is to extend to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Not built** | `llm_call_sync()`, the socket patch, the seam that installs it from an entry point, a caller of the repositories' `finish_run` outside `src/db/repos/` (the seam is to extend `finish_run` to write `llm_run.seam_*`), the enrichment sweep — so `llm_attempt` is never written, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1893,13 +1893,16 @@ match, and no number was spent.
   set. A refusal only the live instance makes would be counted in `LEDGER`, not
   raised, so the first judged run with `DB_URL` set is the observation, and its
   rows want counting. `llm_call_sync()`, the socket patch, the seam that
-  installs it from an entry point, a caller of `finish_run` (which the seam is
-  to extend to write `llm_run.seam_*`), and the enrichment sweep are unbuilt.
+  installs it from an entry point, a caller of the repositories' `finish_run`
+  outside `src/db/repos/` (the seam is to extend `finish_run` to write
+  `llm_run.seam_*`), and the enrichment sweep are unbuilt.
   So `llm_attempt` is never written, the product path is not logged, and each
   `llm_call` row carries the constants recorded below in place of the call
-  context's values. And `statements.finish_run` exists but nothing in `src/`
-  calls it, so every `llm_run` row a judged run writes keeps `finished_at` null,
-  which the map (§*Schema*, `llm_run`) and `finish_run`'s docstring give the
+  context's values. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
+  (`src/db/repos/call_log.py`, over `statements.finish_run`) are called by
+  nothing outside `src/db/repos/`, so every `llm_run` row a judged run writes
+  keeps `finished_at` null, which the map (§*Schema*, `llm_run`) and
+  `statements.finish_run`'s docstring give the
   meaning *a run that did not finish*: until a caller exists, no read can tell a
   completed run from a crashed one. Until these exist, this document is still
   partly a specification.
@@ -1992,8 +1995,9 @@ What was checked on the live instance:
   were counted at 0 immediately before `upgrade head`. The window left nothing
   behind, and the `NOT NULL` columns without a default needed no back-fill.
   The same count, run again after the apply, `alembic check` and the read-only
-  `EXPLAIN` re-run, within 6½ minutes of `upgrade head`, read 0 in all four,
-  with `alembic_version` at `6c0e1d2a9b47`.
+  `EXPLAIN` re-run, read 0 in all four, with `alembic_version` at
+  `6c0e1d2a9b47`. The count prints no time; that it ran within 6½ minutes of
+  `upgrade head` is a bound from when #431's correction comment was posted.
 - **The apply.** `upgrade head` ran from `f5c1763874f3`. `alembic check`, which
   is autogenerate's comparison writing no file, then reported *No new upgrade
   operations detected.*
@@ -2023,8 +2027,9 @@ half — the wrapper, the contexts and the recorder — has been built since, an
 tested over fakes; the statements about it here were checked against the code at
 `dev-06` `10b8430`; a wrapper-built `llm_call` row has been written at head on a
 throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
-Every statement about the socket patch, its seam, `llm_call_sync()` and the
-enrichment sweep is still a specification.
+Every statement about the socket patch, its seam, `llm_call_sync()`, a caller
+of the repositories' `finish_run` and the enrichment sweep is still a
+specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
@@ -2035,9 +2040,9 @@ repositories writing and reading back every real row shape, and every latency
 figure quoted above. The rows those probes wrote were deleted afterwards.
 
 On 2026-11-30, at `dev-06` `10b8430`, the second revision was applied to the
-same instance (§*The live apply* above). The following were read there, live:
+same instance (the *live apply* record above). The following were read there, live:
 
-- the three row counts and the zero-call runs, before the apply and again after it, 0 each time (§*The live apply*, *Row counts*)
+- the three row counts and the zero-call runs, before the apply and again after it, 0 each time (*Row counts*, in that record)
 - the empty `alembic check`
 - the `EXPLAIN` plan
 
