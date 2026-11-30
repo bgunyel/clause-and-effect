@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
 from src.db.capture import context as context_module
@@ -40,6 +41,7 @@ from src.db.capture.context import (
     reset_run,
 )
 from src.db.models import CallStatus, LlmCall, LlmRun
+from src.db.repos import statements
 from src.llm.call import LlmResponseError, llm_call
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
@@ -392,6 +394,34 @@ def test_a_failed_call_still_records_what_it_cost():
 
     assert row.cost == 3.235e-05
     assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
+
+
+def test_a_call_records_the_true_state_of_a_log_with_no_socket():
+    """
+    `llm_call`'s three `NOT NULL` columns from #428 carry no default, so the
+    row must name them — or every call write is refused once the revision is
+    live. Until the socket and `deadline_in_force` exist, each has exactly one
+    true value: nothing matched, nobody declared a deadline, no request
+    timeout was observed. *Undeclared* is `False`, never *declared none*.
+    """
+    row = build()
+
+    assert row.seam_matched == 0
+    assert row.outer_deadline_declared is False
+    assert row.outer_deadline_seconds is None
+    assert row.request_timeouts == []
+
+
+def test_the_true_zero_and_false_reach_the_insert():
+    """`values_of` drops `None` only; a 0, a `False` and a `[]` are values."""
+    compiled = str(
+        statements.insert_call(build()).compile(dialect=postgresql.dialect())
+    )
+
+    assert "seam_matched" in compiled
+    assert "outer_deadline_declared" in compiled
+    assert "request_timeouts" in compiled
+    assert "outer_deadline_seconds" not in compiled
 
 
 def test_a_call_with_no_response_at_all_records_nulls_not_zeroes():

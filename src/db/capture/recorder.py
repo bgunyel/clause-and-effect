@@ -114,6 +114,16 @@ def build_call_row(
         error_type=type(error).__name__ if error is not None else None,
         error_message=error_message,
         call_metadata=metadata,
+        # The three NOT NULL columns of #428, which carry no default so that a
+        # writer forgetting one is refused and counted rather than recorded as
+        # a plausible value. Each is the *true* value while no socket and no
+        # `deadline_in_force` exist: nothing matched, nobody declared, no
+        # request timeout was observed. The socket and deadline tickets replace
+        # them with the call context's values; until then a row that says
+        # otherwise would be a fabrication.
+        seam_matched=0,
+        outer_deadline_declared=False,
+        request_timeouts=[],
     )
 
 

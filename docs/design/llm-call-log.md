@@ -1,19 +1,19 @@
 # The LLM call log
 
 > **Status: the logical-call half is built; the attempt half is not.** As of
-> 2026-09-04:
+> 2026-11-30:
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables (`src/db/models/`), Alembic and the initial migration (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
-> | **Applied** | the schema is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
+> | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
 > | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
 > contradicted the design the design has been corrected in place, with the
 > correction marked and dated — this directory's documents are current state,
-> not history, and the history is in git. Two such corrections and five
+> not history, and the history is in git. Two such corrections and six
 > deliberate departures are collected under [*What the build
 > changed*](#what-the-build-changed).
 >
@@ -515,6 +515,12 @@ Four things contain that:
    repository, for the same reason — *the socket is the last point the request is
    ours* — so this is an existing pattern rather than a new one.
 
+The header condition is recorded per row — `llm_call.seam_matched`,
+`llm_attempt.metadata_header` — and a comparison across conditions reads it
+from those columns, never from a date. Judged runs before the socket shipped
+have no attempt rows and are headerless by construction; that date bounds the
+log, not the condition.
+
 ### When `send` raises, and the deadline it raised under
 
 **Specification, not built.** Specified by
@@ -683,20 +689,22 @@ spelling of *no limit for that phase*.
 between attempts, so it decides how many attempts a call makes, not whether any
 attempt gets a response, and the no-response share is over attempts.
 
-**Storage is the builder's choice** (#371). Both of these spellings hold the
-three states:
+**Stored as columns** — the builder's choice, which #371 left open, taken on
+[#428](https://github.com/bgunyel/clause-and-effect/issues/428).
+`outer_deadline_seconds` is `Float`, nullable, with `outer_deadline_declared`
+`Boolean NOT NULL` beside it, and `request_timeouts` is JSONB `NOT NULL`. The
+three states are then (`True`, a number), (`True`, null) and (`False`, null).
 
-- **`metadata` keys owned by the wrapper.** `outer_deadline_seconds` is absent
-  when undeclared and JSON null when declared none, and `request_timeouts` sits
-  beside it. For those two keys the wrapper's value wins over a call site's
-  `metadata` argument, and a test says so.
-- **Columns.** `outer_deadline_seconds` is `Float`, nullable, with
-  `outer_deadline_declared` `Boolean NOT NULL` beside it, and `request_timeouts`
-  is JSONB `NOT NULL`.
+The other registered spelling, `metadata` keys owned by the wrapper, held the
+same three states — undeclared as an absent key — and was not taken, for two
+reasons. The acceptance reads filter on a declared deadline and print what they
+exclude, so the declaration is a predicate, and `NOT NULL` makes *undeclared*
+impossible to forget where an absent key would only mean it. And `metadata` is
+the call site's: the keys would have needed a rule that the wrapper's value wins
+over the caller's, and a test to say so.
 
-The names are fixed here either way, so that the acceptance reads can be written
-before the build. Those reads filter on a declared deadline and print what they
-exclude, as they already do for the header condition.
+The reads filter on a declared deadline and print what they exclude, as they
+already do for the header condition.
 
 ---
 
@@ -867,8 +875,9 @@ instance and no undo is precisely the situation migrations exist for, and
 retrofitting Alembic onto a table with rows in it is worse than starting with it.
 
 **Built 2026-08-26**: `alembic.ini`, `migrations/env.py`, and one revision,
-`f5c1763874f3`, applied to the live instance. Four properties of that setup are
-load-bearing rather than incidental.
+`f5c1763874f3`, applied to the live instance. A second, `6c0e1d2a9b47`, brings
+the tables to the map's column set and is written but **not applied** (#428).
+Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
 it does — on `Base.metadata` in `src/db/models/base.py`. Without it Postgres
@@ -902,8 +911,15 @@ empty**, because a migration that runs is not the same as a migration that
 reproduces the models. That is a live check needing a network, so it is a thing
 someone can forget; `tests/test_migrations.py` covers the part that is visible
 in the text — every table, column and index in `Base.metadata` appears in the
-migration and the reverse — without Alembic and without a connection. What it
-cannot see is types, server defaults, and whether any of it was ever applied.
+migration chain and the reverse — without Alembic and without a connection. It
+folds the chain over the six operations a column revision uses and **refuses any
+other**, rather than skipping it. It compares every index's predicate between
+model and migration, not only the names. For the second revision it also pins
+literals: every added column as its whole `sa.Column(...)` call, so type
+arguments, server default and nullability are all read, plus `routing_chain`'s
+explicit `USING` cast in both directions and the partial index's predicate as
+unchanged. What it cannot see is whether any of it was ever applied, and types
+for any revision but the one it pins.
 
 ---
 
@@ -966,6 +982,8 @@ a long-lived server is not a script invocation.
 | `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
 | `started_at`, `finished_at` | caller |
 | `hostname` | for when runs come from more than one machine |
+| `seam_matched` | the socket, to be written at `finish_run` by the seam — requests the patch matched over the whole process ([#15](https://github.com/bgunyel/clause-and-effect/issues/15)); null, like `finished_at`, on a run that did not finish |
+| `seam_unmatched` | the socket, to be written at `finish_run` by the seam — requests the patch saw and passed through uncaptured |
 | `created_at`, `updated_at` | **departure 4** — row lifecycle, on every table |
 
 Created lazily by the first call that needs it (`ON CONFLICT DO NOTHING`), so no
@@ -991,6 +1009,10 @@ entry point has to remember to open one.
 | `raw_output` | wrapper | failures only, **in full** |
 | `error_type`, `error_message` | wrapper | |
 | `metadata` | call site | JSONB, for whatever a site knows that has no column |
+| `seam_matched` | the socket, through the call's context | `NOT NULL` — requests matched while this call was active; 0 is a real zero, and `llm_server = 'openrouter' AND seam_matched = 0` is headerless ([#34](https://github.com/bgunyel/clause-and-effect/issues/34)) |
+| `outer_deadline_seconds` | `deadline_in_force` | the declared outer bound; null when declared none or undeclared, never 0 ([#385](https://github.com/bgunyel/clause-and-effect/issues/385)) |
+| `outer_deadline_declared` | `deadline_in_force` | `NOT NULL` — `False` is *undeclared*, so a forgotten declaration never reads as *no deadline* |
+| `request_timeouts` | the socket, through the call's context | JSONB `NOT NULL` — the distinct `request.extensions["timeout"]` values across the call's matched attempts; `[]` means no matched request |
 | `created_at`, `updated_at` | the database | **departure 4** |
 
 **Decision — Bertan, 2026-09-05: `stage` names the call site, not a position in
@@ -1014,19 +1036,110 @@ patch. **This is the table that says what a call actually cost.**
 |---|---|---|
 | `attempt_id` | 1 | generated |
 | `call_id` | 1 | the contextvar; **nullable**, and **departure 3a** — no foreign key |
+| `run_id` | 1 | the contextvar; **departure 6** — 3a makes `call_id` nullable, so this is the only path to the run |
 | `seq` | 1 | order within the call |
 | `llm_server` | 1 | **departure 3b** — the request URL; what the sweep filters on |
 | `started_at` | 1 | **departure 2** — `seq` orders attempts within a call, this places them against the clock |
-| `generation_id` | 1 | `id` in the response body |
-| `served_provider` | 1 | **`provider` in the response body — free and immediate**; who ran the machine |
+| `generation_id` | 1 | `id` in the response body, and nothing else — the id that resolves at `/api/v1/generation` |
+| `generation_id_header` | 1 | the `x-generation-id` response header, **written always**, not only when the body has none |
+| `served_provider` | 1 | resolved by the precedence below; who ran the machine |
+| `served_provider_source` | 1 | `both_agree` / `both_differ` / `endpoints_only` / `body_only` — the observation state, not the source written |
+| `served_provider_alt` | 1 | the reading that lost; populated **only** for `both_differ` |
 | `model_alias` | 1 | `model` in the response body — the wire id, e.g. `minimax/minimax-m3` |
+| `requested_slug` | 1 | `model` in the **request** body, read by the socket before the send; written on every attempt, no-response and raised ones included. The slug `ai_common` resolved the `ModelNames` value to (#387) |
+| `system_fingerprint` | 1 | `system_fingerprint` in the response body; null on 15 of 16 captured bodies, and null means not reported. Printed by the acceptance read, never a gate (#387) |
+| `endpoints` | 1 | `openrouter_metadata.endpoints` — `total` and `available`; JSONB, **header on** |
+| `openrouter_attempt` | 1 | `openrouter_metadata.attempt` — `SMALLINT`, **header on**; OpenRouter's counter over upstream tries, never ours |
+| `metadata_header` | 1 | the request **as sent**, read after the socket's mutation step — `injected` / `caller_enabled` / `caller_other` / `absent`; `NOT NULL`, and *unknown* is unwritable (#34) |
 | `http_status` | 1 | the socket |
+| `error_type` | 1 | the raised exception's qualified class name, verbatim — `httpx.ReadTimeout`; null on an attempt that got a response, never classified at write time (#385) |
 | `cost`, token counts, `finish_reason` | 1 | the response body |
+| `native_finish_reason` | 1 | `choices[0]` of the response body, **with or without the header** |
+| `generation_time` | 1 | `openrouter_metadata.generation_time`, **header on**; equal to the generation record's own value |
 | `request_seconds` | 1 | measured at the socket |
-| `routing_chain` | 2 | generation endpoint, e.g. `Parasail:429 -> Venice:200` |
-| `native_finish_reason`, `generation_time`, `latency` | 2 | generation endpoint |
-| `enriched_at` | 2 | null until the sweep runs |
+| `routing_chain` | 2 | generation endpoint — JSONB, one object per **upstream try**, `provider_responses[]` verbatim |
+| `latency` | 2 | generation endpoint; **not** `generation_time` — 718 ms against 780 ms on the same generation |
+| `generation_record` | 2 | the generation endpoint body, archived whole — JSONB, 45 fields, not a cost source |
+| `enriched_at` | 2 | null until a pass **stamps**; the terminal marker, and what the partial index is built on |
+| `enrichment_outcome` | 2 | `FOUND` / `ABSENT` / `UNREACHABLE`; null exactly when `enriched_at` is null |
+| `enrich_attempts` | 2 | int, not null, default 0 — how many passes looked at this row. In no predicate |
+| `last_enrich_attempt_at` | 2 | what the sweep's 60 s rate floor reads |
 | `created_at`, `updated_at` | — | **departure 4** |
+
+**Phase 1 is not the same as free.** Six of the phase-1 columns are written from
+`openrouter_metadata`, which is present only when the request carried
+`X-OpenRouter-Metadata: enabled` — measured absent from all three baseline bodies
+and present in all three header bodies. *Phase 1* means the socket can write it
+without waiting for the sweep; *header on* means there is something to write.
+`native_finish_reason` is the one column this distinction was worth measuring
+for: it is in `choices[0]` of every success, baselines included, so it is phase 1
+with or without the header.
+
+**`served_provider`'s precedence is a documented constant, not per-row data.**
+`endpoints.available[].selected: true` → the top-level `provider` → and, as a
+phase-2 **cross-check only**, the successful entry's `provider_name` inside
+`routing_chain`. `openrouter_metadata.summary` is never parsed; it is a derived
+string. The third reading is never written into `served_provider` — it arrives
+after the column is already set, and reading it out of `routing_chain` costs no
+column and structurally cannot overwrite `served_provider_alt`.
+
+**Resolved is not tidied.** `served_provider` is stored *resolved* — the winning
+reading of two — and still **verbatim**: resolution chooses which raw string is
+written, and §*The LLM server is not the provider* forbids changing that string
+once chosen. No case-folding, no alias table, on either reading. The two rules
+meet without contradicting.
+
+**`generation_id`'s precedence is also a constant, and has no `_source` column.**
+Body first, header as fallback, and the two columns make provenance structural:
+the column a value sits in *is* where it came from. The apparatus `served_provider`
+carries was bought by an observed disagreement; here the disagreement rate is
+**0 in 7** — one model, one provider, one region, one day — and a wrong id is
+self-detecting at the join in a way a wrong provider name never is. A disagreement
+shows up as two columns differing, which is queryable without new vocabulary.
+
+**The `endpoints` column's shape is not fixed, and that is deliberate.** The
+permaslug is hoisted to a sibling key **only when it is constant across the
+entries**; when it is not, the entries keep their own `model` key and the sibling
+is absent. A reader tells the two apart by whether the sibling is there, so the
+anomaly is carried in the data. It is not an `assert` — nothing in the call log
+raises — and not a `WriteLedger` counter, which counts writes and would acquire a
+second meaning with an opposite remedy. The socket is to name the model and the
+distinct spellings in a `logger.warning`. Measured cost of the degraded form:
+**1,998 bytes against 988**.
+
+**Order in `available` is preserved and is not a ranking.** Positions 0-4 were
+stable across #13's three dumps and everything from position 5 moved. Reading
+position as routing preference is reading noise.
+
+**The column is named `endpoints`, not `candidate_pool`** — Bertan, 2026-11-30,
+on [#427](https://github.com/bgunyel/clause-and-effect/issues/427). The name is
+the wire key's, which three closed artefacts already spelled; the prose word for
+it stays *pool*.
+
+**`served_provider_source` is not derivable from `endpoints`, and it is not
+redundant with it.** Two of its four values are unrecoverable from the stored
+pool:
+
+- **`body_only` is not the same fact as a null pool.** A null pool conflates
+  three things — the attempt was not an OpenRouter completion, the header was
+  off, or the header was on and `endpoints` was absent anyway. The third is not
+  hypothetical: cache hits, 5xx and rate-limit failures are exactly where it
+  lands, and those are the attempts #14 calls the interesting ones. The second
+  is now readable from `metadata_header` (#34); the other two are not.
+- **`endpoints_only` and `both_agree` are indistinguishable from the pool
+  alone**, because `served_provider` is stored **resolved** rather than as the
+  raw top-level `provider`. Nothing in the row says whether the body reading
+  existed and agreed, or never existed.
+
+Deriving the enum would make two unrelated columns load-bearing for a third's
+meaning — *"both work by accident"*, in #14's words, which pre-refuted the
+derivation before the pool was stored. **The pool is evidence, the enum is the
+observation state, and provenance stays stored rather than inferred.**
+
+The three vocabularies are plain Python `Enum`s beside the models —
+`ServedProviderSource`, `MetadataHeader`, `EnrichmentOutcome` — written as
+`.value` into text columns, for the reason §*No enum types in the database*
+gives.
 
 **The true cost of a call is `SUM(llm_attempt.cost)`, not `llm_call.cost`.** The
 two are stored separately and deliberately: the gap between them is the
@@ -1043,6 +1156,16 @@ in the tables' own comments: **every column is null for one reason only — the
 provider did not report it — and null is never zero.** A call reporting
 `reasoning: 0` did not reason; a call reporting nothing may have reasoned freely
 and not said so, and the two must not average together.
+
+**On a JSONB column that null has to be SQL NULL and not the JSON value
+`null`**, and SQLAlchemy defaults to the second. Bare `JSONB()` binds Python
+`None` as `'null'::jsonb`, which is a present value, so `IS NULL` does not find
+it. Every JSONB column in `src/db/models/llm_log.py` is therefore built by
+`_jsonb()`, which is `JSONB(none_as_null=True)`. On the two `NOT NULL` columns
+the flag makes a stray `None` get refused rather than stored as `null`. Found in
+review of #428: `enrich_attempt`'s absent `routing_chain` was processed to
+`Jsonb(None)` (SQLAlchemy 2.1.4, psycopg). `test_db_models.py` pins the flag
+per column and `test_db_repos.py` pins the processed bind value.
 
 ### No enum types in the database
 
@@ -1181,18 +1304,38 @@ the variance this log was built to expose.
 
 #### The reports and the log spell model names differently
 
-**Noted, not resolved.** `probe_a2_panel.py:156` writes model names into every
-committed report as `str(model).split(".", 1)[-1]` — the member **name**,
-`DEEPSEEK_V_4_FLASH_0731`. The log stores the **value**,
-`deepseek-v4-flash-0731`. The same panelist therefore appears under two spellings
-across two artefacts that *reports keep carrying their own numbers* expects to be
-cross-checked against each other.
+**Noted, not resolved**, and there are four spellings rather than two.
 
-The mapping is lossless in code — `ModelNames(value).name` recovers the report's
-spelling — so this is not a schema problem and no column is being added for it.
-It is recorded because the failure it causes is a human one: someone greps a
-report's model name against the log, gets nothing, and concludes the run was
-never logged.
+| spelling | where |
+|---|---|
+| `DEEPSEEK_V_4_FLASH_0731` | every committed report — `probe_a2_panel.py:156` writes `str(model).split(".", 1)[-1]`, the member **name** |
+| `deepseek-v4-flash-0731` | `llm_call.model` — `ModelNames.value` |
+| `deepseek/deepseek-v4-flash-0731` | `llm_attempt.model_alias` — the wire id, and what `openrouter_metadata.requested` echoes back |
+| `deepseek/deepseek-v4-flash-20260731` | the **permaslug**: `endpoints.available[].model`, `routing_chain[].model_permaslug`, and `generation_record`'s `data.model` |
+
+The first two differ by case and separator, the second and third by the author
+prefix, and the third and fourth by the date form — `0731` against `20260731`.
+Only the first pair is recoverable in code: `ModelNames(value).name` returns the
+report's spelling. The permaslug is OpenRouter's and is recoverable from nothing
+we hold; it is stored because it arrives inside three JSONB columns, not because
+a column was added for it. The hoisting rule keeps it **once per attempt** in
+`endpoints` rather than once per pool entry.
+
+`model_alias`'s source in the `llm_attempt` table stays correct and is not the
+thing being corrected here. What is new is that the log itself now holds two of
+the four, so *the reports and the log* understates it: **anything that reads the
+pool, the chain or the archived record gets a different string for the same
+model than the column beside it does.**
+
+No column is being added and no mapping is being written. It is recorded because
+the failure it causes is a human one: someone greps a report's model name against
+the log, gets nothing, and concludes the run was never logged. That failure now
+has four doors instead of two.
+
+The second row was read off the installed enum on 2026-11-30 —
+`ModelNames.DEEPSEEK_V_4_FLASH_0731.value` is `deepseek-v4-flash-0731` — rather
+than inherited from the two code comments that said so; `llm_call` itself has
+never held a row.
 
 ### Cost is read, never computed
 
@@ -1255,13 +1398,63 @@ fetches `/api/v1/generation` for attempts whose enrichment is still null.
 ```
 UPDATE llm_attempt ... WHERE enriched_at IS NULL AND generation_id IS NOT NULL
                          AND llm_server = 'openrouter'
+                         AND (last_enrich_attempt_at IS NULL
+                              OR last_enrich_attempt_at < now() - interval '60 seconds')
 ```
+
+The working set is built and compiled-SQL tested as `pending_enrichment` in
+`src/db/repos/statements.py`; the sweep that consumes it is not built. The
+query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather than
+equalling it: the floor is query-only, because `now() - interval` is not
+immutable and Postgres refuses it in an index predicate, so the index keeps the
+predicate it was created with.
 
 **Both**, per the decision: entry points call it at exit, and a standalone
 re-runnable command mops up rows still inside the nine-second lag. The sweep is
 idempotent and interruptible, and a row that is never enriched is still a true
 record of what was known at call time — which, since 2026-08-26, includes the
 served provider.
+
+The sweep is **exhaustive** — no sampling draw, because a draw makes
+`enriched_at IS NULL` mean *unswept or never drawn* and needs a third state to
+separate them, which is the corruption the outcome column exists to remove.
+
+A pass either **stamps** or **defers**, and they are different writes:
+
+- The endpoint returns a record: stamp `enriched_at` and `FOUND`, at any age.
+- A 404 against an attempt that was itself a **200**: stamp nothing. Increment
+  `enrich_attempts`, set `last_enrich_attempt_at`, leave the row pending. A
+  success swept inside the availability lag would otherwise lose its routing
+  chain permanently, and the row would then read *swept, nothing there* —
+  indistinguishable from the truthful version of itself.
+- Past the **24 h** age bound, the stamping pass records what it actually saw:
+  `ABSENT` for a 404, `UNREACHABLE` for a 5xx, a timeout or a transport failure.
+  Never `ABSENT` for a row the sweep did not reach — that would assert the
+  endpoint answered when it did not.
+
+**The bound is the age of the attempt, not a try count.** A count makes the
+terminal state a function of how often someone runs the sweep: once at exit gives
+up after one look, an hourly cron after twenty-four. Age is a property of
+provider availability. **The 24 h constant is deliberately generous and
+explicitly unmeasured** — 4.62–6.84 s at n=1 bounds nothing — and is registered
+as unmeasured so that it is not later cited as a measured window.
+
+`enrichment_outcome` is a plain `String` per decision 12: a Python `Enum` whose
+`.value` is written, never `sqlalchemy.Enum` — the native form creates the
+database type decision 12 forbids and the non-native form stores `.name`, which
+is the wrong string. The repository must enforce the invariant at the only point
+rows enter: **`enrichment_outcome IS NULL` exactly when `enriched_at IS NULL`.**
+**It does not yet.** `enrich_attempt` stamps `enriched_at` and writes no
+outcome; the sweep step adds both (see *Known gaps*).
+
+**A 60 s floor bounds the re-fetch rate**, and it is a different kind of bound
+from the give-up: *a bound on state must be a property of the subject; a bound on
+rate is legitimately a property of the operator.* *This generation is permanently
+gone* is a claim about OpenRouter and cannot be derived from how often a command
+was run; *do not re-ask more than once a minute* claims nothing about the row.
+The exposure it closes is not one looped mop-up — the working set is **global**
+and every entry point is to sweep at exit, so N processes finishing together
+would sweep overlapping pending rows, and the panel is that case by default.
 
 ### What is deliberately not stored
 
@@ -1446,9 +1639,10 @@ than a coincidence.
 | 1 | statement timeout 10s | sent as a startup parameter it never reached the server; the pooler ate it, and `pg_sleep(30)` ran to completion |
 | 2 | the empty `DB_URL` default makes the suite hermetic | it does not on a machine whose `.env` has a real URL; the gate is structural instead |
 
-**Five departures**, all deliberate, none of which changes what the log is for.
+**Six departures**, all deliberate, none of which changes what the log is for.
 The fifth is in §Failure policy — the first failure of each kind is logged
-rather than every failure — and is argued there.
+rather than every failure — and is argued there. The rest are column departures,
+argued in `src/db/models/llm_log.py`.
 
 1. **`llm_run.git_dirty_paths` rather than a `git_dirty` boolean.**
    `chunk_store.git_state` argues against the boolean in its own docstring: it
@@ -1473,9 +1667,9 @@ rather than every failure — and is argued there.
    indexed, simply not enforced by the database, which is the same trade
    decision 12 already makes for the enumerations. `llm_server` is on the
    attempt because the sweep's own filter needs it (`WHERE enriched_at IS NULL
-   AND generation_id IS NOT NULL AND llm_server = 'openrouter'`) and it cannot
-   come from a join: the rows that most need filtering are exactly the ones with
-   a null `call_id`.
+   AND generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
+   floor on `last_enrich_attempt_at`) and it cannot come from a join: the rows
+   that most need filtering are exactly the ones with a null `call_id`.
 
 4. **Every table carries `created_at` and `updated_at`** — Bertan, 2026-08-26.
    On the declarative base rather than in a mixin tables opt into, so a table
@@ -1503,6 +1697,18 @@ rather than every failure — and is argued there.
    to carry and invisible from the model file, and it would enforce in the
    database a guarantee that decision 12 declines to enforce there for `status`.
 
+6. **`llm_attempt` gains `run_id`.** Its cause is departure 3a rather than join
+   convenience: with `call_id` nullable, an attempt written outside any call has
+   no path to its run at all — and those are exactly the rows the socket will
+   write when the wrapper never gets to run, the ones a cost total most needs to
+   reach.
+   Eight bytes on a table whose parent reference is deliberately unenforced.
+
+Every other column the second revision added is an **amendment**, not a
+departure ([#26](https://github.com/bgunyel/clause-and-effect/issues/26)'s rule):
+an observation falsified the design, the design text above was rewritten to
+match, and no number was spent.
+
 ---
 
 ## Known gaps
@@ -1524,9 +1730,31 @@ rather than every failure — and is argued there.
   spurious diffs from Postgres rewriting default expressions. A change to
   `created_at`/`updated_at`'s `server_default=func.now()` will pass the
   empty-diff check silently, and its migration has to be written by hand.
-- **`native_finish_reason` may be in the response body already**, in which case
-  it moves from phase 2 to phase 1. Not checked; check it at build time rather
-  than assuming either way.
+- **The schema is ahead of the live instance.** Revision `6c0e1d2a9b47` brings
+  the models to the column set above and is **not applied** to the live
+  database; that is its own step, blocked on the acceptance reads, so that a
+  schema gap surfaces before rows accumulate under it. Until it is applied, a
+  judged run with `DB_URL` set has its `llm_call` writes refused by the database
+  — the insert names `seam_matched`, which the live table lacks — and counted in
+  `LEDGER`; nothing raises. The tables held 0 rows when last counted, on
+  2026-11-30, so this is accepted. The run row is not refused: `record_call`
+  writes it first, through `record_run`, and its insert names none of the new
+  `llm_run` columns, which are null and dropped. So each such run leaves an
+  `llm_run` row with no `llm_call` children.
+- **The wrapper writes the three new `llm_call` columns as constants** —
+  `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
+  Each is the true value while no socket and no `deadline_in_force` exist, and
+  each must become the call context's value when they do; a row written after
+  the socket ships with `seam_matched = 0` beside attempt children is the
+  symptom of that step being missed.
+- **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
+  `enriched_at` and writes no `enrichment_outcome`, so the invariant in
+  §*The enrichment sweep* holds of no statement built today; the sweep step adds
+  the outcome and the deferring builder together. It no longer writes
+  `native_finish_reason` or `generation_time`, which are phase 1 and would
+  otherwise be erased by every stamp. `llm_run.seam_matched` and
+  `seam_unmatched` are likewise null on every row until the seam extends
+  `finish_run`.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -1546,6 +1774,19 @@ rather than every failure — and is argued there.
   tools at all — is known to be false. Venice served it 6/6 on tool calls.
 
 ---
+
+**The second revision, `6c0e1d2a9b47`, is verified against a throwaway local
+Postgres 17, not the live instance** — 2026-11-30, on
+[#428](https://github.com/bgunyel/clause-and-effect/issues/428): `upgrade head`
+from `f5c1763874f3`, an autogenerate that came back empty, `downgrade` and
+`upgrade` again, the partial index's predicate read back from `pg_indexes`
+unchanged, `EXPLAIN` of `pending_enrichment` with the floor showing `Index Scan
+using ix_llm_attempt_pending_enrichment` (empty table, `enable_seqscan` off), and
+a wrapper-built `llm_call` row and an `llm_attempt` row landing at head and the
+call row refused at `f5c1763874f3`. The unedited autogenerate output was also
+applied once, and refused: `routing_chain` cannot be cast to JSONB without a
+`USING` clause. The live `upgrade`, its empty autogenerate and its `EXPLAIN` are
+the live-apply step's to record.
 
 **Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
 storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
