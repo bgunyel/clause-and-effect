@@ -1104,7 +1104,8 @@ is absent. A reader tells the two apart by whether the sibling is there, so the
 anomaly is carried in the data. It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts writes and would acquire a
 second meaning with an opposite remedy. The socket is to name the model and the
-distinct spellings in a `logger.warning`. Measured cost of the degraded form: **1,998 bytes against 988**.
+distinct spellings in a `logger.warning`. Measured cost of the degraded form:
+**1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were
 stable across #13's three dumps and everything from position 5 moved. Reading
@@ -1736,10 +1737,10 @@ match, and no number was spent.
   judged run with `DB_URL` set has its `llm_call` writes refused by the database
   — the insert names `seam_matched`, which the live table lacks — and counted in
   `LEDGER`; nothing raises. The tables held 0 rows when last counted, on
-  2026-11-30, so this is accepted. The run row is not refused: `record_call` writes it first, through `record_run`,
-  and its insert names none of the new `llm_run` columns, which are null and
-  dropped. So each such run leaves an `llm_run` row with no `llm_call`
-  children.
+  2026-11-30, so this is accepted. The run row is not refused: `record_call`
+  writes it first, through `record_run`, and its insert names none of the new
+  `llm_run` columns, which are null and dropped. So each such run leaves an
+  `llm_run` row with no `llm_call` children.
 - **The wrapper writes the three new `llm_call` columns as constants** —
   `seam_matched = 0`, `outer_deadline_declared = False`, `request_timeouts = []`.
   Each is the true value while no socket and no `deadline_in_force` exist, and
