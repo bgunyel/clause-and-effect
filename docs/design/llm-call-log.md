@@ -1735,8 +1735,8 @@ match, and no number was spent.
   schema gap surfaces before rows accumulate under it. Until it is applied, a
   judged run with `DB_URL` set has its `llm_call` writes refused by the database
   — the insert names `seam_matched`, which the live table lacks — and counted in
-  `LEDGER`; nothing raises. The tables hold 0 rows, so this is accepted. The
-  run row is not refused: `record_call` writes it first, through `record_run`,
+  `LEDGER`; nothing raises. The tables held 0 rows when last counted, on
+  2026-11-30, so this is accepted. The run row is not refused: `record_call` writes it first, through `record_run`,
   and its insert names none of the new `llm_run` columns, which are null and
   dropped. So each such run leaves an `llm_run` row with no `llm_call`
   children.
