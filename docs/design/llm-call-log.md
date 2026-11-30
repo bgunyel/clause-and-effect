@@ -7,7 +7,7 @@
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages |
 > | **Applied** | the first revision, `f5c1763874f3`, is live on the Supabase instance, three tables, **no rows** — every probe has deleted its own. The second, `6c0e1d2a9b47`, is **not applied**; see *Known gaps* |
-> | **Not built** | `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum — and the pin read (#430) |
+> | **Not built** | the pin read and failure rate against difficulty (#430); `llm_call_sync()`, the `httpx` patch, the enrichment sweep — so `llm_attempt` is never written and `SUM(llm_attempt.cost)` has no rows to sum |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -1514,7 +1514,10 @@ Four rules hold across all seven:
   bypass count is a clean bill of health, and a read that did not run must not
   be able to issue one. The failure is counted in `LEDGER`, the ledger
   `pending_enrichment` already reports to. So a failed read shows in the run's
-  ledger line as a write that did not land.
+  ledger line as a write that did not land. The two reads that take a parameter
+  raise `ValueError` on a malformed one, before any query, since that is the
+  caller's bug. An enum member is read as its `.value`, as the recorder
+  writes it. A repeated candidate set, which would double its n, is refused.
 - **One snapshot per read.** Every statement of a read runs in one
   `REPEATABLE READ` transaction. True cost runs two statements, and under
   `READ COMMITTED` rows landing between them would make its two levels
@@ -1810,8 +1813,8 @@ match, and no number was spent.
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
 - **The pin read does not exist**, and the criteria it will be judged against
-  are already fixed. The seven queries, the rule-in/rule-out bars and the gate
-  are pre-registered in
+  are already fixed. #7's reads 1 to 7, which are not the seven built here,
+  the rule-in/rule-out bars and the gate are pre-registered in
   [`docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md`](../eval-reports/2026-09-05-provider-acceptance-pre-registration.md).
   The descriptive reads are built (§*The descriptive acceptance reads*). The pin
   read and failure rate against difficulty are #430's and are not built. Two

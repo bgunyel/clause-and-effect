@@ -43,6 +43,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
@@ -58,6 +59,35 @@ from src.db.repos.statements import to_money
 HEADER_CARRIED = frozenset(
     {MetadataHeader.INJECTED.value, MetadataHeader.CALLER_ENABLED.value}
 )
+
+
+# --------------------------------------------------------------------------
+# A caller's names, as the log's text columns hold them
+# --------------------------------------------------------------------------
+
+
+def canonical_name(value: Any, *, what: str) -> str:
+    """
+    A name a caller passed, as the log's text column holds it, or ``ValueError``.
+
+    An enum member becomes its ``.value``, which is the rule the recorder writes
+    by (``_enum_value``). ``ModelNames`` and ``LlmServers`` have no ``str``
+    mixin, so a member never compares equal to the text it was written as. Left
+    raw, ``LlmServers.OPENROUTER`` would read every call as another server's,
+    and a ``ModelNames`` key would match no chain at all (#438 round 1, W2 and
+    W3). Anything that is still not a ``str`` is refused, since it can match no
+    row either.
+
+    The value is **not** checked against the enum's current members. The log is
+    historical and the enums are not, so a model retired from ``ModelNames``
+    must stay readable. A misspelt name shows up as an exclusion count, either
+    ``n_other_server`` or ``n_no_candidate_set``, and never as a silent zero.
+    """
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str):
+        raise ValueError(f"{what} is not a string or a member of a string enum: {value!r}")
+    return value
 
 
 # --------------------------------------------------------------------------
@@ -363,9 +393,13 @@ def attempts_per_call() -> Select:
 
 
 def shape_attempts_per_call(
-    rows: Iterable[tuple[Any, ...]], *, llm_server: str
+    rows: Iterable[tuple[Any, ...]], *, llm_server: Any
 ) -> AttemptsPerCall:
-    """``llm_server`` is the ``LlmServers.value`` the socket captures."""
+    """
+    ``llm_server`` is the server the socket captures, as an ``LlmServers``
+    member or its value (:func:`canonical_name`).
+    """
+    llm_server = canonical_name(llm_server, what="llm_server")
     by_deadline: dict[float | None, dict[int, int]] = {}
     n_other_server = n_headerless = n_write_gap = n_undeclared_deadline = 0
     for server, seam_matched, declared, deadline, n_attempts, n_calls in rows:
@@ -675,20 +709,30 @@ class JointRefusal:
 
     Excluded, each attempt once, under the first ground in this order:
     ``n_unattributed`` (no call row), ``n_unknown_regime`` (``requested_provider``
-    null or unreadable, as in :class:`ProviderVariance`), ``n_unswept`` (``enriched_at`` null, since the chain is phase 2),
-    ``n_no_chain`` (swept and no chain, or an empty one), and
-    ``n_unreadable_chain`` (not a list of objects each with a string
-    ``provider_name`` and an integer ``status``). This read is entirely a
-    function of parsing the chain correctly, so a chain that cannot be read is
-    counted and never guessed at.
+    null or unreadable, as in :class:`ProviderVariance`), ``n_unswept``
+    (``enriched_at`` null, since the chain is phase 2), ``n_no_chain`` (swept
+    and no chain, or an empty one), ``n_unreadable_chain`` (not a list of
+    objects each with a string ``provider_name`` and an integer ``status``),
+    and ``n_no_candidate_set`` (a readable chain of a model the caller named no
+    set for). This read is entirely a function of parsing the chain correctly,
+    so a chain that cannot be read is counted and never guessed at.
+
+    ``n_read`` is the attempts whose chain was read against the model's sets.
+    One attempt counts in every set its model names, so the groups do not sum
+    to the attempts. ``n_read`` does, with the six exclusions, to every attempt
+    there was. Without ``n_no_candidate_set`` a model missing from the sets,
+    or keyed by a name that matches no row, gave an empty read with every
+    exclusion at 0 (#438 round 1, W2).
     """
 
     groups: dict[tuple[str, tuple[str, ...] | None, tuple[str, ...]], RefusalCount]
+    n_read: int
     n_unattributed: int
     n_unknown_regime: int
     n_unswept: int
     n_no_chain: int
     n_unreadable_chain: int
+    n_no_candidate_set: int
 
 
 def joint_refusal() -> Select:
@@ -743,43 +787,74 @@ def _read_chain(chain: Any) -> dict[str, bool] | None:
 
 
 def validate_candidate_sets(
-    candidate_sets: Mapping[str, Iterable[Collection[str]]],
+    candidate_sets: Mapping[Any, Iterable[Collection[str]]],
 ) -> dict[str, list[tuple[str, ...]]]:
     """
-    The sets as sorted tuples, or ``ValueError`` on an empty one or a string.
+    The sets as sorted tuples keyed by model name, or ``ValueError``.
 
-    ``all([])`` is ``True``, so an empty set would read as covered and jointly
-    refused by every chain. A string is a collection of its letters, so
-    ``"Venice"`` would be six providers. The repository calls this before it
-    reaches the database and hands the shaping what it returns, so a caller's
-    bug raises to the caller and is not absorbed as a failed read, and a
-    generator is read once and not used up.
+    The repository calls this before it reaches the database and hands the
+    shaping what it returns. So a caller's bug raises to the caller and is not
+    absorbed as a failed read, and a generator is read once and not used up.
+    Every refusal below is a set that would otherwise read as something it is
+    not:
+
+    - **An empty set.** ``all([])`` is ``True``, so it would read as covered
+      and jointly refused by every chain. A model with no sets at all is
+      refused too, since it asks for nothing.
+    - **A string where a set belongs.** A string is a collection of its
+      letters, so ``"Venice"`` would be six providers.
+    - **A name that is not a ``str``.** The model key and each member go
+      through :func:`canonical_name`, so a ``ModelNames`` key becomes its
+      value, and a member such as ``3`` is refused instead of never matching.
+      A set that is not iterable at all is refused, not left to raise
+      ``TypeError``.
+    - **A set or a model named twice.** ``{P, V}`` and ``[V, P]`` are one set,
+      and each chain would be counted in it twice, doubling its n. A
+      ``ModelNames`` key and its value are one model.
     """
+    if not isinstance(candidate_sets, Mapping):
+        raise ValueError(f"candidate_sets is not a mapping: {candidate_sets!r}")
     named: dict[str, list[tuple[str, ...]]] = {}
-    for model, sets in candidate_sets.items():
+    for key, sets in candidate_sets.items():
+        model = canonical_name(key, what="candidate_sets model")
+        if model in named:
+            raise ValueError(f"model {model!r} is named twice in candidate_sets")
+        if isinstance(sets, (str, bytes)) or not isinstance(sets, Iterable):
+            raise ValueError(f"candidate sets for {model!r} are not a collection of sets: {sets!r}")
         named[model] = []
         for members in sets:
-            if isinstance(members, str):
+            if isinstance(members, (str, bytes)):
                 raise ValueError(f"candidate set for {model!r} is not a string: {members!r}")
-            normalised = tuple(sorted(set(members)))
+            if not isinstance(members, Iterable):
+                raise ValueError(f"candidate set for {model!r} is not a collection: {members!r}")
+            normalised = tuple(
+                sorted({canonical_name(m, what=f"provider in a set for {model!r}") for m in members})
+            )
             if not normalised:
                 raise ValueError(f"empty candidate set for {model!r}")
+            if normalised in named[model]:
+                raise ValueError(f"candidate set {normalised!r} is named twice for {model!r}")
             named[model].append(normalised)
+        if not named[model]:
+            raise ValueError(f"no candidate sets for {model!r}")
     return named
 
 
 def shape_joint_refusal(
     rows: Iterable[tuple[Any, ...]],
     *,
-    candidate_sets: Mapping[str, Iterable[Collection[str]]],
+    candidate_sets: Mapping[Any, Iterable[Collection[str]]],
 ) -> JointRefusal:
     """
-    ``candidate_sets`` maps a model, as ``llm_call.model`` holds it, to the
-    candidate sets to read for it. A model with no sets named yields no group.
+    ``candidate_sets`` maps a model, a ``ModelNames`` member or the value
+    ``llm_call.model`` holds, to the candidate sets to read for it. A model with
+    no sets named yields no group, and its readable chains are counted in
+    ``n_no_candidate_set``.
     """
     named = validate_candidate_sets(candidate_sets)
     counts: dict[tuple[str, tuple[str, ...] | None, tuple[str, ...]], list[int]] = {}
     n_unattributed = n_unknown_regime = n_unswept = n_no_chain = n_unreadable = 0
+    n_no_candidate_set = n_read = 0
     for unattributed, model, requested_provider, unswept, chain, n in rows:
         if unattributed:
             n_unattributed += n
@@ -798,7 +873,11 @@ def shape_joint_refusal(
         if refused is None:
             n_unreadable += n
             continue
-        for members in named.get(model, []):
+        if model not in named:
+            n_no_candidate_set += n
+            continue
+        n_read += n
+        for members in named[model]:
             tally = counts.setdefault((model, only, members), [0, 0, 0])
             if all(member in refused for member in members):
                 tally[0] += n
@@ -811,9 +890,11 @@ def shape_joint_refusal(
             key: RefusalCount(n_covering=c, n_joint_refusal=j, n_not_covering=x)
             for key, (c, j, x) in counts.items()
         },
+        n_read=n_read,
         n_unattributed=n_unattributed,
         n_unknown_regime=n_unknown_regime,
         n_unswept=n_unswept,
         n_no_chain=n_no_chain,
         n_unreadable_chain=n_unreadable,
+        n_no_candidate_set=n_no_candidate_set,
     )

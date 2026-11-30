@@ -22,6 +22,7 @@ import asyncio
 import inspect
 import uuid
 from decimal import Decimal
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -288,27 +289,55 @@ def test_a_call_with_fewer_attempt_rows_than_matches_is_a_write_gap_not_fewer_re
 def test_every_excluded_call_is_counted_once_under_its_first_ground():
     """
     Four grounds, in order: another server, headerless, write gap, undeclared
-    deadline. The headerless row is also undeclared and the write-gap row is
-    also undeclared, and each is counted once, under its first ground. So read
-    plus excluded is every call there was: 5 + 7 + 11 + 3 + 13.
+    deadline. Each excluded row also meets every later ground it can, so moving
+    any ground ahead of an earlier one misfiles a row. Headerless and write gap
+    cannot overlap, since ``seam_matched = 0`` is never above a count. Each
+    count is a distinct power of two, so read plus excluded is every call
+    there was, 1 + 2 + 4 + 8 + 16 + 32, and no misfiling can cancel out.
     """
     rows = [
-        ("openrouter", 1, True, 60.0, 1, 5),
-        ("groq", 0, False, None, 0, 7),
-        ("openrouter", 0, False, None, 0, 11),
-        ("openrouter", 2, False, None, 1, 3),
-        ("openrouter", 1, False, None, 1, 13),
+        ("openrouter", 1, True, 60.0, 1, 1),
+        ("groq", 0, False, None, 0, 2),
+        ("groq", 2, False, None, 1, 4),
+        ("openrouter", 0, False, None, 0, 8),
+        ("openrouter", 2, False, None, 1, 16),
+        ("openrouter", 1, False, None, 1, 32),
     ]
 
     read = reads.shape_attempts_per_call(rows, llm_server="openrouter")
 
     assert read == reads.AttemptsPerCall(
-        by_deadline={60.0: {1: 5}},
-        n_other_server=7,
-        n_headerless=11,
-        n_write_gap=3,
-        n_undeclared_deadline=13,
+        by_deadline={60.0: {1: 1}},
+        n_other_server=6,
+        n_headerless=8,
+        n_write_gap=16,
+        n_undeclared_deadline=32,
     )
+
+
+class _Servers(Enum):
+    """Stands in for ``LlmServers``: an ``Enum`` with no ``str`` mixin."""
+
+    OPENROUTER = "openrouter"
+
+
+def test_a_server_given_as_an_enum_member_is_read_as_its_value():
+    """
+    The recorder writes ``member.value``. Compared raw, a member never equals
+    that text, and every call would be another server's (#438 round 1, W3).
+    """
+    rows = [("openrouter", 1, True, None, 1, 9)]
+
+    read = reads.shape_attempts_per_call(rows, llm_server=_Servers.OPENROUTER)
+
+    assert read.by_deadline == {None: {1: 9}}
+    assert read.n_other_server == 0
+
+
+@pytest.mark.parametrize("llm_server", [None, 3, b"openrouter"])
+def test_a_server_that_is_not_a_name_is_refused(llm_server):
+    with pytest.raises(ValueError, match="llm_server is not a string"):
+        reads.shape_attempts_per_call([], llm_server=llm_server)
 
 
 # --------------------------------------------------------------------------
@@ -466,25 +495,25 @@ def test_unconstrained_routing_reports_its_spread_with_no_k_to_hold_it_to():
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     """
     Four grounds, in order: no call to reach the model through, unknown regime,
-    headerless, no served provider. The ``absent`` row has no served provider
-    either and is counted only as headerless. One attempt is read, and the
-    other 2 + 4 + 16 + 16 are all accounted for.
+    headerless, no served provider. Each excluded row also meets every later
+    ground, so moving any ground ahead of an earlier one misfiles a row. One
+    attempt is read, and the other 2 + 4 + 8 + 16 + 32 are all accounted for.
     """
     rows = [
         (RUN_A, False, "m", PIN_AB, "injected", "Baidu", 1),
-        (RUN_A, True, None, None, "injected", "Baidu", 2),
-        (RUN_A, False, "m", None, "injected", "Baidu", 4),
+        (RUN_A, True, None, None, "absent", None, 2),
+        (RUN_A, False, "m", None, "absent", None, 4),
         (RUN_A, False, "m", PIN_AB, "absent", None, 8),
-        (RUN_A, False, "m", PIN_AB, "caller_other", "Baidu", 8),
-        (RUN_A, False, "m", PIN_AB, "injected", None, 16),
+        (RUN_A, False, "m", PIN_AB, "caller_other", "Baidu", 16),
+        (RUN_A, False, "m", PIN_AB, "injected", None, 32),
     ]
 
     variance = reads.shape_provider_variance(rows)
 
     assert variance.n_unattributed == 2
     assert variance.n_unknown_regime == 4
-    assert variance.n_headerless == 16
-    assert variance.n_no_served_provider == 16
+    assert variance.n_headerless == 24
+    assert variance.n_no_served_provider == 32
     assert sum(g.n_attempts for g in variance.groups.values()) == 1
 
 
@@ -635,31 +664,63 @@ def test_forced_and_organic_chains_are_never_pooled():
 
 def test_every_attempt_without_a_readable_chain_is_counted_once_under_its_first_ground():
     """
-    Five grounds, in order: no call, unknown regime, not yet swept, swept with
-    no chain, and a chain whose grammar is not ``provider_responses[]``'s. The
-    joint-refusal number is entirely a function of reading the chain correctly
-    (#7 §5), so a chain that cannot be read is counted, never guessed at.
+    Six grounds, in order: no call, unknown regime, not yet swept, swept with
+    no chain, a chain whose grammar is not ``provider_responses[]``'s, and a
+    model with no candidate set named. The joint-refusal number is entirely a
+    function of reading the chain correctly (#7 §5), so a chain that cannot be
+    read is counted, never guessed at.
+
+    Each excluded row also meets every later ground it can, so moving any
+    ground ahead of an earlier one misfiles a row. *No chain* and *unreadable
+    chain* cannot overlap, so each earlier ground has one row of each. Counts
+    are distinct powers of two, and read plus excluded is all 8191 attempts.
     """
+    unreadable = "Parasail:429 -> Venice:200"
     rows = [
-        (True, None, None, False, [entry("Venice", 429)], 1),
-        (False, MINIMAX, None, False, [entry("Venice", 429)], 2),
-        (False, MINIMAX, ORGANIC, True, None, 4),
-        (False, MINIMAX, ORGANIC, False, None, 8),
-        (False, MINIMAX, ORGANIC, False, [], 16),
-        (False, MINIMAX, ORGANIC, False, "Parasail:429 -> Venice:200", 32),
-        (False, MINIMAX, ORGANIC, False, [{"provider_name": "Venice"}], 64),
+        (True, None, None, True, None, 1),
+        (True, None, None, True, unreadable, 2),
+        (False, "other", None, True, None, 4),
+        (False, "other", None, True, unreadable, 8),
+        (False, "other", ORGANIC, True, None, 16),
+        (False, "other", ORGANIC, True, unreadable, 32),
+        (False, "other", ORGANIC, False, None, 64),
+        (False, "other", ORGANIC, False, [], 128),
+        (False, "other", ORGANIC, False, unreadable, 256),
+        (False, "other", ORGANIC, False, [{"provider_name": "Venice"}], 512),
+        (False, "other", ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1024),
+        (False, "other", ORGANIC, False, [entry("Venice", 429)], 2048),
+        (False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 4096),
     ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
     assert read == reads.JointRefusal(
-        groups={},
-        n_unattributed=1,
-        n_unknown_regime=2,
-        n_unswept=4,
-        n_no_chain=24,
-        n_unreadable_chain=96,
+        groups={
+            (MINIMAX, None, ("Venice",)): reads.RefusalCount(
+                n_covering=4096, n_joint_refusal=4096, n_not_covering=0
+            )
+        },
+        n_read=4096,
+        n_unattributed=3,
+        n_unknown_regime=12,
+        n_unswept=48,
+        n_no_chain=192,
+        n_unreadable_chain=1792,
+        n_no_candidate_set=2048,
     )
+
+
+def test_a_boolean_status_is_an_unreadable_chain_and_not_a_try_that_served():
+    """
+    ``isinstance(True, int)`` holds in Python. Read as an int, a JSON ``true``
+    status is a try that did not refuse, which is the permitting direction.
+    """
+    rows = [(False, MINIMAX, ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
+
+    assert read.groups == {}
+    assert read.n_unreadable_chain == 1
 
 
 def test_a_chain_under_an_unreadable_only_is_an_unknown_regime():
@@ -671,10 +732,83 @@ def test_a_chain_under_an_unreadable_only_is_an_unknown_regime():
     assert read.n_unknown_regime == 1
 
 
-def test_a_model_with_no_candidate_set_named_yields_no_group():
-    rows = [(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 1)]
+def test_a_model_with_no_candidate_set_named_yields_no_group_and_is_counted():
+    """
+    A readable chain nothing was asked of is still an attempt that was there.
+    Uncounted, a log full of chains read as an empty result with every
+    exclusion at 0 (#438 round 1, W2b).
+    """
+    rows = [(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 7)]
 
-    assert reads.shape_joint_refusal(rows, candidate_sets={}).groups == {}
+    read = reads.shape_joint_refusal(rows, candidate_sets={"other-model": [{"Venice"}]})
+
+    assert read.groups == {}
+    assert read.n_read == 0
+    assert read.n_no_candidate_set == 7
+
+
+class _Models(Enum):
+    """Stands in for ``ModelNames``: an ``Enum`` with no ``str`` mixin."""
+
+    MINIMAX = "minimax-m3"
+
+
+def test_a_model_given_as_an_enum_member_is_read_as_its_value():
+    """
+    ``llm_call.model`` holds ``member.value``. Keyed by the member itself, no
+    chain matched, and the read was empty (#438 round 1, W2).
+    """
+    rows = [(False, MINIMAX, ORGANIC, False, [entry("Parasail", 429), entry("Venice", 429)], 5)]
+
+    read = reads.shape_joint_refusal(
+        rows, candidate_sets={_Models.MINIMAX: [{"Parasail", "Venice"}]}
+    )
+
+    assert read.groups == {
+        (MINIMAX, None, ("Parasail", "Venice")): reads.RefusalCount(
+            n_covering=5, n_joint_refusal=5, n_not_covering=0
+        )
+    }
+    assert read.n_no_candidate_set == 0
+
+
+def test_one_set_named_twice_is_refused_rather_than_doubling_its_n():
+    """``{P, V}`` and ``[V, P]`` are one set; each chain counted twice (W1)."""
+    with pytest.raises(ValueError, match="named twice for"):
+        reads.shape_joint_refusal(
+            [], candidate_sets={MINIMAX: [{"Parasail", "Venice"}, ["Venice", "Parasail"]]}
+        )
+
+
+def test_one_model_named_twice_is_refused():
+    """A member and its value name one model, so its sets would be split."""
+    with pytest.raises(ValueError, match="named twice in candidate_sets"):
+        reads.shape_joint_refusal(
+            [], candidate_sets={_Models.MINIMAX: [{"Venice"}], MINIMAX: [{"Parasail"}]}
+        )
+
+
+@pytest.mark.parametrize(
+    "candidate_sets, message",
+    [
+        ({MINIMAX: [5]}, "is not a collection"),
+        ({MINIMAX: [{3}]}, "provider in a set for 'minimax-m3' is not a string"),
+        ({3: [{"Venice"}]}, "candidate_sets model is not a string"),
+        ({MINIMAX: []}, "no candidate sets for"),
+        ({MINIMAX: 5}, "are not a collection of sets"),
+        ({MINIMAX: "Venice"}, "are not a collection of sets"),
+        ([(MINIMAX, [{"Venice"}])], "candidate_sets is not a mapping"),
+    ],
+    ids=["set-not-iterable", "member-not-str", "model-not-str", "no-sets", "sets-not-iterable",
+         "sets-a-string", "not-a-mapping"],
+)
+def test_a_malformed_candidate_set_raises_value_error_and_nothing_else(candidate_sets, message):
+    """
+    Each would otherwise raise ``TypeError`` or read as a set that matches no
+    chain (W4a, W4b). The docstrings promise ``ValueError``, and only that.
+    """
+    with pytest.raises(ValueError, match=message):
+        reads.shape_joint_refusal([], candidate_sets=candidate_sets)
 
 
 def test_an_empty_candidate_set_is_refused_rather_than_vacuously_refusing():
@@ -747,6 +881,13 @@ class _Rows:
         self.options: list = []
 
     def execution_options(self, **options):
+        """
+        Refuses an isolation change once a statement has run, as SQLAlchemy's
+        ``Connection`` does after autobegin. Measured on 2.1.4, 2026-11-30:
+        ``InvalidRequestError``, raised in ``Connection`` and not in a dialect.
+        """
+        if self.executed and "isolation_level" in options:
+            raise RuntimeError("isolation_level may not be altered after autobegin")
         self.options.append(options)
         return self
 
@@ -858,6 +999,36 @@ def test_attempts_per_call_shapes_against_the_server_it_was_asked_for(
 
     assert read.n_other_server == 2
     assert read.n_headerless == 3
+
+
+def test_a_row_the_shaping_cannot_read_fails_the_read_and_never_the_caller(
+    flavour, enabled, monkeypatch
+):
+    """
+    The shaping runs inside ``_read``'s ``try``. A row of the wrong width is
+    a ``ValueError`` in the unpacking, and it costs the read, counted.
+    """
+    answering(monkeypatch, flavour, [[(200, 0)]])
+
+    assert resolve(flavour().identity_floor()) is None
+    assert LEDGER.failed == 1
+
+
+def test_a_server_that_is_not_a_name_raises_to_the_caller_before_any_query(flavour, enabled):
+    with pytest.raises(ValueError, match="llm_server is not a string"):
+        resolve(flavour().attempts_per_call(llm_server=None))
+    assert LEDGER.attempted == 0
+
+
+def test_a_server_given_as_an_enum_member_reaches_the_shaping_as_its_value(
+    flavour, enabled, monkeypatch
+):
+    answering(monkeypatch, flavour, [[("openrouter", 1, True, None, 1, 9)]])
+
+    read = resolve(flavour().attempts_per_call(llm_server=_Servers.OPENROUTER))
+
+    assert read.by_deadline == {None: {1: 9}}
+    assert read.n_other_server == 0
 
 
 def test_an_empty_candidate_set_raises_to_the_caller_before_any_query(flavour, enabled):

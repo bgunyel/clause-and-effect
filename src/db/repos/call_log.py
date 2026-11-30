@@ -21,10 +21,11 @@ ignore it, which is the common case and the reason the return type is a plain
 The acceptance reads (#429) return their shaped result, or ``None`` when the
 read did not run, and count a failure in the same ledger. That is the ledger
 :meth:`pending_enrichment` already reports to, so a read that fails shows in
-the run's ledger line as a write that did not land. The exception is
-``joint_refusal``, which raises ``ValueError`` on a malformed candidate set
-before any query: that is the caller's bug, raised where it was made, and
-reads are not on a judged call's path.
+the run's ledger line as a write that did not land. The exception is the two
+reads that take a parameter: ``attempts_per_call`` raises ``ValueError`` on an
+``llm_server`` that is not a name, and ``joint_refusal`` on a malformed
+candidate set, both before any query. That is the caller's bug, raised where
+it was made, and reads are not on a judged call's path.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -89,7 +90,7 @@ T = TypeVar("T")
 class AsyncCallLog:
     """
     The judge path's repository. Every method is a coroutine, and none raise
-    except ``joint_refusal`` on a malformed candidate set.
+    except the two parameterised reads on a malformed parameter.
     """
 
     async def record_run(self, run: LlmRun) -> bool:
@@ -164,10 +165,12 @@ class AsyncCallLog:
     # empty bypass count is a clean bill of health, and a read that did not run
     # must not be able to issue one (#7 §7).
 
-    async def attempts_per_call(self, *, llm_server: str) -> reads.AttemptsPerCall | None:
+    async def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
+        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
+        server = reads.canonical_name(llm_server, what="llm_server")
         return await self._read(
             lambda: [reads.attempts_per_call()],
-            lambda rows: reads.shape_attempts_per_call(rows, llm_server=llm_server),
+            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
             what="attempts per call",
         )
 
@@ -182,7 +185,7 @@ class AsyncCallLog:
         )
 
     async def joint_refusal(
-        self, *, candidate_sets: Mapping[str, Iterable[Collection[str]]]
+        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
     ) -> reads.JointRefusal | None:
         """Raises ``ValueError`` on a malformed candidate set, before any query."""
         named = reads.validate_candidate_sets(candidate_sets)
@@ -322,10 +325,12 @@ class SyncCallLog:
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
 
-    def attempts_per_call(self, *, llm_server: str) -> reads.AttemptsPerCall | None:
+    def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
+        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
+        server = reads.canonical_name(llm_server, what="llm_server")
         return self._read(
             lambda: [reads.attempts_per_call()],
-            lambda rows: reads.shape_attempts_per_call(rows, llm_server=llm_server),
+            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
             what="attempts per call",
         )
 
@@ -340,7 +345,7 @@ class SyncCallLog:
         )
 
     def joint_refusal(
-        self, *, candidate_sets: Mapping[str, Iterable[Collection[str]]]
+        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
     ) -> reads.JointRefusal | None:
         """Raises ``ValueError`` on a malformed candidate set, before any query."""
         named = reads.validate_candidate_sets(candidate_sets)
