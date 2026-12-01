@@ -386,9 +386,14 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
     async with call_log_run():
-        await main()
+        with deadline_in_force(None):
+            await main()
 
 
 if __name__ == "__main__":

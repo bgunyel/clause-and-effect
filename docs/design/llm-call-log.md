@@ -6,7 +6,7 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) with the unattributed-case register and its exit-report line, and the deadline declaration (`deadline_in_force`, declared by the two probes whose `wait_for` wraps a stage call) (#435); no seamed run has yet been observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared `None` at the root of all 11 judged entry points and with its bound around each of the 5 `wait_for`s in scope, held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); no seamed run has yet been observed live (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 > | **Not built** | the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
@@ -390,9 +390,15 @@ and `scripts/`.** It derives the stage entry points — the module-level
 functions whose own body calls `stage_call` — rather than listing them, and the
 derivation is non-transitive, so `stage_a_twocall.decompose` and
 `judge.probe_case` are callers, not entry points. Every call to an entry point
-must be a direct argument of a `with_case` call; names are resolved through
-imports and aliases, so `stage_a.decompose` and `stage_a_twocall.decompose` are
-told apart. A third clause — nothing in scope calls `llm_call` or
+must be the coroutine argument of a `with_case` call — the second positional,
+or `coro=`. Names are resolved to their defining module through imports,
+aliases, relative imports, module-level aliases and star imports, and then
+*transitively* through any module that re-exports them, reading every module
+under `src/` and `scripts/` rather than only the rule's scope; so
+`stage_a.decompose` and `stage_a_twocall.decompose` are told apart, and a probe
+that takes `adjudicate` through `judge.py` or `llm_call` through the judge's
+adapter is seen (#435 review round 1). The scope is read from disk, not the git
+index, so a probe not yet staged is governed. A third clause — nothing in scope calls `llm_call` or
 `llm_call_sync` except `src/eval/sufficiency/llm.py` — is the premise under
 which the derivation, which keys on `stage_call`, is exhaustive. The scope
 names the directories the rule governs; it is not an exemption list, and the
@@ -403,7 +409,11 @@ Mutation-checked by unwrapping one site, which turns it red.
 it and the product path never does, so `current_case() is None` there means
 exactly *a case was judged without being named*. The first such call of a
 stage logs a WARNING; the rest are counted in `UNATTRIBUTED`, a register beside
-the contextvar, and the entry-point seam prints its line at exit. It is not a
+the contextvar, and the entry-point seam prints its line at exit. The outer
+deadline has the same backstop beside it, `UNDECLARED_DEADLINES` (*The
+deadline in force on `llm_call`*). `with_case` refuses anything that is not an
+unscheduled coroutine with `TypeError`: a Task copied its context when it was
+created, so a case set afterwards would not reach it. It is not a
 widened `WriteLedger`: the ledger says whether the rows landed, this says
 whether they say what they claim. Keying on stage collapses sites — seven in
 scope call `tag_claims` — which is accepted, because the static test names the site.
@@ -689,11 +699,13 @@ standard library.
   written.*, with *J matched requests have no attempt row.* appended when K is
   below N; when the patch never went on, *Call log seam: the socket patch was
   not installed, so no request was counted and no attempt row written.* in
-  place of zeros — then the unattributed-case register's line, *Call log:
-  every judge call named its case.* or *Call log: N judge calls named no case
-  (A2: 2, C: 1); their rows have a null case_id.* (#435) — then dispose. Each
-  step is guarded, so a failing report costs the report and not the dispose.
-  The register is reset on entry with the run and the ledger.
+  place of zeros — then the two forgotten-context registers' lines (#435):
+  *Call log: every judge call named its case.* or *Call log: N judge calls
+  named no case (A2: 2, C: 1), written with a null case_id.*, and *Call log:
+  every judge call declared its outer deadline.* or *Call log: N judge calls
+  declared no outer deadline (B: 2), written as undeclared.* — then dispose.
+  Each step is guarded, so a failing report costs the report and not the
+  dispose. The registers are reset on entry with the run and the ledger.
 - **An exceptional exit is not finished.** The body's exception, `SystemExit`
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
   reports and disposes, and is re-raised. So an entry point calls `sys.exit`
@@ -940,13 +952,42 @@ as the call begins, onto the call's context, and the row builder writes its two
 fields. A declaration that is not a positive finite number raises `ValueError`
 at the declaration — NaN and infinity too, beyond #385's ≤ 0, because *no
 bound* is spelled `None` and a second spelling of it would be a state the two
-columns cannot hold. `probe_a2_panel.run_cell` and
-`probe_reasoning_channel.run_cell` declare `CALL_TIMEOUT_SECONDS` around their
-`wait_for`, which are the two outer deadlines that wrap a stage call. Three
-other probes impose a `wait_for` — `probe_three_shape_pool`, `probe_header_ab`
-and `probe_wire_params` — around a bare `ainvoke` that no `llm_call()`
-wraps; they write no call row, so a declaration there would have nothing to
-reach, and none was added. Nothing adds a deadline that was not there.
+columns cannot hold. A `bool` and anything that is not a real number are
+refused the same way, so `True` is not recorded as a one-second bound.
+
+**Where each declaration is entered (#435 review round 1).** Review found that
+with only the two `wait_for` probes declaring, every other judged run —
+`judge.py` and the eight case-iterating probes that impose no deadline — wrote
+*undeclared*, which `reads.attempts_per_call` counts as `n_undeclared_deadline`
+and the pin read's `deadline_uniform` refuses: no such run was admissible to a
+pin read, and *undeclared* could not mean *forgotten*, so nothing could report
+a forgotten declaration. So:
+
+- **`None` at the root.** All eleven judged entry points enter
+  `deadline_in_force(None)` in `_run`, inside `call_log_run`, around `main()`.
+  That is a true statement — none of them imposes a deadline above `main()` —
+  and not an added deadline.
+- **A bound around the deadline that imposes it.** `probe_a2_panel.run_cell`
+  and `probe_reasoning_channel.run_cell` declare `CALL_TIMEOUT_SECONDS` around
+  their `wait_for`, overriding the root's `None` for the calls inside. The
+  three wire probes — `probe_three_shape_pool`, `probe_header_ab` and
+  `probe_wire_params` — declare theirs too, although their `wait_for` wraps a
+  bare `ainvoke` that writes no call row: the declaration is true and costs
+  nothing, and the rule that holds it then needs no reachability question.
+- **Never `None` below the root.** A `None` declared per site, in a reusable
+  function such as `judge.probe_case`, would overwrite the bound of any caller
+  that wrapped it in a `wait_for` — which is why the root, and not each site,
+  is where it goes.
+
+`tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
+net: every outer deadline in scope sits inside a declaration of the same bound
+expression, and every declared bound has such a deadline inside it; every path
+from a root to a stage site crosses a declaration; and `None` is declared only
+in a function nothing in the tree calls. At run time `stage_call` warns on the
+first undeclared judge call of each stage and counts the rest in
+`UNDECLARED_DEADLINES`, whose line the seam prints after the case register's.
+With every judged root declaring, an undeclared row means a declaration was
+forgotten, and the run says so. Nothing adds a deadline that was not there.
 
 ---
 
@@ -2170,9 +2211,12 @@ match, and no number was spent.
 - **`seam_matched` and `request_timeouts` are the call's tally since #432**, so
   a row with `seam_matched = 0` beside attempt children means the socket wrote
   attempts its call's tally did not see — a defect, not the old constant. The
-  deadline columns are the caller's declaration since #435; a judged run whose
-  entry point imposes no `wait_for` writes *undeclared*, which is true and
-  which the reads exclude.
+  deadline columns are the caller's declaration since #435; every judged
+  entry point declares at its root, so a judged row reads *undeclared* only
+  when a declaration was forgotten, which `UNDECLARED_DEADLINES` reports. A
+  product-path row (`stage='generate'`) still reads *undeclared*: nothing on
+  that path imposes or declares a deadline, and the registers, which only
+  `stage_call` feeds, do not count it.
 - **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
   `enriched_at` and writes no `enrichment_outcome`, so the invariant in
   §*The enrichment sweep* holds of no statement built today; the sweep step adds
@@ -2277,10 +2321,11 @@ test — the wrapper, the contextvar, the socket's sync branch and the row build
 real, the two writers lists — by `tests/test_db_capture.py`'s wrapper tests,
 every one of which runs against both `llm_call()` and `llm_call_sync()`, and
 by `tests/test_generator.py`; none against live OpenRouter. Case attribution,
-the unattributed-case register and the deadline declaration were checked
-against the code at the commit that added them (#435), by
+the two forgotten-context registers and the deadline declaration were
+checked against the code at the commit that added them (#435), by
 `tests/test_case_attribution.py` over the wrapper with a list for a writer and
-by its static scan of `src/eval/` and `scripts/`, by `tests/test_db_socket.py`'s
+by its static scan of `src/eval/` and `scripts/` (six clauses, names followed
+through re-exports across all of `src/` and `scripts/`), by `tests/test_db_socket.py`'s
 eight-call concurrency wire test, and by `tests/test_call_log_run.py`'s report
 lines; each test was mutation-checked on the pull request, and none was run
 against live OpenRouter. Every statement about the enrichment sweep is still a

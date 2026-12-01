@@ -1,6 +1,7 @@
 """
 Case attribution and the deadline in force (#435): ``with_case``,
-``deadline_in_force`` and the unattributed-case register.
+``deadline_in_force``, the two forgotten-context registers, and the static net
+that holds both at every call site in scope.
 
 **Observed at the call row.** Each test drives :func:`src.llm.call.llm_call`
 (or the judge's :func:`~src.eval.sufficiency.llm.stage_call` over it) with a
@@ -141,6 +142,23 @@ def test_with_case_re_raises_and_still_clears(rows):
     assert asyncio.run(main()) is None
 
 
+def test_with_case_refuses_a_task_that_already_copied_its_context(rows):
+    """
+    A Task snapshots the context when it is created, so a case set by
+    ``with_case`` afterwards would not reach it and its row would read null
+    under a wrap that looks right (#458). Refused at the wrap instead.
+    """
+    async def main():
+        task = asyncio.ensure_future(_one("early"))
+        with pytest.raises(TypeError):
+            await with_case("gdpr_art5_case1", task)
+        await task
+
+    asyncio.run(main())
+
+    assert [r.case_id for r in rows] == [None]
+
+
 # --------------------------------------------------------------------------
 # deadline_in_force
 # --------------------------------------------------------------------------
@@ -176,13 +194,15 @@ def test_a_declared_bound_reaches_the_row_as_that_bound(rows, flavour):
     assert (rows[0].outer_deadline_declared, rows[0].outer_deadline_seconds) == (True, 90.0)
 
 
-@pytest.mark.parametrize("seconds", [0, -1, -0.5, float("nan"), float("inf")])
+@pytest.mark.parametrize("seconds", [0, -1, -0.5, float("nan"), float("inf"), True, False, "90"])
 def test_a_bound_that_is_not_a_positive_finite_number_raises_before_any_call(rows, seconds):
     """
     #385: a declaration of 0 or less raises at the declaration, so the bug is
     found on the first run and before a model call is paid for. NaN and
     infinity too: *no bound* is spelled ``None``, and a second spelling of it
-    would be a fourth state the three-state columns cannot hold.
+    would be a fourth state the three-state columns cannot hold. A ``bool``,
+    which Python counts as a number, and a string are refused as ``ValueError``
+    too, so a bound is either recorded as what it says or refused (#458).
     """
     invoked = []
 
@@ -244,24 +264,33 @@ def test_gathered_calls_inherit_the_declaration_they_were_gathered_under(rows):
 
 
 # --------------------------------------------------------------------------
-# The unattributed-case register
+# The two forgotten-context registers
 # --------------------------------------------------------------------------
 
 
 @pytest.fixture
 def judged(rows):
-    """``stage_call`` over the same fake, with the register fresh before and after."""
-    from src.db.capture.context import reset_unattributed
+    """
+    ``stage_call`` over the same fake, with the registers fresh before and
+    after. Declared ``None`` unless the test says otherwise, as every judged
+    entry point is at its root.
+    """
+    from src.db.capture.context import reset_forgotten
     from src.eval.sufficiency.llm import stage_call
 
-    reset_unattributed()
+    reset_forgotten()
 
-    async def call(stage: str, case_id: str | None = None):
+    async def call(stage: str, case_id: str | None = None, declared: bool = True):
         coro = stage_call(_Runnable(), "p", model_params=MODEL_PARAMS, stage=stage)
-        return await (with_case(case_id, coro) if case_id is not None else coro)
+        if case_id is not None:
+            coro = with_case(case_id, coro)
+        if not declared:
+            return await coro
+        with deadline_in_force(None):
+            return await coro
 
     yield call
-    reset_unattributed()
+    reset_forgotten()
 
 
 def judge_records(caplog):
@@ -272,7 +301,7 @@ def judge_records(caplog):
 
 
 def test_an_unattributed_stage_call_warns_once_per_stage_and_counts_the_rest(judged, caplog):
-    from src.db.capture.context import UNATTRIBUTED
+    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     async def main():
         for stage in ("A2", "A2", "B", "A2"):
@@ -290,52 +319,95 @@ def test_an_unattributed_stage_call_warns_once_per_stage_and_counts_the_rest(jud
                     "unattributed B calls are counted, not logged."),
     ]
     assert UNATTRIBUTED.by_stage() == {"A2": 3, "B": 1}
+    assert UNDECLARED_DEADLINES.by_stage() == {}
 
 
-def test_a_case_wrapped_stage_call_is_neither_warned_nor_counted(judged, rows, caplog):
-    from src.db.capture.context import UNATTRIBUTED
+def test_an_undeclared_stage_call_warns_once_per_stage_and_counts_the_rest(judged, caplog):
+    """
+    The deadline's backstop (#435 review round 1): every judged entry point
+    declares at its root, so an undeclared judge call is a forgotten
+    declaration, and the run says so.
+    """
+    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
+
+    async def main():
+        for stage in ("C", "A2", "C"):
+            await judged(stage, "gdpr_art5_case1", declared=False)
+
+    with caplog.at_level(logging.INFO, logger="src.eval.sufficiency.llm"):
+        asyncio.run(main())
+
+    assert judge_records(caplog) == [
+        ("WARNING", "stage C: a judge call was made under no declared outer "
+                    "deadline; enter deadline_in_force(None) at the entry point, "
+                    "or deadline_in_force(seconds) around the wait_for that "
+                    "imposes one. Further undeclared C calls are counted, not logged."),
+        ("WARNING", "stage A2: a judge call was made under no declared outer "
+                    "deadline; enter deadline_in_force(None) at the entry point, "
+                    "or deadline_in_force(seconds) around the wait_for that "
+                    "imposes one. Further undeclared A2 calls are counted, not logged."),
+    ]
+    assert UNDECLARED_DEADLINES.by_stage() == {"C": 2, "A2": 1}
+    assert UNATTRIBUTED.by_stage() == {}
+
+
+def test_a_case_wrapped_declared_stage_call_is_neither_warned_nor_counted(judged, rows, caplog):
+    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     async def main():
         await judged("A2", "gdpr_art5_case1")
-        await judged("C", "synthetic:a2_examples_1")
+        with deadline_in_force(90):
+            await judged("C", "synthetic:a2_examples_1", declared=False)
 
     with caplog.at_level(logging.INFO, logger="src.eval.sufficiency.llm"):
         asyncio.run(main())
 
     assert judge_records(caplog) == []
     assert UNATTRIBUTED.by_stage() == {}
+    assert UNDECLARED_DEADLINES.by_stage() == {}
     assert [r.case_id for r in rows] == ["gdpr_art5_case1", "synthetic:a2_examples_1"]
 
 
 def test_the_product_path_is_never_counted(judged):
     """``llm_call_sync`` does not pass through the judge's adapter, so it cannot be seen."""
-    from src.db.capture.context import UNATTRIBUTED
+    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     _call("sync")
     _call("async")
 
     assert UNATTRIBUTED.by_stage() == {}
+    assert UNDECLARED_DEADLINES.by_stage() == {}
 
 
-@pytest.mark.parametrize("counts, line", [
-    ({}, "Call log: every judge call named its case."),
-    ({"A2": 3, "B": 1},
-     "Call log: 4 judge calls named no case (A2: 3, B: 1); their rows have a null case_id."),
+@pytest.mark.parametrize("register, counts, line", [
+    ("UNATTRIBUTED", {}, "Call log: every judge call named its case."),
+    ("UNATTRIBUTED", {"A2": 3, "B": 1},
+     "Call log: 4 judge calls named no case (A2: 3, B: 1), written with a null case_id."),
+    ("UNATTRIBUTED", {"C": 1},
+     "Call log: 1 judge call named no case (C: 1), written with a null case_id."),
+    ("UNDECLARED_DEADLINES", {}, "Call log: every judge call declared its outer deadline."),
+    ("UNDECLARED_DEADLINES", {"B": 2, "A1": 1},
+     "Call log: 3 judge calls declared no outer deadline (A1: 1, B: 2), "
+     "written as undeclared."),
+    ("UNDECLARED_DEADLINES", {"A2": 1},
+     "Call log: 1 judge call declared no outer deadline (A2: 1), written as undeclared."),
 ])
-def test_the_register_s_report_line(counts, line):
-    from src.db.capture.context import UNATTRIBUTED, reset_unattributed
+def test_the_registers_report_lines(register, counts, line):
+    from src.db.capture import context
+    from src.db.capture.context import reset_forgotten
 
-    reset_unattributed()
+    reset_forgotten()
     for stage, n in counts.items():
         for _ in range(n):
-            UNATTRIBUTED.record(stage)
+            getattr(context, register).record(stage)
 
-    assert UNATTRIBUTED.report() == line
-    reset_unattributed()
+    assert getattr(context, register).report() == line
+    reset_forgotten()
 
 
 # --------------------------------------------------------------------------
-# The static net: every stage call site in scope is case-wrapped (#21)
+# The static net: every stage call site in scope is case-wrapped (#21), and
+# every model call in scope runs under a declared outer deadline (#385)
 # --------------------------------------------------------------------------
 #
 # Two phases, one scope.
@@ -350,41 +422,98 @@ def test_the_register_s_report_line(counts, line):
 # caught by clause 2, and the wrap there is where case identity, unpacked away
 # from the stages for blinding, is re-attached for the log.
 #
-# **Clause 2**: a call to an entry point may appear only as a direct argument
-# of a call to `with_case`. An argument, not a block body, so it is one
-# structural property. `decompose` names two functions (`stage_a` and
-# `stage_a_twocall`); names are resolved to their defining module, so the two
-# are told apart, and both are stage calls either way.
+# **Clause 2**: a call to an entry point may appear only as the coroutine
+# argument of a call to `with_case` — its second positional argument, or
+# `coro=`. An argument, not a block body, so it is one structural property.
+# `decompose` names two functions (`stage_a` and `stage_a_twocall`); names are
+# resolved to their defining module, so the two are told apart, and both are
+# stage calls either way.
 #
 # **Clause 3**: nothing in scope calls `llm_call` or `llm_call_sync` except
 # `src/eval/sufficiency/llm.py`. This is **not a second net; it is the premise
 # under which phase 1 is exhaustive**, because phase 1 keys on the one name
 # `stage_call`. Delete it and the derivation silently narrows.
 #
+# **The deadline clauses (#435 review round 1).** The declaration has two
+# shapes and is checked as two properties:
+#
+# - **Clause 4, pairing.** Every outer deadline in scope — `asyncio.wait_for`,
+#   `asyncio.timeout`, anyio's `fail_after` / `move_on_after` — sits lexically
+#   inside a `with deadline_in_force(X)` in its own function whose argument is
+#   the *same expression* as the deadline's bound, innermost declaration first;
+#   and every declaration of a bound pairs with such a deadline, so a bound
+#   nothing imposes cannot be declared. The `*_at` forms take an absolute time
+#   that no expression comparison can pair, and are refused outright. Every
+#   deadline, not only those that reach a stage: a reachability question here
+#   would be one more derivation to be wrong, and a declaration around a call
+#   that writes no row is true and costs nothing.
+# - **Clause 5, coverage.** Every path from a root to a stage site crosses a
+#   declaration. A module-level function *reaches undeclared* when its own body
+#   uses an entry point, or a function that reaches undeclared, outside any
+#   declaration; a *root* use — at module level, in a class, a nested function
+#   or a lambda — of either is a violation. So a judged entry point that
+#   imposes no deadline declares `None` once at its root, which is a true
+#   statement and not an added deadline, and *undeclared* is left meaning only
+#   *forgotten*. A library function with no caller (`stage_a_twocall.decompose`)
+#   reaches undeclared and is no violation until something calls it.
+# - **Clause 6, `None` only at a root.** A `deadline_in_force(None)` in a
+#   function some other function uses would overwrite the bound of any caller
+#   that wraps it in a `wait_for`, so `None` is declared only where nothing in
+#   the tree calls from above.
+#
+# A declaration in a nested function, a lambda or a class does not count for
+# the function around it, and a use there is a root: a refusal, not a
+# permission, when the nesting is benign. `ExitStack.enter_context` is not read
+# as a declaration, for the same reason.
+#
 # **The scope is `src/eval/` and `scripts/`**, and a scope is not an exemption
 # list: it names the directories the rule governs. Most stage calls in the tree
 # are unit tests calling stages against fakes, which would be testing the
-# boundary rather than the stage if forced to wrap.
+# boundary rather than the stage if forced to wrap. It is read from disk, not
+# from the git index, so a probe not yet staged is governed too (#458).
 #
-# Names are resolved through imports, aliases included (`import ... as`), and
-# a binding is taken from anywhere in the file, deferred imports included; two
-# different bindings of one name in one file would be conflated, which no file
-# in scope does.
+# **Names are resolved to their defining module, transitively** (#435 review
+# round 1). Within a file: imports, aliases (`import ... as`), relative imports
+# (from a package `__init__` too), a module-level `x = y` alias, and a binding
+# from anywhere in the file, deferred imports included; two different bindings
+# of one name in one file would be conflated, which no file in scope does.
+# Across files: a name that lands on a module which itself binds it to an
+# import (`from src.eval.sufficiency.judge import adjudicate`), or which has it
+# through a star import, is followed to where it is defined, with cycle
+# protection. The resolution reads every module under `src/` and `scripts/`, a
+# wider set than the rule's scope, because a re-export can sit anywhere the
+# scope imports from. What it cannot follow is a name computed at run time —
+# `getattr(module, "tag_claims")` — and the runtime registers are what count
+# those.
 
 import ast  # noqa: E402 — the section's own imports, kept with it
-import subprocess  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 STAGE_CALL = "src.eval.sufficiency.llm.stage_call"
 WITH_CASE = "src.db.capture.context.with_case"
+DEADLINE = "src.db.capture.context.deadline_in_force"
 WRAPPERS = {"src.llm.call.llm_call", "src.llm.call.llm_call_sync"}
 JUDGE_ADAPTER = "src/eval/sufficiency/llm.py"
+GOVERNED = ("src/eval/", "scripts/")
+# An outer deadline, and where its bound is: (keyword, position).
+TIMEOUTS = {
+    "asyncio.wait_for": ("timeout", 1),
+    "asyncio.timeout": ("delay", 0),
+    "anyio.fail_after": ("delay", 0),
+    "anyio.move_on_after": ("delay", 0),
+}
+UNPAIRABLE = {"asyncio.timeout_at", "anyio.fail_at", "anyio.move_on_at"}
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _module_of(path: str) -> str:
+def _module_of(path: str) -> tuple[str, bool]:
+    """The dotted module a path defines, and whether it is a package's ``__init__``."""
     dotted = path[: -len(".py")].replace("/", ".")
-    return dotted[: -len(".__init__")] if dotted.endswith(".__init__") else dotted
+    if dotted.endswith(".__init__"):
+        return dotted[: -len(".__init__")], True
+    return dotted, False
 
 
 class _Source:
@@ -392,20 +521,30 @@ class _Source:
 
     def __init__(self, path: str, text: str):
         self.path = path
-        self.module = _module_of(path)
+        self.module, self.is_package = _module_of(path)
         self.tree = ast.parse(text)
+        self.pool: _Pool | None = None
         self.parent = {
             child: node for node in ast.walk(self.tree) for child in ast.iter_child_nodes(node)
         }
         self.names: dict[str, str] = {}
+        self.stars: list[str] = []
         for node in ast.walk(self.tree):
             if isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 if node.level:
-                    package = self.module.split(".")[: -node.level]
+                    # A package's `__init__` is its own package: `from . import x`
+                    # there means the package itself, one level less to strip.
+                    package = self.module.split(".")
+                    if not self.is_package:
+                        package = package[:-1]
+                    package = package[: len(package) - (node.level - 1)]
                     base = ".".join([*package, base] if base else package)
                 for alias in node.names:
-                    self.names[alias.asname or alias.name] = f"{base}.{alias.name}"
+                    if alias.name == "*":
+                        self.stars.append(base)
+                    else:
+                        self.names[alias.asname or alias.name] = f"{base}.{alias.name}"
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.asname:
@@ -414,21 +553,120 @@ class _Source:
                         head = alias.name.split(".")[0]
                         self.names[head] = head
         for node in self.tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
                 self.names[node.name] = f"{self.module}.{node.name}"
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and (target := self._local(node.value)) is not None
+            ):
+                self.names[node.targets[0].id] = target
 
-    def qualify(self, expr: ast.expr) -> str | None:
-        """The dotted name an expression refers to, if it is a resolvable name."""
+    def _local(self, expr: ast.expr) -> str | None:
+        """The dotted name an expression spells through this file's bindings alone."""
         attrs = []
         while isinstance(expr, ast.Attribute):
             attrs.append(expr.attr)
             expr = expr.value
-        if not isinstance(expr, ast.Name) or expr.id not in self.names:
+        if not isinstance(expr, ast.Name):
             return None
-        return ".".join([self.names[expr.id], *reversed(attrs)])
+        if expr.id in self.names:
+            head = self.names[expr.id]
+        elif self.pool is not None and (star := self.pool.star_source(self.stars, expr.id)):
+            head = f"{star}.{expr.id}"
+        else:
+            return None
+        return ".".join([head, *reversed(attrs)])
+
+    def qualify(self, expr: ast.expr) -> str | None:
+        """Where an expression's name is defined, followed through re-exports."""
+        local = self._local(expr)
+        if local is None or self.pool is None:
+            return local
+        return self.pool.canonical(local)
 
     def calls(self, node: ast.AST = None):
         return [n for n in ast.walk(node or self.tree) if isinstance(n, ast.Call)]
+
+    def functions(self) -> dict[str, ast.AST]:
+        """The module-level functions, by qualified name."""
+        return {
+            f"{self.module}.{node.name}": node
+            for node in self.tree.body if isinstance(node, _FUNCTIONS)
+        }
+
+    def scope_of(self, node: ast.AST) -> ast.AST | None:
+        """The innermost function, lambda or class around a node; ``None`` at module level."""
+        node = self.parent.get(node)
+        while node is not None and not isinstance(node, _SCOPES):
+            node = self.parent.get(node)
+        return node
+
+    def declarations_around(self, node: ast.AST) -> list[ast.Call]:
+        """The ``deadline_in_force(...)`` calls whose block holds a node, innermost first, in its own scope."""
+        found, current = [], node
+        while (parent := self.parent.get(current)) is not None and not isinstance(parent, _SCOPES):
+            if isinstance(parent, (ast.With, ast.AsyncWith)) and current in parent.body:
+                found.extend(
+                    item.context_expr for item in reversed(parent.items)
+                    if isinstance(item.context_expr, ast.Call)
+                    and self.qualify(item.context_expr.func) == DEADLINE
+                )
+            current = parent
+        return found
+
+    def uses(self, targets: set[str]):
+        """Every name or dotted name that resolves into ``targets``, outermost spelling only."""
+        for node in ast.walk(self.tree):
+            if not isinstance(node, (ast.Name, ast.Attribute)) or self.qualify(node) not in targets:
+                continue
+            parent = self.parent.get(node)
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                continue  # the inner part of a longer dotted name
+            yield node
+
+    @property
+    def governed(self) -> bool:
+        return self.path.startswith(GOVERNED)
+
+
+class _Pool:
+    """Every parsed module, by name, for following a name through re-exports."""
+
+    def __init__(self, sources: list[_Source]):
+        self.by_module = {s.module: s for s in sources}
+
+    def binds(self, module: str, name: str, seen: frozenset = frozenset()) -> bool:
+        source = self.by_module.get(module)
+        if source is None or module in seen:
+            return False
+        return name in source.names or any(
+            self.binds(star, name, seen | {module}) for star in source.stars
+        )
+
+    def star_source(self, stars: list[str], name: str) -> str | None:
+        return next((star for star in stars if self.binds(star, name)), None)
+
+    def canonical(self, dotted: str) -> str:
+        seen = set()
+        while dotted not in seen:
+            seen.add(dotted)
+            parts = dotted.split(".")
+            for i in range(len(parts) - 1, 0, -1):
+                module = ".".join(parts[:i])
+                if module in self.by_module:
+                    break
+            else:
+                return dotted
+            source, head, rest = self.by_module[module], parts[i], parts[i + 1:]
+            target = source.names.get(head)
+            if target is None and (star := self.star_source(source.stars, head)):
+                target = f"{star}.{head}"
+            if target is None or target == f"{module}.{head}":
+                return dotted
+            dotted = ".".join([target, *rest])
+        return dotted
 
 
 def _own_calls(function: ast.AST):
@@ -436,7 +674,7 @@ def _own_calls(function: ast.AST):
     stack, found = list(ast.iter_child_nodes(function)), []
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+        if isinstance(node, _SCOPES):
             continue
         if isinstance(node, ast.Call):
             found.append(node)
@@ -445,29 +683,30 @@ def _own_calls(function: ast.AST):
 
 
 def _sources(texts: dict[str, str]) -> list[_Source]:
-    return [_Source(path, text) for path, text in sorted(texts.items())]
+    sources = [_Source(path, text) for path, text in sorted(texts.items())]
+    pool = _Pool(sources)
+    for s in sources:
+        s.pool = pool
+    return sources
+
+
+def _governed(sources: list[_Source]) -> list[_Source]:
+    return [s for s in sources if s.governed]
 
 
 def _entry_points(sources: list[_Source]) -> set[str]:
-    """Phase 1: module-level functions whose own body calls ``stage_call``."""
+    """Phase 1: module-level functions whose own body calls ``stage_call``, anywhere read."""
     return {
-        f"{s.module}.{node.name}"
+        name
         for s in sources
-        for node in s.tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(s.qualify(c.func) == STAGE_CALL for c in _own_calls(node))
+        for name, node in s.functions().items()
+        if any(s.qualify(c.func) == STAGE_CALL for c in _own_calls(node))
     }
 
 
 def _unnameable_stage_calls(sources: list[_Source]) -> list[str]:
     """``stage_call`` sites phase 1 cannot name: outside any module-level function's own body."""
-    named = {
-        id(c)
-        for s in sources
-        for node in s.tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for c in _own_calls(node)
-    }
+    named = {id(c) for s in sources for node in s.functions().values() for c in _own_calls(node)}
     return [
         f"{s.path}:{c.lineno}"
         for s in sources for c in s.calls()
@@ -476,16 +715,22 @@ def _unnameable_stage_calls(sources: list[_Source]) -> list[str]:
 
 
 def _sites(sources: list[_Source], entries: set[str]):
-    """Every call to an entry point, with whether ``with_case`` wraps it."""
-    for s in sources:
+    """Every call to an entry point in scope, with whether ``with_case`` wraps it."""
+    for s in _governed(sources):
         for call in s.calls():
             if s.qualify(call.func) not in entries:
                 continue
             parent = s.parent.get(call)
+            slot = call
+            if isinstance(parent, ast.keyword):
+                slot, parent = parent, s.parent.get(parent)
             wrapped = (
                 isinstance(parent, ast.Call)
                 and s.qualify(parent.func) == WITH_CASE
-                and call in parent.args
+                and (
+                    (len(parent.args) >= 2 and parent.args[1] is slot)
+                    or (isinstance(slot, ast.keyword) and slot.arg == "coro")
+                )
             )
             yield f"{s.path}:{call.lineno}", wrapped
 
@@ -493,13 +738,9 @@ def _sites(sources: list[_Source], entries: set[str]):
 def _references(sources: list[_Source], entries: set[str]) -> list[str]:
     """An entry point named other than as the callee of a call, which clause 2 cannot see."""
     found = []
-    for s in sources:
-        for node in ast.walk(s.tree):
-            if not isinstance(node, (ast.Name, ast.Attribute)) or s.qualify(node) not in entries:
-                continue
+    for s in _governed(sources):
+        for node in s.uses(entries):
             parent = s.parent.get(node)
-            if isinstance(parent, ast.Attribute):
-                continue  # the inner part of a longer dotted name
             if isinstance(parent, ast.Call) and parent.func is node:
                 continue
             found.append(f"{s.path}:{node.lineno}")
@@ -510,17 +751,118 @@ def _wrapper_callers(sources: list[_Source]) -> list[str]:
     """Clause 3: calls to ``llm_call``/``llm_call_sync`` outside the judge's adapter."""
     return [
         f"{s.path}:{c.lineno}"
-        for s in sources if s.path != JUDGE_ADAPTER
+        for s in _governed(sources) if s.path != JUDGE_ADAPTER
         for c in s.calls() if s.qualify(c.func) in WRAPPERS
     ]
 
 
-def _in_scope() -> dict[str, str]:
-    listed = subprocess.run(
-        ["git", "ls-files", "--", "src/eval", "scripts"],
-        cwd=REPO, capture_output=True, text=True, check=True,
-    ).stdout.split()
-    return {p: (REPO / p).read_text() for p in listed if p.endswith(".py")}
+def _declared_bound(declaration: ast.Call) -> ast.expr:
+    if declaration.args:
+        return declaration.args[0]
+    return next((k.value for k in declaration.keywords if k.arg == "seconds"), ast.Constant(None))
+
+
+def _deadline_bound(call: ast.Call, keyword: str, position: int) -> ast.expr:
+    if len(call.args) > position:
+        return call.args[position]
+    return next((k.value for k in call.keywords if k.arg == keyword), ast.Constant(None))
+
+
+def _same(a: ast.expr, b: ast.expr) -> bool:
+    return ast.dump(a) == ast.dump(b)
+
+
+def _unpaired(sources: list[_Source]) -> list[str]:
+    """
+    Clause 4: an outer deadline not inside a declaration of its own bound, or a
+    declared bound with no such deadline inside it.
+    """
+    found, paired = [], set()
+    for s in _governed(sources):
+        for call in s.calls():
+            name = s.qualify(call.func)
+            if name in UNPAIRABLE:
+                found.append(f"{s.path}:{call.lineno}: {name} cannot be paired")
+                continue
+            if name not in TIMEOUTS:
+                continue
+            around = s.declarations_around(call)
+            if around and _same(_declared_bound(around[0]), _deadline_bound(call, *TIMEOUTS[name])):
+                paired.add(id(around[0]))
+            else:
+                found.append(f"{s.path}:{call.lineno}: {name} under no declaration of its bound")
+        for call in s.calls():
+            if (
+                s.qualify(call.func) == DEADLINE
+                and not _same(_declared_bound(call), ast.Constant(None))
+                and id(call) not in paired
+            ):
+                found.append(f"{s.path}:{call.lineno}: a bound declared around no deadline")
+    return found
+
+
+def _reaching_undeclared(sources: list[_Source], entries: set[str]) -> set[str]:
+    """The module-level functions with a path to a stage site that crosses no declaration."""
+    reaching: set[str] = set()
+    while True:
+        targets = entries | reaching
+        grown = set()
+        for s in sources:
+            by_node = {id(node): name for name, node in s.functions().items()}
+            for use in s.uses(targets):
+                name = by_node.get(id(s.scope_of(use)))
+                if name is not None and name not in reaching and not s.declarations_around(use):
+                    grown.add(name)
+        if not grown:
+            return reaching
+        reaching |= grown
+
+
+def _undeclared_roots(sources: list[_Source], entries: set[str]) -> list[str]:
+    """Clause 5: a root use of a stage, or of a function reaching one, under no declaration."""
+    targets = entries | _reaching_undeclared(sources, entries)
+    found = []
+    for s in _governed(sources):
+        module_level = set(map(id, s.functions().values()))
+        for use in s.uses(targets):
+            scope = s.scope_of(use)
+            if (scope is None or id(scope) not in module_level) and not s.declarations_around(use):
+                found.append(f"{s.path}:{use.lineno}: {s.qualify(use)}")
+    return found
+
+
+def _none_below_a_root(sources: list[_Source]) -> list[str]:
+    """Clause 6: ``deadline_in_force(None)`` in a function that something else calls or names."""
+    functions = {name for s in sources for name in s.functions()}
+    used_from_a_function = {
+        s.qualify(use)
+        for s in sources
+        for use in s.uses(functions)
+        if s.scope_of(use) is not None
+    }
+    found = []
+    for s in _governed(sources):
+        module_level = {id(node): name for name, node in s.functions().items()}
+        for call in s.calls():
+            if s.qualify(call.func) != DEADLINE or not _same(_declared_bound(call), ast.Constant(None)):
+                continue
+            scope = s.scope_of(call)
+            if scope is None:
+                continue
+            name = module_level.get(id(scope))
+            if name is None or name in used_from_a_function:
+                found.append(f"{s.path}:{call.lineno}")
+    return found
+
+
+def _on_disk() -> dict[str, str]:
+    """Every module the resolver reads: all of ``src/`` and ``scripts/``, staged or not."""
+    return {
+        p.relative_to(REPO).as_posix(): p.read_text()
+        for root in ("src", "scripts")
+        for p in sorted((REPO / root).rglob("*.py"))
+        if "__pycache__" not in p.parts
+    }
 
 
 # ---- the matcher, on literal sources --------------------------------------
@@ -531,6 +873,14 @@ _STAGE = (
     "    return await stage_call(None, q, model_params=p, stage='A2')\n"
     "async def helper(q):\n"
     "    return q\n"
+)
+_STAGE_PATH = "src/eval/sufficiency/stage_x.py"
+# A module that re-exports the stage, as `judge.py` and `stage_a_twocall.py` do.
+_REEXPORT = (
+    "from src.eval.sufficiency.stage_x import tag_claims\n"
+    "from src.db.capture.context import with_case\n"
+    "async def aggregate(q):\n"
+    "    return await with_case('c', tag_claims(q, 'a', {}))\n"
 )
 
 
@@ -565,30 +915,308 @@ _STAGE = (
      "async def main():\n"
      "    await with_case('c', helper(tag_claims('q', 'a', {})))\n",
      [("scripts/probe.py:4", False)]),
+    # The stage call in the case-id slot is not wrapped (#458).
+    ("from src.eval.sufficiency.stage_x import tag_claims\n"
+     "from src.db.capture.context import with_case\n"
+     "async def main(other):\n"
+     "    await with_case(tag_claims('q', 'a', {}), other)\n",
+     [("scripts/probe.py:4", False)]),
+    ("from src.eval.sufficiency.stage_x import tag_claims\n"
+     "from src.db.capture.context import with_case\n"
+     "async def main():\n"
+     "    await with_case('c', coro=tag_claims('q', 'a', {}))\n",
+     [("scripts/probe.py:4", True)]),
+    # Through a re-export (M2, M3 of round 1): followed to the definition.
+    ("from src.eval.sufficiency.reexport import tag_claims\n"
+     "async def main():\n"
+     "    await tag_claims('q', 'a', {})\n",
+     [("scripts/probe.py:3", False)]),
+    ("from src.eval.sufficiency import reexport\n"
+     "async def main():\n"
+     "    await reexport.tag_claims('q', 'a', {})\n",
+     [("scripts/probe.py:3", False)]),
+    ("import src.eval.sufficiency.reexport as r\n"
+     "async def main():\n"
+     "    await r.tag_claims('q', 'a', {})\n",
+     [("scripts/probe.py:3", False)]),
+    # A module-level alias, and a star import.
+    ("from src.eval.sufficiency import stage_x\n"
+     "tc = stage_x.tag_claims\n"
+     "async def main():\n"
+     "    await tc('q', 'a', {})\n",
+     [("scripts/probe.py:4", False)]),
+    ("from src.eval.sufficiency.reexport import *\n"
+     "async def main():\n"
+     "    await tag_claims('q', 'a', {})\n",
+     [("scripts/probe.py:3", False)]),
 ])
 def test_the_matcher_resolves_names_and_wants_a_direct_argument(probe, expected):
     """
-    An alias, a module attribute and an aliased ``with_case`` resolve; a block
-    around the call, or a wrap one call removed, does not count as wrapped.
+    An alias, a module attribute, an aliased ``with_case``, a re-export, a
+    module-level alias and a star import resolve; a block around the call, a
+    wrap one call removed, or the call in the case-id slot does not count as
+    wrapped.
     """
-    sources = _sources({"src/eval/sufficiency/stage_x.py": _STAGE, "scripts/probe.py": probe})
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "src/eval/sufficiency/reexport.py": _REEXPORT,
+        "scripts/probe.py": probe,
+    })
 
     entries = _entry_points(sources)
 
     assert entries == {"src.eval.sufficiency.stage_x.tag_claims"}
-    assert list(_sites(sources, entries)) == expected
+    assert [s for s in _sites(sources, entries) if s[0].startswith("scripts/")] == expected
 
 
-def test_the_matcher_finds_a_stage_function_used_by_reference():
-    probe = (
-        "from src.eval.sufficiency.stage_x import tag_claims\n"
-        "async def main():\n"
-        "    fn = tag_claims\n"
-        "    await fn('q', 'a', {})\n"
-    )
-    sources = _sources({"src/eval/sufficiency/stage_x.py": _STAGE, "scripts/probe.py": probe})
+@pytest.mark.parametrize("probe", [
+    "from src.eval.sufficiency.stage_x import tag_claims\n"
+    "async def main():\n"
+    "    fn = tag_claims\n",
+    # M5 of round 1: by reference, through a re-export.
+    "from src.eval.sufficiency.reexport import tag_claims\n"
+    "async def main():\n"
+    "    fn = tag_claims\n",
+])
+def test_the_matcher_finds_a_stage_function_used_by_reference(probe):
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "src/eval/sufficiency/reexport.py": _REEXPORT,
+        "scripts/probe.py": probe,
+    })
 
     assert _references(sources, _entry_points(sources)) == ["scripts/probe.py:3"]
+
+
+@pytest.mark.parametrize("probe, expected", [
+    ("from src.llm.call import llm_call\n"
+     "async def main():\n"
+     "    await llm_call(None, 'p')\n",
+     ["scripts/probe.py:3"]),
+    # M4 of round 1: the judge's adapter re-exports `llm_call`.
+    ("from src.eval.sufficiency.llm import llm_call\n"
+     "async def main():\n"
+     "    await llm_call(None, 'p')\n",
+     ["scripts/probe.py:3"]),
+    ("from src.eval.sufficiency import llm\n"
+     "def main():\n"
+     "    llm.llm_call_sync(None, 'p')\n",
+     ["scripts/probe.py:3"]),
+])
+def test_clause_3_follows_the_adapter_s_re_export(probe, expected):
+    sources = _sources({
+        JUDGE_ADAPTER: "from src.llm.call import llm_call, llm_call_sync\n",
+        "src/llm/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
+        "scripts/probe.py": probe,
+    })
+
+    assert _wrapper_callers(sources) == expected
+
+
+def test_a_re_export_outside_the_governed_scope_is_followed_and_not_governed():
+    """
+    The resolution reads wider than the rule: a probe that takes a stage
+    through a module under ``src/`` outside ``src/eval/`` is followed to the
+    stage, and that module, which the rule does not govern, is not itself
+    checked.
+    """
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "src/llm/stages.py": (
+            "from src.eval.sufficiency.stage_x import tag_claims\n"
+            "async def outside():\n"
+            "    await tag_claims('q', 'a', {})\n"
+        ),
+        "scripts/probe.py": (
+            "from src.llm.stages import tag_claims\n"
+            "async def main():\n"
+            "    await tag_claims('q', 'a', {})\n"
+        ),
+    })
+
+    assert list(_sites(sources, _entry_points(sources))) == [("scripts/probe.py:3", False)]
+
+
+def test_the_resolver_reads_all_of_src_and_scripts_from_disk():
+    """
+    Held to literals, so the pool cannot narrow to the rule's scope unseen: a
+    re-export through ``src/llm/`` or ``src/db/`` would go unfollowed, and no
+    file in today's tree has one to turn a clause red.
+    """
+    assert set(_on_disk()) >= {
+        "src/llm/call.py",
+        "src/db/capture/context.py",
+        "src/eval/sufficiency/llm.py",
+        "src/call_log_run.py",
+        "scripts/probe_a2_panel.py",
+    }
+
+
+def test_a_relative_import_in_a_package_init_resolves_to_that_package():
+    """``from . import x`` in ``pkg/__init__.py`` is ``pkg.x``, not ``pkg``'s parent's."""
+    sources = _sources({
+        "src/eval/sufficiency/__init__.py": "from .stage_x import tag_claims\n",
+        _STAGE_PATH: _STAGE,
+        "scripts/probe.py": (
+            "from src.eval.sufficiency import tag_claims\n"
+            "async def main():\n"
+            "    await tag_claims('q', 'a', {})\n"
+        ),
+    })
+
+    assert list(_sites(sources, _entry_points(sources))) == [("scripts/probe.py:3", False)]
+
+
+def test_a_re_export_cycle_terminates():
+    sources = _sources({
+        "src/eval/a.py": "from src.eval.b import x\n",
+        "src/eval/b.py": "from src.eval.a import x\n",
+        "scripts/probe.py": "from src.eval.a import x\nx()\n",
+    })
+
+    probe = next(s for s in sources if s.path == "scripts/probe.py")
+
+    assert probe.qualify(probe.calls()[0].func) in {"src.eval.a.x", "src.eval.b.x"}
+
+
+# ---- the deadline clauses, on literal sources -----------------------------
+
+_PROBE_HEAD = (
+    "import asyncio\n"
+    "from src.eval.sufficiency.stage_x import tag_claims\n"
+    "from src.db.capture.context import deadline_in_force, with_case\n"
+    "T = 240\n"
+)
+
+
+def _deadline_sources(body: str) -> list[_Source]:
+    return _sources({_STAGE_PATH: _STAGE, "scripts/probe.py": _PROBE_HEAD + body})
+
+
+@pytest.mark.parametrize("body, expected", [
+    # The shape probe_a2_panel has.
+    ("async def cell(c):\n"
+     "    with deadline_in_force(T):\n"
+     "        await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
+     []),
+    # M1 of round 1: the declaration removed, the wait_for kept.
+    ("async def cell(c):\n"
+     "    await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
+     ["scripts/probe.py:6: asyncio.wait_for under no declaration of its bound"]),
+    # A different expression for the bound, even of the same value.
+    ("async def cell(c):\n"
+     "    with deadline_in_force(240):\n"
+     "        await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), T)\n",
+     ["scripts/probe.py:7: asyncio.wait_for under no declaration of its bound",
+      "scripts/probe.py:6: a bound declared around no deadline"]),
+    # The innermost declaration is the one in force: a None inside the bound.
+    ("async def cell(c):\n"
+     "    with deadline_in_force(T):\n"
+     "        with deadline_in_force(None):\n"
+     "            await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
+     ["scripts/probe.py:8: asyncio.wait_for under no declaration of its bound",
+      "scripts/probe.py:6: a bound declared around no deadline"]),
+    # A declaration in the caller does not reach a deadline in the callee's text.
+    ("async def cell(c):\n"
+     "    await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n"
+     "async def main():\n"
+     "    with deadline_in_force(T):\n"
+     "        await cell('c')\n",
+     ["scripts/probe.py:6: asyncio.wait_for under no declaration of its bound",
+      "scripts/probe.py:8: a bound declared around no deadline"]),
+    # asyncio.timeout as a block, and a bound no deadline imposes.
+    ("async def cell(c):\n"
+     "    with deadline_in_force(T):\n"
+     "        async with asyncio.timeout(T):\n"
+     "            await with_case(c, tag_claims('q', 'a', {}))\n",
+     []),
+    ("async def cell(c):\n"
+     "    with deadline_in_force(T):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:6: a bound declared around no deadline"]),
+    ("async def cell(c, when):\n"
+     "    async with asyncio.timeout_at(when):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:6: asyncio.timeout_at cannot be paired"]),
+])
+def test_clause_4_pairs_every_deadline_with_a_declaration_of_its_own_bound(body, expected):
+    assert _unpaired(_deadline_sources(body)) == expected
+
+
+@pytest.mark.parametrize("body, expected", [
+    # Declared at the root: the shape every judged entry point has.
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "async def _run():\n"
+     "    with deadline_in_force(None):\n"
+     "        await main()\n"
+     "asyncio.run(_run())\n",
+     []),
+    # The root declaration forgotten: the root use is named.
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "async def _run():\n"
+     "    await main()\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:9: scripts.probe._run"]),
+    # Declared around the site alone: covered, and nothing above needs to.
+    ("async def main():\n"
+     "    with deadline_in_force(T):\n"
+     "        await asyncio.wait_for(with_case('c', tag_claims('q', 'a', {})), timeout=T)\n"
+     "asyncio.run(main())\n",
+     []),
+    # One branch declared and one not is undeclared.
+    ("async def main(flag):\n"
+     "    if flag:\n"
+     "        with deadline_in_force(None):\n"
+     "            await with_case('c', tag_claims('q', 'a', {}))\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "asyncio.run(main(True))\n",
+     ["scripts/probe.py:10: scripts.probe.main"]),
+    # By reference, and from a lambda, are root uses.
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "asyncio.run(asyncio.gather(*map(lambda _: main(), [1])))\n",
+     ["scripts/probe.py:7: scripts.probe.main"]),
+    ("async def main(cases):\n"
+     "    async def one(c):\n"
+     "        return await with_case(c, tag_claims('q', 'a', {}))\n"
+     "    with deadline_in_force(None):\n"
+     "        await asyncio.gather(*[one(c) for c in cases])\n",
+     ["scripts/probe.py:7: src.eval.sufficiency.stage_x.tag_claims"]),
+    # A library function no one calls is no violation until someone does.
+    ("async def library(c):\n"
+     "    return await with_case(c, tag_claims('q', 'a', {}))\n",
+     []),
+])
+def test_clause_5_wants_a_declaration_on_every_path_from_a_root_to_a_stage(body, expected):
+    sources = _deadline_sources(body)
+
+    assert _undeclared_roots(sources, _entry_points(sources)) == expected
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "async def _run():\n"
+     "    with deadline_in_force(None):\n"
+     "        await main()\n"
+     "asyncio.run(_run())\n",
+     []),
+    # None in a function another calls would overwrite that caller's bound.
+    ("async def cell():\n"
+     "    with deadline_in_force(None):\n"
+     "        await with_case('c', tag_claims('q', 'a', {}))\n"
+     "async def main():\n"
+     "    with deadline_in_force(T):\n"
+     "        await asyncio.wait_for(cell(), timeout=T)\n",
+     ["scripts/probe.py:6"]),
+    ("with deadline_in_force(None):\n"
+     "    asyncio.run(with_case('c', tag_claims('q', 'a', {})))\n",
+     []),
+])
+def test_clause_6_declares_none_only_at_a_root(body, expected):
+    assert _none_below_a_root(_deadline_sources(body)) == expected
 
 
 # ---- the rule, on the tree -------------------------------------------------
@@ -601,7 +1229,7 @@ def test_the_derivation_finds_at_least_the_five_stages_and_no_caller_of_them():
     here; and the two aggregators, which call stages and not ``stage_call``,
     are absent — the derivation is non-transitive.
     """
-    entries = _entry_points(_sources(_in_scope()))
+    entries = _entry_points(_sources(_on_disk()))
 
     assert entries >= {
         "src.eval.sufficiency.stage_a1.write_shortest_answer",
@@ -615,7 +1243,7 @@ def test_the_derivation_finds_at_least_the_five_stages_and_no_caller_of_them():
 
 
 def test_every_stage_call_site_in_scope_is_case_wrapped():
-    sources = _sources(_in_scope())
+    sources = _sources(_on_disk())
     sites = list(_sites(sources, _entry_points(sources)))
 
     assert [site for site, wrapped in sites if not wrapped] == []
@@ -625,15 +1253,61 @@ def test_every_stage_call_site_in_scope_is_case_wrapped():
 
 
 def test_every_stage_call_is_in_a_function_the_derivation_can_name():
-    assert _unnameable_stage_calls(_sources(_in_scope())) == []
+    assert _unnameable_stage_calls(_sources(_on_disk())) == []
 
 
 def test_no_stage_function_in_scope_is_used_by_reference():
-    sources = _sources(_in_scope())
+    sources = _sources(_on_disk())
 
     assert _references(sources, _entry_points(sources)) == []
 
 
 def test_only_the_judge_adapter_calls_the_wrappers_in_scope():
     """Clause 3 — the premise under which phase 1 is exhaustive."""
-    assert _wrapper_callers(_sources(_in_scope())) == []
+    assert _wrapper_callers(_sources(_on_disk())) == []
+
+
+def test_every_outer_deadline_in_scope_is_declared_with_its_own_bound():
+    """
+    Clause 4. Five when written: the two probes whose ``wait_for`` wraps a
+    stage call and the three wire probes'. A floor, so the clause cannot pass
+    on a tree in which it found no deadline to check.
+    """
+    sources = _sources(_on_disk())
+    deadlines = [
+        c for s in _governed(sources) for c in s.calls() if s.qualify(c.func) in TIMEOUTS
+    ]
+
+    assert _unpaired(sources) == []
+    assert len(deadlines) >= 5
+
+
+def test_every_path_from_a_root_to_a_stage_site_crosses_a_declaration():
+    """
+    Clause 5. The functions that reach a stage undeclared are held to a floor
+    of literals, so a derivation that broke and found none cannot pass vacuously:
+    ``judge.main`` is below its root's declaration and reaches undeclared, and
+    ``stage_a_twocall.decompose`` is the library function no one calls.
+    """
+    sources = _sources(_on_disk())
+    entries = _entry_points(sources)
+
+    assert _undeclared_roots(sources, entries) == []
+    assert _reaching_undeclared(sources, entries) >= {
+        "src.eval.sufficiency.judge.probe_case",
+        "src.eval.sufficiency.judge.main",
+        "src.eval.sufficiency.stage_a_twocall.decompose",
+        "scripts.probe_a1_stability.main",
+    }
+
+
+def test_none_is_declared_only_at_a_root():
+    """Clause 6. Eleven root declarations when written, one per judged entry point."""
+    sources = _sources(_on_disk())
+    nones = [
+        c for s in _governed(sources) for c in s.calls()
+        if s.qualify(c.func) == DEADLINE and _same(_declared_bound(c), ast.Constant(None))
+    ]
+
+    assert _none_below_a_root(sources) == []
+    assert len(nones) >= 11

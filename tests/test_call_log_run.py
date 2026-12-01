@@ -31,7 +31,9 @@ from src import logging_setup
 from src.db import engine as engine_module
 from src.db.capture import context as context_module
 from src.db.capture import socket_patch
-from src.db.capture.context import RUN, UNATTRIBUTED, reset_run, reset_unattributed
+from src.db.capture.context import (
+    RUN, UNATTRIBUTED, UNDECLARED_DEADLINES, reset_forgotten, reset_run,
+)
 from src.db.models import LlmRun
 from src.db.repos import LEDGER, call_log, reset_ledger
 
@@ -50,7 +52,7 @@ def _isolated(monkeypatch):
     """
     reset_run()
     reset_ledger()
-    reset_unattributed()
+    reset_forgotten()
     monkeypatch.setattr(httpx.AsyncClient, "send", ORIGINAL_ASYNC_SEND)
     monkeypatch.setattr(httpx.Client, "send", ORIGINAL_SYNC_SEND)
     events: list = []
@@ -60,7 +62,7 @@ def _isolated(monkeypatch):
     yield events
     reset_run()
     reset_ledger()
-    reset_unattributed()
+    reset_forgotten()
 
 
 @pytest.fixture
@@ -242,6 +244,7 @@ def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog
         "Call log: 3 of 3 writes landed.",
         "Call log seam: 3 requests matched, 2 passed through, 3 attempt rows written.",
         "Call log: every judge call named its case.",
+        "Call log: every judge call declared its outer deadline.",
     ]
 
 
@@ -269,26 +272,50 @@ def test_the_report_states_judge_calls_that_named_no_case(enabled, caplog, flavo
     with caplog.at_level(logging.INFO, logger="src.call_log_run"):
         run_seam(flavour, body)
 
-    assert [r.getMessage() for r in seam_records(caplog)][-1] == (
-        "Call log: 3 judge calls named no case (A2: 2, C: 1); their rows have a null case_id."
+    assert [r.getMessage() for r in seam_records(caplog)][-2] == (
+        "Call log: 3 judge calls named no case (A2: 2, C: 1), written with a null case_id."
     )
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
-def test_a_run_does_not_inherit_the_unattributed_counts_of_the_last(enabled, flavour):
+def test_the_report_states_judge_calls_that_declared_no_outer_deadline(enabled, caplog, flavour):
+    """
+    The deadline's register (#435 review round 1), the report's last line: a
+    forgotten ``deadline_in_force`` is stated in the run's own output, by stage.
+    """
+    def body():
+        for stage in ("B", "A2", "B"):
+            UNDECLARED_DEADLINES.record(stage)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, body)
+
+    assert [r.getMessage() for r in seam_records(caplog)][-1] == (
+        "Call log: 3 judge calls declared no outer deadline (A2: 1, B: 2), written as undeclared."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_run_does_not_inherit_the_registers_counts_of_the_last(enabled, flavour):
     """
     Reset on entry with the run and the ledger, so a second lifecycle in one
     process starts at zero — and on entry only, so the first one's counts are
     still readable after its block.
     """
-    run_seam(flavour, lambda: UNATTRIBUTED.record("B"))
-    after_first = UNATTRIBUTED.by_stage()
-    seen = {}
+    def first():
+        UNATTRIBUTED.record("B")
+        UNDECLARED_DEADLINES.record("C")
 
-    run_seam(flavour, lambda: seen.update(UNATTRIBUTED.by_stage()))
+    run_seam(flavour, first)
+    after_first = (UNATTRIBUTED.by_stage(), UNDECLARED_DEADLINES.by_stage())
+    seen = []
 
-    assert after_first == {"B": 1}
-    assert seen == {}
+    run_seam(flavour, lambda: seen.append(
+        (UNATTRIBUTED.by_stage(), UNDECLARED_DEADLINES.by_stage())
+    ))
+
+    assert after_first == ({"B": 1}, {"C": 1})
+    assert seen == [({}, {})]
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -328,6 +355,7 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
         "Call log seam: the socket patch was not installed, so no request was "
         "counted and no attempt row written.",
         "Call log: every judge call named its case.",
+        "Call log: every judge call declared its outer deadline.",
     ]
 
 
@@ -355,6 +383,7 @@ def test_a_failed_install_writes_null_counters_and_says_the_socket_was_off(
         ("INFO", "Call log seam: the socket patch was not installed, so no request was "
                  "counted and no attempt row written."),
         ("INFO", "Call log: every judge call named its case."),
+        ("INFO", "Call log: every judge call declared its outer deadline."),
     ]
 
 
@@ -427,6 +456,7 @@ def test_opting_out_after_an_earlier_install_says_the_patch_stays_on(
         ("INFO", "Call log: 2 of 2 writes landed."),
         ("INFO", "Call log seam: 2 requests matched, 1 passed through, 2 attempt rows written."),
         ("INFO", "Call log: every judge call named its case."),
+        ("INFO", "Call log: every judge call declared its outer deadline."),
     ]
 
 
@@ -467,6 +497,7 @@ def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
         "Call log: nothing was written (no writes were attempted).",
         "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
         "Call log: every judge call named its case.",
+        "Call log: every judge call declared its outer deadline.",
     ]
 
 
@@ -497,6 +528,7 @@ def test_an_exceptional_exit_is_not_finished_and_still_reports_and_disposes(
         "Call log: 1 of 1 writes landed.",
         "Call log seam: 1 requests matched, 0 passed through, 1 attempt rows written.",
         "Call log: every judge call named its case.",
+        "Call log: every judge call declared its outer deadline.",
     ]
     assert not seam.entered()
 
