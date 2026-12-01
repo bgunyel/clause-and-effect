@@ -94,7 +94,7 @@ class WriteLedger:
             self.failed = 0
             self.failures = {}
 
-    def report(self) -> str:
+    def report(self, label: str = "Call log") -> str:
         """
         One line, for an entry point to log at the end of a run.
 
@@ -104,15 +104,42 @@ class WriteLedger:
         """
         with self._lock:
             if self.attempted == 0:
-                return "Call log: nothing was written (no writes were attempted)."
+                return f"{label}: nothing was written (no writes were attempted)."
             if self.failed == 0:
-                return f"Call log: {self.written} of {self.attempted} writes landed."
+                return f"{label}: {self.written} of {self.attempted} writes landed."
             kinds = ", ".join(
                 f"{count}× {kind}" for kind, count in sorted(self.failures.items())
             )
             return (
-                f"Call log: {self.written} of {self.attempted} writes landed; "
+                f"{label}: {self.written} of {self.attempted} writes landed; "
                 f"{self.failed} failed ({kinds})."
+            )
+
+    def snapshot(self) -> "WriteLedger":
+        """
+        A copy of the counts as they stand, which counts nothing further. The
+        seam takes one before the exit sweep, so that the run's line covers the
+        run's writes and the sweep's are reported apart (#436's review round 5).
+        """
+        with self._lock:
+            return WriteLedger(
+                attempted=self.attempted, written=self.written, failed=self.failed,
+                failures=dict(self.failures),
+            )
+
+    def since(self, earlier: "WriteLedger") -> "WriteLedger":
+        """What was counted after ``earlier``, a :meth:`snapshot` of this ledger."""
+        with self._lock:
+            failures = {
+                kind: count - earlier.failures.get(kind, 0)
+                for kind, count in self.failures.items()
+                if count > earlier.failures.get(kind, 0)
+            }
+            return WriteLedger(
+                attempted=self.attempted - earlier.attempted,
+                written=self.written - earlier.written,
+                failed=self.failed - earlier.failed,
+                failures=failures,
             )
 
 

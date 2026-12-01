@@ -23,23 +23,32 @@ What each answer is written as (#23), per row, as an
 
 | answer | inside the give-up bound | past it | the pass |
 |---|---|---|---|
-| 200, a record | ``FOUND`` | ``FOUND`` | goes on |
-| 404 naming the generation asked for | deferred | ``ABSENT`` | goes on |
+| 200, the record of the generation asked for | ``FOUND`` | ``FOUND`` | goes on |
+| 404, the endpoint's *Generation <id> not found* for the id asked | deferred | ``ABSENT`` | goes on |
 | refused: 401, 402, 429 | deferred | deferred | **ends** |
-| failed: any other status — a 5xx, a 400, a 403 —, a 404 that names no generation, a 200 that is not a record, or no answer (any ``httpx.RequestError``) | deferred | ``UNREACHABLE`` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+| failed: any other status — a 5xx, a 400, a 403 —, any other 404, a 200 that is not a record or is another generation's, no answer (any ``httpx.RequestError``), or an empty id, never asked | deferred | ``UNREACHABLE`` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
 
 **A 404 is an answer only when the generation endpoint gave it** (#436's
-review round 4, C2): its JSON error names the id asked for, as every 404 of
-the endpoint observed has, four of them on two dates. Any 404 stamped
+review rounds 4 and 5, C2): exactly ``{"error": {"message": "Generation <id>
+not found", "code": 404}}`` for the id asked, as every 404 of the endpoint
+observed has been, four of them on two dates. Not the id somewhere in the
+message: that stamped a 404 echoing the URL ``ABSENT``, and any 404 for a row
+whose id was empty, both measured in round 5. Any 404 stamped
 ``ABSENT`` past the bound until then, so a moved route, a proxy or a CDN
 answering 404 to everything — the path form ``/generation/{id}`` already does,
 with ``"Not Found"`` — would have stamped a backlog *permanently gone*: F1's
 outage shape through the one door round 2 left open. Now such a 404 is a
-failure, which the control judges. **The trade:** if OpenRouter rewords the
-message so that it no longer names the id, every 404 becomes a failure — rows
-inside the lag are deferred as before, but a past-bound row the endpoint has no
-record of is stamped ``UNREACHABLE`` and not ``ABSENT``, and a pass of young
-rows ends on a failed control. Loudly: each such pass stops and says why.
+failure, which the control judges. **A 200 is a record only when its ``data.id``
+is the id asked** (round 5), by the same reasoning: a record that is not this
+generation's would be stamped ``FOUND`` for good. That rests on one archived
+record, whose ``data.id`` was the id asked. **The trade, for both:** if
+OpenRouter rewords the 404 or names records otherwise, every such answer
+becomes a failure — rows inside the bound are deferred as before, but a
+past-bound row is stamped ``UNREACHABLE`` and not ``ABSENT`` or ``FOUND``, and
+passes stop on failed controls. Loudly: each such row and pass says why, at
+every exit, and rows are swept within minutes, so the bound gives a day to
+notice before anything is stamped. Where an answer can be misread in either
+direction, it is misread toward the loud one.
 
 A **deferral** writes no stamp: it counts the look and sets the time the 60 s
 floor reads, and the row stays pending (``defer_enrichment``). The give-up
@@ -149,12 +158,14 @@ shared — :func:`_read`, :class:`_Pass`, :func:`_after_pass` — so what is
 duplicated is the iteration and the fetch, and nothing else.
 
 **What it costs is unmeasured.** Fetches are sequential, one round trip each,
-``PASS_LIMIT`` to a pass and a control fetch at most; the exit sweep runs
-``EXIT_PASSES`` passes, so it adds up to that many round trips to an entry
-point's exit. The fetches go through ``httpx``, so the socket patch sees them
-and passes them through: an exit report's *passed through* counts them, and
-``llm_run.seam_unmatched``, stamped before the sweep, does not. ``fetched``
-counts every request, the control included.
+``PASS_LIMIT`` rows to a pass and a control fetch per pair of failures, so at
+most half as many again; the exit sweep runs ``EXIT_PASSES`` passes, so it adds
+up to that many round trips to an entry point's exit (#468 has no bound on
+them yet). The fetches go through ``httpx``, so the socket patch sees them and
+passes them through; the exit report states them apart from the run's own, and
+``llm_run.seam_unmatched``, stamped before the sweep, does not count them.
+``fetched`` counts every request, the controls included, and no row with an
+empty id, which is never asked.
 
 Import cost: ``httpx`` and the statements' module (SQLAlchemy). The seam
 imports this inside its exit hook only.
@@ -273,6 +284,8 @@ def _read(
         body = None
     if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
         return _Answer("failed", detail="a 200 that is not a record")
+    if body["data"].get("id") != generation_id:
+        return _Answer("failed", detail="a 200 for another generation")
     return _Answer("record", record=body)
 
 
@@ -282,20 +295,43 @@ def _names_the_generation(response: httpx.Response, generation_id: str) -> bool:
     not a route, a proxy or a CDN saying *no such page* (#436's review round 4,
     C2). Observed four times on two dates: the three 404s inside the lag on
     2026-09-05 (``generation_window.json`` in the observations) and an unknown
-    id on 2026-12-01 all answered
+    id on 2026-12-01 all answered exactly
     ``{"error": {"message": "Generation <id> not found", "code": 404}}``,
     while the path form and an unknown route answered the same envelope with
-    ``"Not Found"``, naming no id. So the 404 counts only when its JSON error
-    names the id asked for. The id, and not the whole sentence, so that a
-    rewording that still names it changes nothing.
+    ``"Not Found"``.
+
+    **The whole sentence and the code, not the id somewhere in the message**
+    (review round 5). A substring test stamped ``ABSENT`` for good, silently,
+    on a 404 that merely echoed the URL — ``"Cannot GET /api/v1/generation?id=
+    <id>"`` — and on any 404 at all for a row whose id was empty, since ``""``
+    is in every string; both measured. An exact match fails the other way: a
+    rewording turns every 404 into a failure, which is loud and stamps nothing
+    ``ABSENT``, the trade the module docstring records. Where a 404 can be
+    wrong in either direction, it is wrong toward the loud one.
     """
     try:
         body = response.json()
     except ValueError:
         return False
     error = body.get("error") if isinstance(body, dict) else None
-    message = error.get("message") if isinstance(error, dict) else None
-    return isinstance(message, str) and generation_id in message
+    return (
+        isinstance(error, dict)
+        and error.get("message") == f"Generation {generation_id} not found"
+        and error.get("code") == 404
+    )
+
+
+def _askable(generation_id: str | None) -> bool:
+    """
+    Whether an id can be asked at all. An empty one cannot: the socket stores
+    any string a body carries, ``""`` included, and asking ``?id=`` is a
+    request about no generation (#436's review round 5, C2). Reading such an
+    id as absent at capture is #469.
+    """
+    return isinstance(generation_id, str) and bool(generation_id.strip())
+
+
+NO_ID = _Answer("failed", detail="an empty generation id, not asked")
 
 
 def _number(value: Any) -> int | float | None:
@@ -394,16 +430,18 @@ class _Pass:
     def choose(self, newest: str | None) -> str | None:
         """
         :data:`NEWEST` resolved: the newest pending row's id, unless it is one
-        of the failures waiting — or the read failed — and then the pass's last
-        row, if it is still to come. ``None`` when neither is there: the failures
-        are the tail of the pass, and nothing in reach can judge them.
+        of the failures waiting, or empty, or the read failed — and then the
+        last row still to come in the pass that has an id to ask. ``None`` when
+        neither is there: nothing in reach can judge the failures, and there
+        is no row left to fetch either, so the pass ends with them deferred.
         """
-        if newest is not None and newest not in {w[1] for w in self._waiting}:
+        if _askable(newest) and newest not in {w[1] for w in self._waiting}:
             self._control_asked = "the newest pending row"
             return newest
-        if self._taken < len(self._rows):
-            self._control_asked = "a later row"
-            return self._rows[-1][1]
+        for _, generation_id, _ in reversed(self._rows[self._taken:]):
+            if _askable(generation_id):
+                self._control_asked = "a later row"
+                return generation_id
         return None
 
     def judge_control(self, generation_id: str, answer: _Answer) -> bool:
@@ -553,8 +591,10 @@ def sweep_sync(
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
-                report.fetched += 1
-                answer = _fetch_sync(client, key, generation_id)
+                answer = NO_ID
+                if _askable(generation_id):
+                    report.fetched += 1
+                    answer = _fetch_sync(client, key, generation_id)
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()
@@ -605,8 +645,10 @@ async def sweep_async(
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
-                report.fetched += 1
-                answer = await _fetch_async(client, key, generation_id)
+                answer = NO_ID
+                if _askable(generation_id):
+                    report.fetched += 1
+                    answer = await _fetch_async(client, key, generation_id)
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()

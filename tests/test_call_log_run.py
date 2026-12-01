@@ -517,6 +517,79 @@ def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
     ]
 
 
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_sweeps_writes_are_reported_apart_from_the_runs(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    #436's review round 5, C9: the sweep writes through the run's ledger, so a
+    run that wrote nothing reported the sweep's four writes and a set-aside
+    row's refusal as its own — on every exit while that row is pending. The
+    run's line is its own writes; the sweep's are on a line of their own.
+    """
+    def sweep_writes():
+        events.append("sweep")
+        for _ in range(4):
+            LEDGER.record_written()
+        LEDGER.record_failed(ValueError("JSONB refused it"), what="t", where="t")
+
+    async def sweep_writes_async():
+        sweep_writes()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_writes_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_writes)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour)
+
+    assert [r.getMessage() for r in seam_records(caplog)][:2] == [
+        "Call log: nothing was written (no writes were attempted).",
+        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_run_whose_sweep_wrote_nothing_has_no_sweep_line(enabled, caplog, flavour):
+    """The run's own writes on its line, and no second line for a sweep that attempted none."""
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+
+    lines = [r.getMessage() for r in seam_records(caplog)]
+    assert lines[0] == "Call log: 1 of 1 writes landed."
+    assert not any(line.startswith("Call log, the exit sweep's") for line in lines)
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_sweeps_fetches_are_not_the_runs_passed_through(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    The same split for the socket's count (round 5, C9, swept): the sweep's
+    ``/generation`` fetches pass through the socket, and were the run's
+    *passed through* — which ``llm_run.seam_unmatched``, stamped before the
+    sweep, never counted. The run's figure is the one it stamped.
+    """
+    def sweep_fetches():
+        events.append("sweep")
+        for _ in range(3):
+            RUN.count_unmatched()
+
+    async def sweep_fetches_async():
+        sweep_fetches()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_fetches_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_fetches)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=2, unmatched=1, written=2))
+
+    assert (
+        "Call log seam: 2 requests matched, 1 passed through, 2 attempt rows written. "
+        "The exit sweep's 3 fetches passed through besides."
+    ) in [r.getMessage() for r in seam_records(caplog)]
+    assert ("finish_run", RUN_ID, 2, 1) in events
+
+
 class Crash(Exception):
     pass
 

@@ -1797,10 +1797,10 @@ no-op. What each answer becomes:
 
 | answer | inside the bound | past it | the pass |
 |---|---|---|---|
-| 200, a record | `FOUND` | `FOUND` | goes on |
-| 404 naming the generation asked for | deferred | `ABSENT` | goes on |
+| 200, the record of the generation asked for (`data.id`) | `FOUND` | `FOUND` | goes on |
+| 404, exactly the endpoint's *Generation <id> not found* for the id asked | deferred | `ABSENT` | goes on |
 | refused — 401, 402, 429 | deferred | deferred | **ends** |
-| failed — any other status (a 5xx, a 400, a 403), a 404 naming no generation, a 200 that is not a record, or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+| failed — any other status (a 5xx, a 400, a 403), any other 404, a 200 that is not a record or is another generation's, an empty id (never asked), or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
 
 - **`FOUND`**, at any age, writes `routing_chain` (`provider_responses[]`
   verbatim), `latency` and `generation_record` (the whole body). A promoted
@@ -1823,17 +1823,25 @@ no-op. What each answer becomes:
   Only those three: until review round 2 every status but 200, 404 and 5xx
   was a refusal, so a 400, 403 or 410 about one generation — a key since
   rotated is one plausible source — ended every pass on its row (F2).
-- **A 404 is an answer only when its JSON error names the generation asked
-  for** (round 4, C2). Every 404 of the endpoint observed does —
-  `"Generation <id> not found"`, three inside the lag on 2026-09-05 and an
-  unknown id on 2026-12-01 — while the path form and an unknown route answer
-  `"Not Found"`, naming none. Any 404 stamped `ABSENT` past the bound until
-  then, so a route, proxy or CDN answering 404 to everything would have
-  stamped a backlog *permanently gone*; now it is a failure the control
-  judges. The trade: a rewording that drops the id turns every 404 into a
-  failure, a past-bound row with no record is then stamped `UNREACHABLE`
-  rather than `ABSENT`, and passes of young rows stop on a failed control —
-  loudly, each stop saying why.
+- **A 404 is an answer only when it is exactly the endpoint's** (rounds 4 and
+  5, C2): `{"error": {"message": "Generation <id> not found", "code": 404}}`
+  for the id asked. Every 404 of the endpoint observed is — three inside the
+  lag on 2026-09-05 and an unknown id on 2026-12-01 — while the path form and
+  an unknown route answer `"Not Found"`. Any 404 stamped `ABSENT` past the
+  bound until round 4, so a route, proxy or CDN answering 404 to everything
+  would have stamped a backlog *permanently gone*. Round 4's check — the id
+  anywhere in the message — still stamped a 404 echoing the URL `ABSENT`, and
+  any 404 for a row with an empty id; both measured in round 5. **A 200 is a
+  record only when its `data.id` is the id asked**, for the same reason: one
+  archived record shows it, and a record that is not this generation's would
+  be stamped `FOUND` for good. A row with an empty id is never asked; the
+  socket stores any string. **The trade:** a rewording of the 404, or records
+  named otherwise, turns every such answer into a failure — young rows are
+  deferred as before, a past-bound row is stamped `UNREACHABLE` rather than
+  `ABSENT` or `FOUND`, and passes stop on failed controls — loudly, each row
+  and stop saying why at every exit, with the 24 h bound as the time to notice
+  before anything is stamped. Where an answer can be misread either way, it
+  is misread toward the loud one.
 - **A failure is judged by the fetch after it**, because one fetch cannot say
   whether it is the row's or the endpoint's. Answered — a record or a 404 —
   the failure was the row's, and past the bound it is stamped `UNREACHABLE`.
@@ -2391,7 +2399,9 @@ match, and no number was spent.
   repository writes were observed on 2026-08-26 at the first revision's column
   set, and the socket has never seen live OpenRouter traffic. The first seamed
   run with `DB_URL` set is the observation, and its exit report, set against a
-  row count, is what to read. The product path's `llm_call_sync()` (#434) is
+  row count, is what to read. The report's `Call log:` line and *passed
+  through* are the run's own; the exit sweep's writes and fetches are stated
+  apart (#436's review round 5), so neither has to be subtracted. The product path's `llm_call_sync()` (#434) is
   tested over `httpx.MockTransport` on the sync client and has written no live
   row. The enrichment sweep (#436) has run only against a throwaway Postgres
   17 over `httpx.MockTransport`, so no live attempt row has been enriched.
@@ -2601,7 +2611,14 @@ a malformed id a 400 — beside the three in-lag 404s archived on 2026-09-05.
 On a throwaway Postgres 17.4, `newest_pending` named the newest row; a sweep
 over six never-looked 403 rows ahead of three healthy ones found all three in
 its first pass and stopped nothing; and five past-bound rows answered by a
-route's 404 were stamped nothing. The record's contents and the
+route's 404 were stamped nothing. Review round 5 required the 404's exact
+sentence and code and a record's `data.id`, never asked an empty id, and split
+the exit report: 17 more mutations, each caught once one fixture was
+sharpened. On the same throwaway Postgres, a past-bound row with an empty id
+was not asked and not stamped, three past-bound rows whose 404 echoed the URL
+were stamped nothing, and a seamed run that wrote nothing reported
+`Call log: nothing was written` with the sweep's `4 of 5 writes landed; 1
+failed (1× DataError)` on a line of its own. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*).
 

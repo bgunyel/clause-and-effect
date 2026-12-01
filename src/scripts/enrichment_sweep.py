@@ -75,7 +75,11 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
     if args.passes < 1:
         ap.error("--passes must be at least 1")
     if not connected:
-        logger.info("Enrichment sweep: the call log is not connected; nothing was swept.")
+        logger.info(
+            "Enrichment sweep: the call log is not connected — no DB_URL, or unreachable "
+            "at warm-up — so this command sweeps nothing; when the log is enabled, the "
+            "seam's exit pass still tries once, as it does after any warm-up."
+        )
         return 1
 
     failed_before = LEDGER.failed

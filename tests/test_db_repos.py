@@ -986,6 +986,31 @@ def test_a_malformed_write_costs_its_row_and_not_the_pass(enabled_log, monkeypat
 # --------------------------------------------------------------------------
 
 
+def test_a_snapshot_counts_nothing_further_and_since_is_the_difference():
+    """
+    The seam's split of the run's writes from the exit sweep's (#436's review
+    round 5, C9): a snapshot is a copy, and ``since`` what came after it,
+    failure kinds included and only those that grew.
+    """
+    LEDGER.record_written()
+    LEDGER.record_failed(OSError("x"), what="t", where="t")
+    before = LEDGER.snapshot()
+    for _ in range(4):
+        LEDGER.record_written()
+    LEDGER.record_failed(ValueError("y"), what="t", where="t")
+
+    assert (before.attempted, before.written, before.failed, before.failures) == (
+        2, 1, 1, {"OSError": 1}
+    )
+    after = LEDGER.since(before)
+    assert (after.attempted, after.written, after.failed, after.failures) == (
+        5, 4, 1, {"ValueError": 1}
+    )
+    assert after.report("Call log, the exit sweep's writes") == (
+        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError)."
+    )
+
+
 def test_repeated_failures_of_one_kind_are_logged_once(caplog):
     """
     An unreachable database fails every write in the run. 150 identical warnings

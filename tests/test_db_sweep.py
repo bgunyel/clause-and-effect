@@ -78,6 +78,9 @@ class Endpoint:
         if isinstance(answer, Exception):
             raise answer
         status, body = answer
+        if body is RECORD:
+            # The record the endpoint keeps for the id asked: `data.id` is it.
+            body = {"data": {**RECORD["data"], "id": gid}}
         if isinstance(body, (dict, list)):
             return httpx.Response(status, json=body)
         return httpx.Response(status, content=body)
@@ -290,6 +293,99 @@ def test_a_route_answering_404_to_everything_stamps_nothing_absent(flavour):
         "(a 404 that is not the generation endpoint's; a 404 that is not the "
         "generation endpoint's; then a 404 that is not the generation endpoint's)"
     )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (404, {"error": {"message": "Cannot GET /api/v1/generation?id=gen-old", "code": 404}}),
+        (404, {"message": "Route GET:/api/v1/generation?id=gen-old not found",
+               "error": "Not Found", "statusCode": 404}),
+        (404, {"error": {"message": "Generation gen-old not found", "code": 400}}),
+        (404, {"error": {"message": "Generation gen-old not found."}}),
+        (404, {"message": "Generation gen-old not found", "code": 404}),
+    ],
+    ids=["echoes-the-url", "a-top-level-message", "another-code", "reworded",
+         "the-sentence-outside-the-envelope"],
+)
+def test_only_the_endpoints_exact_404_is_absent(flavour, answer):
+    """
+    Round 5, C2: the id somewhere in the message was accepted, so a 404
+    echoing the URL stamped ``ABSENT`` for good — measured. Only the observed
+    sentence and code count; a rewording is a failure, loud, never ``ABSENT``.
+    """
+    endpoint = Endpoint({"gen-old": answer, "gen-ok": (200, RECORD)})
+    rows = [(OLD_404, "gen-old", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+    assert report.absent == 0
+
+
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_an_empty_generation_id_is_never_asked_and_never_absent(flavour, empty):
+    """
+    Round 5, C2: ``"" in "Not Found"`` is true, so a row with an empty id and
+    any 404 was stamped ``ABSENT`` — measured. The socket stores any string,
+    ``""`` included. Such a row is a failure that sends no request, judged by
+    the control like any other.
+    """
+    endpoint = Endpoint({"gen-ok": (200, RECORD)})
+    rows = [(OLD_404, empty, True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok"]
+    assert report.fetched == 1
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+
+
+@pytest.mark.parametrize("newest", ["", None])
+def test_an_empty_id_is_never_a_control(flavour, newest):
+    """The newest row's id, or the last row's, may be empty too: never asked."""
+    endpoint = Endpoint({"gen-1": (502, b""), "gen-2": (502, b"")})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True), (YOUNG_404, "", False)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, newest=newest)
+
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert [w.outcome for w in log.written[0]] == [None, None, None]
+    assert report.stopped is None
+
+
+def test_the_later_row_control_is_the_last_one_with_an_id(flavour):
+    """
+    The pass's very last row has an empty id: the control is the last row
+    before it that has one, so an outage still stops the pass at its third
+    fetch rather than running through every row.
+    """
+    endpoint = Endpoint({f"gen-{i}": (502, b"") for i in range(5)})
+    rows = [(uuid.UUID(int=i + 1), f"gen-{i}", True) for i in range(5)]
+    rows.append((uuid.UUID(int=99), "", True))
+
+    _, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-0", "gen-1", "gen-4"]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of a later row (502; 502; then 502)"
+    )
+
+
+def test_a_200_for_another_generation_is_a_failure_not_found(flavour):
+    """
+    Round 5, the same class on the 200 path: a record is ``FOUND`` for good,
+    so it must be the record of the id asked — its ``data.id``, as the one
+    archived record's was.
+    """
+    other = {"data": {**RECORD["data"], "id": "gen-someone-else"}}
+    endpoint = Endpoint({"gen-1": (200, other), "gen-ok": (200, RECORD)})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+    assert report.found == 1
 
 
 def test_an_old_404_is_stamped_absent(flavour):
@@ -571,9 +667,9 @@ def test_a_refusal_after_a_failure_leaves_the_failure_unproven(flavour):
 @pytest.mark.parametrize(
     "data, chain, latency",
     [
-        ({"latency": "656", "provider_responses": "Wafer"}, None, None),
-        ({"latency": True, "provider_responses": None}, None, None),
-        ({"latency": 656.5}, None, 656.5),
+        ({"id": "gen-1", "latency": "656", "provider_responses": "Wafer"}, None, None),
+        ({"id": "gen-1", "latency": True, "provider_responses": None}, None, None),
+        ({"id": "gen-1", "latency": 656.5}, None, 656.5),
     ],
     ids=["strings", "a-bool-and-a-null", "no-chain"],
 )
