@@ -1,8 +1,12 @@
 """
 Building the structured-output model a call runs on.
 
-The only module in this repository that reaches ``ai_common``, and therefore the
-only one that can cost langchain → transformers → torch. Keeping it alone here
+The only module on the judge's path or the generator's that reaches
+``ai_common``, and therefore the only one there that can cost langchain →
+transformers → torch. It is not the repository's only one: ``llm_config.py``
+imports ``ai_common.enums``, and ``compliance_agent.py`` and some scripts import
+``ai_common`` itself — ``git grep -lE "^\s*(from|import) ai_common" -- src
+scripts`` lists them. Keeping it alone here
 is what lets the judge's dataclasses, every stage's prompt builder and all of
 their tests be imported for free.
 

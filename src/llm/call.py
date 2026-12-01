@@ -534,6 +534,13 @@ def llm_call_sync(
     it, and the deadline and timeout columns are written as that function
     writes them for the async path.
 
+    **That claim is held by one set of tests, not two.** Every wrapper test in
+    ``tests/test_db_capture.py`` is parametrised over both functions, so a
+    property pinned for one is pinned for the other. Written as two suites, the
+    sync one covered a subset within its first commit: hard-coding the case to
+    ``None``, or reading ``raw`` off a ``None`` payload, survived the full suite
+    here while the async twin's tests caught both (#454 review round 1).
+
     **Written out twice rather than shared**, as the repositories are
     (``AsyncCallLog`` / ``SyncCallLog``). A shared body would have to be a
     generator driven by two trampolines, or the sync path would have to run the

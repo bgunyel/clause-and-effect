@@ -22,6 +22,7 @@ than recomputed with ``hashlib``, and the status strings as ``"OK"`` rather than
 ``CallStatus.OK.value``.
 """
 import asyncio
+import time
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from src.db.capture.context import (
 )
 from src.db.models import CallStatus, LlmCall, LlmRun
 from src.db.repos import statements
+from src.llm import call as call_module
 from src.llm.call import LlmResponseError, llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
@@ -107,46 +109,6 @@ def fake_run(monkeypatch):
             git_dirty_paths=[], started_at=WHEN, hostname="workstation",
         ),
     )
-
-
-@pytest.fixture
-def recorded(monkeypatch, fake_run):
-    """
-    Force the gate open and replace the writer with a list.
-
-    Both halves matter. Forcing the gate is what exercises the recording path at
-    all — `is_enabled` is `False` under pytest by construction — and replacing
-    the writer is what makes that safe.
-    """
-    rows = []
-
-    async def capture(row):
-        rows.append(row)
-        return True
-
-    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
-    monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
-    )
-    monkeypatch.setattr(recorder, "record_call", capture)
-    return rows
-
-
-class _FakeRunnable:
-    """A built runnable, as `build_structured_llm` would have returned one."""
-
-    def __init__(self, payload=None, raises=None):
-        self.payload = payload
-        self.raises = raises
-        self.seen_context = "not invoked"
-
-    async def ainvoke(self, prompt):
-        # Read *during* the call, which is the only window the socket has.
-        self.seen_context = current_call()
-        if self.raises is not None:
-            raise self.raises
-        return self.payload
 
 
 def a_payload(parsed=None, raw=None, parsing_error=None):
@@ -549,58 +511,216 @@ def test_a_run_that_failed_to_write_is_retried_on_the_next_call(monkeypatch, fak
 
 
 # --------------------------------------------------------------------------
-# The wrapper
+# The wrapper — both flavours
 # --------------------------------------------------------------------------
+#
+# Every test below runs once against `llm_call` and once against
+# `llm_call_sync` (#434). `llm_call_sync`'s docstring says everything
+# `llm_call`'s says holds for it word for word, and the only way to keep a
+# claim of that shape true is to make the two answer one set of tests: written
+# as two suites, the sync one had drifted to a subset of the async one's
+# properties within its first commit (#454 review round 1 — the case and the
+# no-payload guard were pinned on one side only). A property added here is
+# added to both, and a property one wrapper lacks is a red test, not a gap.
 
 
-def invoke(runnable, prompt="the prompt", stage="A2", **kwargs):
+@pytest.fixture(params=["async", "sync"])
+def wrapper(request, monkeypatch, fake_run):
+    """
+    Force the gate open and replace the flavour's writer with a list.
+
+    Both halves matter. Forcing the gate is what exercises the recording path at
+    all — `is_enabled` is `False` under pytest by construction — and replacing
+    the writer is what makes that safe. The other flavour's writer is made to
+    explode, so a wrapper that wrote through the wrong one is a failure rather
+    than a row that went nowhere.
+    """
+    rows = []
+    flavour = request.param
+
+    def wrong_writer(row):
+        raise AssertionError(f"the {flavour} wrapper wrote through the other flavour's writer")
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
+    monkeypatch.setattr(call_module, "_now", lambda: WHEN)
+    if flavour == "async":
+        async def capture(row):
+            rows.append(row)
+            return True
+
+        monkeypatch.setattr(recorder, "record_call", capture)
+        monkeypatch.setattr(recorder, "record_call_sync", wrong_writer)
+    else:
+        def capture(row):
+            rows.append(row)
+            return True
+
+        monkeypatch.setattr(recorder, "record_call_sync", capture)
+        monkeypatch.setattr(recorder, "record_call", wrong_writer)
+
+    def slow_writer(seconds):
+        """The flavour's writer, taking `seconds` before it lands the row."""
+        if flavour == "async":
+            async def slow(row):
+                await asyncio.sleep(seconds)
+                rows.append(row)
+                return True
+
+            monkeypatch.setattr(recorder, "record_call", slow)
+        else:
+            def slow(row):
+                time.sleep(seconds)
+                rows.append(row)
+                return True
+
+            monkeypatch.setattr(recorder, "record_call_sync", slow)
+
+    return SimpleNamespace(
+        call=_CALLERS[flavour], rows=rows, flavour=flavour, slow_writer=slow_writer,
+    )
+
+
+class _FakeRunnable:
+    """
+    A built runnable, as `build_structured_llm` would have returned one.
+
+    Both methods, because the two wrappers each call one of them; both read the
+    call in flight *during* the call, which is the only window the socket has.
+    """
+
+    def __init__(self, payload=None, raises=None):
+        self.payload = payload
+        self.raises = raises
+        self.seen_context = "not invoked"
+
+    def _answer(self):
+        self.seen_context = current_call()
+        if self.raises is not None:
+            raise self.raises
+        return self.payload
+
+    async def ainvoke(self, prompt):
+        return self._answer()
+
+    def invoke(self, prompt):
+        return self._answer()
+
+
+def _call_async(runnable, prompt="the prompt", stage="A2", **kwargs):
     return asyncio.run(
         llm_call(runnable, prompt, model_params=MODEL_PARAMS, stage=stage, **kwargs)
     )
+
+
+def _call_sync(runnable, prompt="the prompt", stage="A2", **kwargs):
+    return llm_call_sync(runnable, prompt, model_params=MODEL_PARAMS, stage=stage, **kwargs)
+
+
+_CALLERS = {"async": _call_async, "sync": _call_sync}
 
 
 class _Parsed:
     """Stands in for a stage's schema instance."""
 
 
-def test_a_successful_call_writes_one_row_and_returns_the_response(recorded):
+def test_a_successful_call_writes_one_row_and_returns_the_call_s_own_value(wrapper):
+    """
+    Identity, not equality: wrapping must change nothing about the answer, and
+    an equal copy would be a change an `==` cannot see.
+    """
     parsed = _Parsed()
 
-    result = invoke(_FakeRunnable(a_payload(parsed=parsed)))
+    result = wrapper.call(_FakeRunnable(a_payload(parsed=parsed)))
 
     assert result.value is parsed
-    assert len(recorded) == 1
-    assert recorded[0].status == "OK"
-    assert recorded[0].stage == "A2"
+    assert [row.status for row in wrapper.rows] == ["OK"]
+    assert wrapper.rows[0].stage == "A2"
 
 
-def test_the_call_id_is_visible_to_the_socket_during_the_invocation(recorded):
+def test_a_successful_call_carries_what_its_raw_message_reported(wrapper):
+    """
+    The success path is where the money is. A wrapper that dropped `raw` on an
+    OK call would write a null cost, generation id and token counts — and null
+    means *the provider did not report it*, which here it did.
+    """
+    wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+
+    row = wrapper.rows[0]
+    assert row.cost == 3.235e-05
+    assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
+    assert row.prompt_tokens == 287
+    assert row.raw_output is None
+
+
+def test_the_row_carries_the_arguments_the_call_was_made_with(wrapper):
+    """
+    Every field the row takes from the wrapper's own arguments rather than from
+    the response: the prompt (as its digest), the caller's metadata, and the
+    wall-clock start.
+    """
+    wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())), prompt="hello",
+                 metadata={"panelist": "deepseek"})
+
+    row = wrapper.rows[0]
+    assert row.prompt_sha256 == (
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    )
+    assert row.call_metadata == {"panelist": "deepseek"}
+    assert row.started_at == WHEN
+
+
+def test_the_call_id_is_visible_to_the_socket_during_the_invocation(wrapper):
     """
     The socket sees an HTTP request and nothing else. This contextvar is the
     only thing that lets an attempt row name the call that made it.
     """
     runnable = _FakeRunnable(a_payload(parsed=_Parsed()))
 
-    invoke(runnable)
+    wrapper.call(runnable)
 
-    assert runnable.seen_context.call_id == recorded[0].call_id
+    assert runnable.seen_context.call_id == wrapper.rows[0].call_id
     assert runnable.seen_context.run_id == RUN_ID
     assert current_call() is None
 
 
-def test_the_case_comes_from_the_caller_not_from_the_stage(recorded):
+def test_the_call_in_flight_is_cleared_after_a_call_that_raised(wrapper):
+    """
+    A failed call must not leave itself in flight, or the next request the
+    socket sees is attributed to it.
+    """
+    runnable = _FakeRunnable(raises=ConnectionError("reset by peer"))
+
+    with pytest.raises(ConnectionError):
+        wrapper.call(runnable)
+
+    assert runnable.seen_context.call_id == wrapper.rows[0].call_id
+    assert current_call() is None
+
+
+def test_the_case_comes_from_the_caller_not_from_the_stage(wrapper):
     """
     The five stage functions take a question and an answer, not a case id.
     Threading one through five signatures to reach a log would put the log into
     the judge's API.
     """
     with case_context("art15_case1"):
-        invoke(_FakeRunnable(a_payload(parsed=_Parsed())))
+        wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
 
-    assert recorded[0].case_id == "art15_case1"
+    assert wrapper.rows[0].case_id == "art15_case1"
 
 
-def test_an_unparseable_response_is_logged_and_then_still_raised(recorded):
+def test_with_no_case_set_the_case_is_null(wrapper):
+    """The product path's state: nothing sets a case, and that is not a gap."""
+    wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+
+    assert wrapper.rows[0].case_id is None
+
+
+def test_an_unparseable_response_is_logged_and_then_still_raised(wrapper):
     """
     Logged **and then** raised: the row is bookkeeping and the exception is the
     judge's business, and nothing above this may be able to tell the log is here.
@@ -608,165 +728,75 @@ def test_an_unparseable_response_is_logged_and_then_still_raised(recorded):
     payload = a_payload(parsed=None, raw=a_message(content="I cannot answer that."),
                         parsing_error="not valid JSON")
 
-    with pytest.raises(LlmResponseError):
-        invoke(_FakeRunnable(payload))
+    with pytest.raises(LlmResponseError) as caught:
+        wrapper.call(_FakeRunnable(payload))
 
-    assert len(recorded) == 1
-    assert recorded[0].status == "STRUCTURE_PROBLEM"
-    assert recorded[0].raw_output == "I cannot answer that."
-    assert recorded[0].cost == 3.235e-05
-
-
-def test_a_timeout_is_logged_as_a_timeout_and_re_raised(recorded):
-    with pytest.raises(TimeoutError):
-        invoke(_FakeRunnable(raises=TimeoutError("no response in 120s")))
-
-    assert recorded[0].status == "TIMEOUT"
-    assert recorded[0].error_type == "TimeoutError"
+    assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
+    assert wrapper.rows[0].raw_output == "I cannot answer that."
+    assert wrapper.rows[0].cost == 3.235e-05
+    assert wrapper.rows[0].error_type == "LlmResponseError"
+    assert wrapper.rows[0].error_message == str(caught.value)
 
 
-def test_any_other_failure_is_transport(recorded):
-    """
-    The distinction worth drawing is "we gave up waiting" against "it went
-    wrong". Finer categories would be guessing about libraries we do not
-    control.
-    """
-    with pytest.raises(ConnectionError):
-        invoke(_FakeRunnable(raises=ConnectionError("reset by peer")))
+@pytest.mark.parametrize(
+    ("raised", "status", "error_type", "message"),
+    [
+        (TimeoutError("no response in 120s"), "TIMEOUT", "TimeoutError", "no response in 120s"),
+        # The distinction worth drawing is "we gave up waiting" against "it went
+        # wrong". Finer categories would be guessing about libraries we do not
+        # control.
+        (ConnectionError("reset by peer"), "TRANSPORT_PROBLEM", "ConnectionError", "reset by peer"),
+    ],
+)
+def test_a_call_that_raised_is_logged_and_its_own_exception_re_raised(
+    wrapper, raised, status, error_type, message,
+):
+    """The very object the runnable raised, after its row is written."""
+    with pytest.raises(BaseException) as caught:
+        wrapper.call(_FakeRunnable(raises=raised))
 
-    assert recorded[0].status == "TRANSPORT_PROBLEM"
+    assert caught.value is raised
+    assert [row.status for row in wrapper.rows] == [status]
+    assert wrapper.rows[0].error_type == error_type
+    assert wrapper.rows[0].error_message == message
 
 
-def test_a_call_that_returned_nothing_at_all_is_still_recorded(recorded):
+def test_a_call_that_returned_nothing_at_all_is_still_recorded(wrapper):
     """
     The one failure with no message to read a price off — and the one that must
-    not be described as free.
+    not be described as free. A guard that read `raw` off the payload before
+    checking there was one would raise `AttributeError` before any write: a
+    billed call with no row, and an exception the caller was not promised.
     """
     with pytest.raises(LlmResponseError):
-        invoke(_FakeRunnable(payload=None))
+        wrapper.call(_FakeRunnable(payload=None))
 
-    assert recorded[0].status == "STRUCTURE_PROBLEM"
-    assert recorded[0].cost is None
+    assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
+    assert wrapper.rows[0].cost is None
 
 
-def test_the_timer_measures_the_invocation_and_not_the_write(recorded, monkeypatch):
+def test_the_timer_measures_the_invocation_and_not_the_write(wrapper):
     """
     Bertan's correction of 2025-08-25. The write costs ~90 ms against a call
     that takes seconds; a per-call latency that included it would be a
     latency-plus-bookkeeping number, and the eval reports it as the model's.
     """
     slow_write_seconds = 0.05
+    wrapper.slow_writer(slow_write_seconds)
 
-    async def slow_capture(row):
-        await asyncio.sleep(slow_write_seconds)
-        recorded.append(row)
-        return True
+    wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
 
-    monkeypatch.setattr(recorder, "record_call", slow_capture)
-    invoke(_FakeRunnable(a_payload(parsed=_Parsed())))
-
-    assert recorded[0].call_seconds < slow_write_seconds
+    assert wrapper.rows[0].call_seconds < slow_write_seconds
 
 
-def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch):
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, flavour):
     """
     The default state of a fresh clone. Building a run row shells out to git, so
     a disabled log must not reach `RUN.row()` at all — not merely decline to
-    write what it built.
+    write what it built. The answer and the exception are the call's own either
+    way.
     """
-    def explode():
-        raise AssertionError("the run row was built with the log disabled")
-
-    monkeypatch.setattr(context_module, "_build_run_row", explode)
-    result = invoke(_FakeRunnable(a_payload(parsed=_Parsed())))
-
-    assert result.value is not None
-    assert current_call() is None
-
-# --------------------------------------------------------------------------
-# The sync wrapper (#434)
-# --------------------------------------------------------------------------
-
-
-@pytest.fixture
-def recorded_sync(monkeypatch, fake_run):
-    """`recorded`, for the product path: the gate forced open, the sync writer a list."""
-    rows = []
-
-    def capture(row):
-        rows.append(row)
-        return True
-
-    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
-    monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
-    )
-    monkeypatch.setattr(recorder, "record_call_sync", capture)
-    return rows
-
-
-class _FakeSyncRunnable:
-    """`_FakeRunnable` with `invoke`, which is what the product path calls."""
-
-    def __init__(self, payload=None, raises=None):
-        self.payload = payload
-        self.raises = raises
-
-    def invoke(self, prompt):
-        if self.raises is not None:
-            raise self.raises
-        return self.payload
-
-
-def invoke_sync(runnable, prompt="the prompt", stage="generate"):
-    return llm_call_sync(runnable, prompt, model_params=MODEL_PARAMS, stage=stage)
-
-
-def test_the_sync_wrapper_returns_the_call_s_own_value(recorded_sync):
-    """
-    Identity, not equality: wrapping must change nothing about the answer, and
-    an equal copy would be a change an `==` cannot see.
-    """
-    parsed = _Parsed()
-
-    result = invoke_sync(_FakeSyncRunnable(a_payload(parsed=parsed)))
-
-    assert result.value is parsed
-    assert [row.status for row in recorded_sync] == ["OK"]
-    assert recorded_sync[0].stage == "generate"
-    assert recorded_sync[0].case_id is None
-
-
-@pytest.mark.parametrize(
-    ("raised", "status"),
-    [
-        (ConnectionError("reset by peer"), "TRANSPORT_PROBLEM"),
-        (TimeoutError("no response in 120s"), "TIMEOUT"),
-    ],
-)
-def test_the_sync_wrapper_raises_the_call_s_own_exception(recorded_sync, raised, status):
-    """The very object the runnable raised, after its row is written."""
-    with pytest.raises(BaseException) as caught:
-        invoke_sync(_FakeSyncRunnable(raises=raised))
-
-    assert caught.value is raised
-    assert [row.status for row in recorded_sync] == [status]
-
-
-def test_the_sync_wrapper_logs_an_unparseable_response_and_still_raises(recorded_sync):
-    payload = a_payload(parsed=None, raw=a_message(content="I cannot answer that."),
-                        parsing_error="not valid JSON")
-
-    with pytest.raises(LlmResponseError):
-        invoke_sync(_FakeSyncRunnable(payload))
-
-    assert [row.status for row in recorded_sync] == ["STRUCTURE_PROBLEM"]
-    assert recorded_sync[0].raw_output == "I cannot answer that."
-
-
-def test_the_sync_wrapper_is_identical_when_the_log_is_off(monkeypatch):
-    """No row, no git, and the same object back — the fresh clone's state."""
     def explode():
         raise AssertionError("the run row was built with the log disabled")
 
@@ -774,11 +804,14 @@ def test_the_sync_wrapper_is_identical_when_the_log_is_off(monkeypatch):
         raise AssertionError("a row was written with the log disabled")
 
     monkeypatch.setattr(context_module, "_build_run_row", explode)
+    monkeypatch.setattr(recorder, "record_call", no_write)
     monkeypatch.setattr(recorder, "record_call_sync", no_write)
+    call = _CALLERS[flavour]
     parsed = _Parsed()
     raised = ConnectionError("reset by peer")
 
-    assert invoke_sync(_FakeSyncRunnable(a_payload(parsed=parsed))).value is parsed
+    assert call(_FakeRunnable(a_payload(parsed=parsed))).value is parsed
     with pytest.raises(ConnectionError) as caught:
-        invoke_sync(_FakeSyncRunnable(raises=raised))
+        call(_FakeRunnable(raises=raised))
     assert caught.value is raised
+    assert current_call() is None

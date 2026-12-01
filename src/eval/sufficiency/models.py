@@ -7,7 +7,7 @@ transformers, which pulls torch — measured at 8.34s on this machine when
 these types can therefore be tested without paying that, which is the same
 reasoning that split ``llm_config.py`` out of ``config.py``. Anything needing a
 model lives in :mod:`src.llm` instead — :mod:`src.llm.structured` is the one
-module in the repository that reaches ``ai_common``.
+module through which the judge reaches ``ai_common``.
 """
 from __future__ import annotations
 

@@ -2466,11 +2466,13 @@ per the priority order above.
   2026-08-26, one waiver written.
   - **Done:** the engines and the `DB_URL` gate, the three tables, Alembic and
     the applied migration, the repository layer, the `contextvar`, and
-    `llm_call()` wired at all five judge stage call sites; since #434 the sync
-    flavour, `llm_call_sync()`, wired at the product path's one call.
-  - **What is left:** the `httpx` patch installed from an entry point rather
-    than on import, and the enrichment sweep at exit and as a re-runnable
-    command.
+    `llm_call()` wired at all five judge stage call sites, the socket patch
+    (#432) and the entry-point seam that installs it (#433), and since #434 the
+    sync flavour, `llm_call_sync()`, wired at the product path's one call.
+  - **What is left:** case attribution and the deadline declaration (#435), and
+    the enrichment sweep at exit and as a re-runnable command (#436) — the
+    design doc's *Not built* row, which is the list to trust if the two
+    disagree.
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
@@ -2497,7 +2499,7 @@ per the priority order above.
   | module | holds |
   |---|---|
   | `channels.py` | `FUNCTION_CALLING`, `JSON_SCHEMA`, `TOOL_CALL_AUTO` — moved out of `llm_config.py`, which now imports them |
-  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the repository's only `ai_common` touchpoint |
+  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the judge's only `ai_common` touchpoint |
   | `call.py` | `llm_call`, `require_payload`, `LlmResponse`, `CallRecord`, `LlmResponseError`, `sum_costs` |
 
   `src/eval/sufficiency/llm.py` is now 158 lines against 695, holding only what

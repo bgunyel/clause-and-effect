@@ -17,6 +17,17 @@ survives and the row has a price — and it goes through
 field is the list now, and asking for the same list twice in two places with
 nothing checking they agree was the defect, not a safeguard.
 
+**What that gives up**, taken knowingly (#454 review round 1). The regex's list
+was *derived from the answer text*, so every citation it returned appeared in
+that text, spelled as written there, matched only for GDPR, CCPA and PIPEDA, and
+de-duplicated by ``dict.fromkeys``. The schema's list is the model's own, and
+code now enforces none of those four: it can name an article the answer never
+mentions, omit one it does, repeat one, or name another regulation — its field
+description *asks* for the format and for no repeats, and nothing checks the
+reply complied. What did not go is inline citation: ``SYSTEM_PROMPT``'s rule 2
+still asks the answer to cite as "REGULATION Article N"; only the trailing
+``"Citations:"`` section the regex read is gone.
+
 Future episodes will add: multi-hop reasoning, confidence scoring,
 conflicting-regulation detection, jurisdiction-aware generation.
 """

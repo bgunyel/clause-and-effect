@@ -2202,7 +2202,8 @@ the repository and engine boundary, and by the static
 `llm_call_sync()` and the generator's one call were checked against the code
 at the commit that added them (#434), by `tests/test_db_socket.py`'s sync wire
 test — the wrapper, the contextvar, the socket's sync branch and the row builder
-real, the two writers lists — by `tests/test_db_capture.py`'s identity tests and
+real, the two writers lists — by `tests/test_db_capture.py`'s wrapper tests,
+every one of which runs against both `llm_call()` and `llm_call_sync()`, and
 by `tests/test_generator.py`; none against live OpenRouter. Every statement
 about the enrichment sweep is still a specification.
 

@@ -82,9 +82,12 @@ gates on the golden set), `sufficiency/` (the LLM judge). Async throughout.
 
 **`src/llm/`** — the shared model-call tier, beside `config.py` because both the
 product path and the judge reach it: `channels.py` (how a model is asked for a
-schema), `structured.py` (`build_structured_llm` — the repository's only
-`ai_common` touchpoint), `call.py` (`llm_call` / `llm_call_sync` — invoke,
-time, log, unwrap; `CallRecord`, `LlmResponse`, `sum_costs`). Everything here encodes a fact about
+schema), `structured.py` (`build_structured_llm` — how the judge and the
+generator build a model, and their only `ai_common` touchpoint; `llm_config.py`,
+`compliance_agent.py` and some scripts still import it directly, which
+`git grep -lE "^\s*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
+`llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
+`sum_costs`). Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
 over it and holds only the judge's vocabulary — `JudgeResponseError`,
 `StageResponse`, the `stage=` labels.
