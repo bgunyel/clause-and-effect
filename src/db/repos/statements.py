@@ -389,6 +389,29 @@ def defer_enrichment(attempt_id: uuid.UUID) -> Update:
     return update(LlmAttempt.__table__).where(_unstamped(attempt_id)).values(**_looked_at())
 
 
+def newest_pending(llm_server: str) -> Select:
+    """
+    The generation id of the **newest** pending attempt: the sweep's control of
+    last resort (#436's review round 4, C1). When a pass's first rows fail with
+    nothing answered yet, the sweep cannot tell a block of failing rows from an
+    outage by asking the rows behind them, because a block old enough to come
+    first — rows written under a since-rotated key — can fill the whole pass.
+    The newest pending row was written after any such block, and is most often
+    inside the endpoint's lag, whose 404 is an answer. No floor: the control is
+    a fetch and writes nothing, so how recently the row was asked is no reason
+    to pass it over.
+    """
+    attempt = LlmAttempt.__table__.c
+    return (
+        select(attempt.generation_id)
+        .where(attempt.enriched_at.is_(None))
+        .where(attempt.generation_id.is_not(None))
+        .where(attempt.llm_server == llm_server)
+        .order_by(attempt.started_at.desc())
+        .limit(1)
+    )
+
+
 def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
     The sweep's working set: attempts with a generation id and no stamp, each
@@ -416,9 +439,10 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     first in every pass and ended every pass, for good: a head-of-line block,
     one row stopping the sweep. Now every write a pass lands, a deferral
     included, moves the row behind every row looked at before it, so a row's
-    own condition is met after the rows that were waiting longer, and holds
-    them up for one sweep at most — the first, when the row has not been
-    looked at yet; ``src.db.sweep`` says what still ends a pass. A row
+    own condition is met after the rows that were waiting longer. A row not
+    yet looked at can still come first, and what keeps it — or a block of
+    such rows — from holding up the rows behind it is the sweep's control,
+    not this order; ``src.db.sweep`` says what still ends a pass. A row
     whose own write the database refuses lands a deferral in its place
     (``enrich_attempts`` sets it aside), so the order reaches that row too.
     ``NULLS FIRST`` is spelled, because Postgres sorts nulls last ascending and

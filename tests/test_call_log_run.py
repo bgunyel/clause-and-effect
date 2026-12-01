@@ -474,6 +474,20 @@ def test_opting_out_on_a_disabled_log_still_says_one_line(events, caplog, flavou
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_unreachable_log_at_warm_up_is_still_swept_at_exit(enabled, events, flavour):
+    """
+    For the patch's reason, below: an exit can come hours after a warm-up that
+    failed once, and the database may be back. #436's review round 4 asked
+    whether a ``False`` verdict should skip the sweep; it should not.
+    """
+    enabled.verdict = False
+
+    run_seam(flavour, lambda: None)
+
+    assert "sweep" in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_an_unreachable_log_still_gets_the_patch(enabled, flavour):
     """
     The install is gated on ``is_enabled()``, never on the warm-up: one

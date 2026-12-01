@@ -203,11 +203,12 @@ class EnrichmentOutcome(Enum):
     ``enriched_at``, and it requires an outcome and writes it beside the stamp
     (#436). The deferring statement writes neither.
 
-    ``ABSENT`` is a 404 past the age bound. ``UNREACHABLE`` is a failure past
-    it — a status other than 200, 404, 401, 402 and 429, a 200 that is not a
+    ``ABSENT`` is a 404 past the age bound whose error names the generation
+    asked for. ``UNREACHABLE`` is a failure past it — a status other than 200,
+    404, 401, 402 and 429, a 404 naming no generation, a 200 that is not a
     record, a timeout or a transport failure — that was the row's and not the
     endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
-    #436's review rounds 2 and 3). Never ``ABSENT`` for a row the sweep did not reach
+    #436's review rounds 2 to 4). Never ``ABSENT`` for a row the sweep did not reach
     — that would assert the endpoint answered when it did not.
     """
 

@@ -20,7 +20,7 @@ hit ``--passes`` it is one pass more of the same work. After one that
 **stopped** — a refusal, an endpoint that failed its control, a pass that did
 not land — it most likely starts straight back into the same condition, on
 rows the floor has not held back, and stops the same way: after one refused
-fetch, or at most three failed ones, at a timeout each, writing nothing wrongly,
+fetch, or three failed ones, writing nothing wrongly,
 since a stop defers and never stamps. Its line is the exit's last sweep line,
 so read the command's own line above it for why the command stopped.
 

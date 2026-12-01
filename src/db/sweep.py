@@ -24,9 +24,22 @@ What each answer is written as (#23), per row, as an
 | answer | inside the give-up bound | past it | the pass |
 |---|---|---|---|
 | 200, a record | ``FOUND`` | ``FOUND`` | goes on |
-| 404 | deferred | ``ABSENT`` | goes on |
+| 404 naming the generation asked for | deferred | ``ABSENT`` | goes on |
 | refused: 401, 402, 429 | deferred | deferred | **ends** |
-| failed: any other status — a 5xx, a 400, a 403 —, a 200 that is not a record, or no answer (any ``httpx.RequestError``) | deferred | ``UNREACHABLE`` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+| failed: any other status — a 5xx, a 400, a 403 —, a 404 that names no generation, a 200 that is not a record, or no answer (any ``httpx.RequestError``) | deferred | ``UNREACHABLE`` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+
+**A 404 is an answer only when the generation endpoint gave it** (#436's
+review round 4, C2): its JSON error names the id asked for, as every 404 of
+the endpoint observed has, four of them on two dates. Any 404 stamped
+``ABSENT`` past the bound until then, so a moved route, a proxy or a CDN
+answering 404 to everything — the path form ``/generation/{id}`` already does,
+with ``"Not Found"`` — would have stamped a backlog *permanently gone*: F1's
+outage shape through the one door round 2 left open. Now such a 404 is a
+failure, which the control judges. **The trade:** if OpenRouter rewords the
+message so that it no longer names the id, every 404 becomes a failure — rows
+inside the lag are deferred as before, but a past-bound row the endpoint has no
+record of is stamped ``UNREACHABLE`` and not ``ABSENT``, and a pass of young
+rows ends on a failed control. Loudly: each such pass stops and says why.
 
 A **deferral** writes no stamp: it counts the look and sets the time the 60 s
 floor reads, and the row stays pending (``defer_enrichment``). The give-up
@@ -57,11 +70,14 @@ per row. Until review round 3 (F8) the second failure ended the pass without
 that control, so two rows that failed for good side by side — and a block of
 them, rows written under a since-rotated key — were deferred together, kept
 the same look and stayed side by side, and were never stamped: pending for
-ever, two of them fetched each sweep. With no answered id yet in the pass, two
-failures still end it unjudged; the order then puts them behind every
-never-looked row, so a later pass has an answered id to ask. A failure with no
-row after it gets one control fetch too, but only when a stamp hangs on it:
-past the bound, with an answered id to ask. Before round 2 a 5xx past the bound was stamped on
+ever, two of them fetched each sweep. With no answered id yet in the pass, the
+control is **the newest pending row**, read once a sweep, and failing that the
+pass's last row (review round 4, C1): until then two such failures ended the
+sweep, so a block of never-looked failing rows at the head of the order held
+the rows behind it for a sweep per pair. The newest row was written after any
+block old enough to come first, so it reaches past a block of any length. A
+failure with no row after it gets one control fetch too, but only when a stamp
+hangs on it: past the bound, with an answered id to ask. Before round 2 a 5xx past the bound was stamped on
 sight and the pass went on, so an outage stamped every past-bound row of the
 pass ``UNREACHABLE`` — a backlog of transients written as permanent verdicts,
 which the standalone mop-up, run *because* of an outage, would have done a
@@ -69,13 +85,18 @@ hundred rows at a time; and *no answer* ended the pass but stamped its one row,
 so every exit during an outage stamped one more.
 
 **What the control costs, and what it does not see — the trade, taken
-knowingly.** A failure costs one fetch more than it did: two timeouts, not one,
-at an exit during an outage that times out from its first fetch, and three
-when the pass had answered rows before the outage began. A failure with
-nothing answered in its pass — the only rows, or every other row also failing
-— is never stamped in that pass, and is fetched again at each sweep, behind
-every other row (the working set's order); it reaches a verdict in the first
-pass that also holds a row the endpoint answers. And a
+knowingly.** An outage costs three fetches before the sweep stops — two rows
+and a control — where it once cost one; at an exit whose fetches time out,
+that is three timeouts, each of them :data:`FETCH_TIMEOUT` per phase and not a
+deadline on the fetch, so a server that trickles bytes holds an exit longer.
+A failure that nothing in reach can judge — a lone failure at the end of a
+pass with no answered id, or a pair that is the pass's tail and holds the
+newest pending row — is never stamped in that pass, and is fetched again at
+each sweep, behind every other row; it reaches a verdict in the first pass
+that has something to compare it with. **The newest row can wedge it:** if
+that row fails on its own account, every control of last resort fails and
+every sweep that meets a head pair stops, until a newer row is written — which
+any run does. And a
 **transient** failure of one row while the endpoint answers the next — a 502
 on one fetch, a dropped connection — reads as the row's, and past the bound it
 is stamped ``UNREACHABLE`` from that one observation. The control separates
@@ -87,12 +108,13 @@ record* used to be its own row of the table, deferred for ever: now it is a
 failure like the rest, and reaches ``UNREACHABLE`` when the control says it is
 the row's.
 
-**A row's own condition holds up the rows behind it for one sweep at most.**
-The working set is ordered least recently looked at first, so every row a pass
-writes goes behind every row looked at before it; until round 2 it was oldest
-first, and a row with a lasting condition of its own came first in every pass
-and could end every pass. Now such a row is fetched after the rest, and judged
-there by the control. And a row whose write the database refuses is set aside as a deferral, not allowed to roll back the
+**A row's own condition does not hold up the rows behind it**, outside the
+wedge above and an outage. The working set is ordered least recently looked at
+first, so every row a pass writes goes behind every row looked at before it;
+until round 2 it was oldest first, and a row with a lasting condition of its
+own came first in every pass and could end every pass. A failing row, or a
+block of them, is judged where it stands by the control, and the pass goes on
+past it. And a row whose write the database refuses is set aside as a deferral, not allowed to roll back the
 pass (``enrich_attempts``). A promoted column is still written only when it
 has the column's type — ``latency`` when it is a number, ``routing_chain`` when
 it is a list — because a string bound to a ``Float`` would have its row's write
@@ -160,13 +182,19 @@ PASS_LIMIT = 100
 # Passes at an entry point's exit. One: an exit is not where a backlog is
 # cleared, and the standalone command is.
 EXIT_PASSES = 1
-# Per fetch, in seconds. Unmeasured: no round trip to this endpoint has been
-# timed, and the value only bounds how long one stalled fetch holds an exit.
+# Per phase of one fetch, in seconds — connect, write, pool, and each read —
+# which is what httpx's single-number timeout means: it is **not** a deadline
+# on the whole fetch, so a server that trickles bytes inside it holds a fetch
+# longer (#436's review round 4). Unmeasured: no round trip to this endpoint
+# has been timed.
 FETCH_TIMEOUT = 10.0
 # The statuses that are about the requester by definition — no key, no
 # credit, too fast — and never about the generation asked for. Every other
 # status but 200 and 404 is a failure the next fetch judges (module docstring).
 REFUSED = frozenset({401, 402, 429})
+# What `_Pass.control` asks for when only the newest pending row can judge the
+# failures waiting; the loop reads it, once a sweep, and `_Pass.choose` decides.
+NEWEST = "<the newest pending row>"
 
 
 @dataclass
@@ -219,17 +247,22 @@ class _Answer:
 
 class _SyncLog(Protocol):
     def pending_enrichment(self, llm_server: str, *, limit: int) -> list: ...
+    def newest_pending(self, llm_server: str) -> str | None: ...
     def enrich_attempts(self, writes: list[EnrichmentWrite]) -> EnrichmentLanded: ...
 
 
-def _read(response: httpx.Response | None, error: Exception | None) -> _Answer:
-    """What the endpoint said, or that it said nothing."""
+def _read(
+    generation_id: str, response: httpx.Response | None, error: Exception | None
+) -> _Answer:
+    """What the endpoint said about ``generation_id``, or that it said nothing."""
     if error is not None:
         return _Answer("failed", detail=type(error).__name__)
     assert response is not None
     status = response.status_code
     if status == 404:
-        return _Answer("absent")
+        if _names_the_generation(response, generation_id):
+            return _Answer("absent")
+        return _Answer("failed", detail="a 404 that is not the generation endpoint's")
     if status in REFUSED:
         return _Answer("refused", detail=str(status))
     if status != 200:
@@ -241,6 +274,28 @@ def _read(response: httpx.Response | None, error: Exception | None) -> _Answer:
     if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
         return _Answer("failed", detail="a 200 that is not a record")
     return _Answer("record", record=body)
+
+
+def _names_the_generation(response: httpx.Response, generation_id: str) -> bool:
+    """
+    Whether a 404 is the generation endpoint saying *no such generation*, and
+    not a route, a proxy or a CDN saying *no such page* (#436's review round 4,
+    C2). Observed four times on two dates: the three 404s inside the lag on
+    2026-09-05 (``generation_window.json`` in the observations) and an unknown
+    id on 2026-12-01 all answered
+    ``{"error": {"message": "Generation <id> not found", "code": 404}}``,
+    while the path form and an unknown route answered the same envelope with
+    ``"Not Found"``, naming no id. So the 404 counts only when its JSON error
+    names the id asked for. The id, and not the whole sentence, so that a
+    rewording that still names it changes nothing.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return isinstance(message, str) and generation_id in message
 
 
 def _number(value: Any) -> int | float | None:
@@ -271,17 +326,22 @@ class _Pass:
     loops drive — :meth:`take` each row's answer, fetch what :meth:`control`
     asks for and hand it to :meth:`judge_control`, and :meth:`close` at the
     end. Holds the failures still waiting for a verdict: one, or two before
-    the control that judges them.
+    the control that judges them. Built over the pass's rows, so that a
+    control can be a row further down when nothing has been answered yet.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, rows: list) -> None:
         self.writes: list[EnrichmentWrite] = []
         self.stop: str | None = None
+        self._rows = rows
+        self._taken = 0
         self._last_answered: str | None = None
+        self._control_asked = "an id it had answered"
         self._waiting: list[tuple[Any, str, bool, str]] = []
 
     def take(self, attempt_id: Any, generation_id: str, past_bound: bool, answer: _Answer) -> bool:
         """One row's answer; ``False`` when the pass ends here."""
+        self._taken += 1
         if answer.answered:
             self._judge(rows_own=True)
             self._last_answered = generation_id
@@ -293,14 +353,6 @@ class _Pass:
             self.stop = _refused(answer)
             return False
         self._waiting.append((attempt_id, generation_id, past_bound, answer.detail))
-        if len(self._waiting) == 2 and self._last_answered is None:
-            details = self._details()
-            self._judge(rows_own=False)
-            self.stop = (
-                "the generation endpoint failed twice in a row, with nothing answered "
-                f"in the pass to tell its fault from the rows' ({details})"
-            )
-            return False
         return True
 
     def control(self, *, last: bool = False) -> str | None:
@@ -309,21 +361,56 @@ class _Pass:
         Mid-pass, after two failures in a row, so that the pass neither ends on
         two rows' own failures nor goes on into an outage (#436's review round
         3, F8). At the end of the rows, for a failure no row followed, and only
-        when a stamp hangs on the verdict: the row is past the bound. Either
-        way only when the pass has an answered id to ask.
+        when a stamp hangs on the verdict: the row is past the bound, and the
+        pass has an answered id to ask.
+
+        **Two failures with nothing answered yet ask the newest pending row**
+        (#436's review round 4, C1) — :data:`NEWEST`, which the loop resolves
+        through :meth:`choose`. Until then they ended the sweep, so a block of
+        never-looked failing rows at the head of the order — rows written under
+        a since-rotated key — cost a whole sweep per pair, and the rows behind
+        it waited: three sweeps behind a block of six, measured by the review.
+        The newest pending row was written after any block old enough to come
+        first, however long the block. Answered, the failures were the rows'
+        own and the pass goes on; failed, it is most likely an outage, and the
+        sweep stops as on any failed control.
         """
-        if self._last_answered is None or not self._waiting:
+        if not self._waiting:
             return None
         if len(self._waiting) >= 2:
-            return self._last_answered
-        if last and self._waiting[0][2]:
+            if last:
+                # The control after the second failure was asked for then, and
+                # found nothing in reach: the pair is the pass's tail.
+                return None
+            if self._last_answered is not None:
+                self._control_asked = "an id it had answered"
+                return self._last_answered
+            return NEWEST
+        if last and self._waiting[0][2] and self._last_answered is not None:
+            self._control_asked = "an id it had answered"
             return self._last_answered
         return None
 
-    def judge_control(self, answer: _Answer) -> bool:
+    def choose(self, newest: str | None) -> str | None:
+        """
+        :data:`NEWEST` resolved: the newest pending row's id, unless it is one
+        of the failures waiting — or the read failed — and then the pass's last
+        row, if it is still to come. ``None`` when neither is there: the failures
+        are the tail of the pass, and nothing in reach can judge them.
+        """
+        if newest is not None and newest not in {w[1] for w in self._waiting}:
+            self._control_asked = "the newest pending row"
+            return newest
+        if self._taken < len(self._rows):
+            self._control_asked = "a later row"
+            return self._rows[-1][1]
+        return None
+
+    def judge_control(self, generation_id: str, answer: _Answer) -> bool:
         """The control's answer judges every failure waiting; ``False`` when the pass ends."""
         if answer.answered:
             self._judge(rows_own=True)
+            self._last_answered = generation_id
             return True
         details = self._details()
         self._judge(rows_own=False)
@@ -331,8 +418,8 @@ class _Pass:
             self.stop = _refused(answer)
         else:
             self.stop = (
-                "the generation endpoint failed a control fetch of an id it had "
-                f"answered ({details}; then {answer.detail})"
+                f"the generation endpoint failed a control fetch of {self._control_asked} "
+                f"({details}; then {answer.detail})"
             )
         return False
 
@@ -388,7 +475,7 @@ def _tally(writes: list[EnrichmentWrite], set_aside: frozenset, report: SweepRep
             logger.warning(
                 "Enrichment sweep: the database refused the %s write for attempt %s; "
                 "it was deferred instead.",
-                "deferral" if write.outcome is None else write.outcome.value, write.attempt_id,
+                write.outcome.value, write.attempt_id,
             )
         elif write.outcome is None:
             report.deferred += 1
@@ -424,8 +511,8 @@ def _fetch_sync(client: httpx.Client, key: str, generation_id: str) -> _Answer:
     try:
         response = client.get(GENERATION_URL, params={"id": generation_id}, headers=_headers(key))
     except httpx.RequestError as exc:
-        return _read(None, exc)
-    return _read(response, None)
+        return _read(generation_id, None, exc)
+    return _read(generation_id, response, None)
 
 
 async def _fetch_async(client: httpx.AsyncClient, key: str, generation_id: str) -> _Answer:
@@ -434,8 +521,8 @@ async def _fetch_async(client: httpx.AsyncClient, key: str, generation_id: str) 
             GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
         )
     except httpx.RequestError as exc:
-        return _read(None, exc)
-    return _read(response, None)
+        return _read(generation_id, None, exc)
+    return _read(generation_id, response, None)
 
 
 def sweep_sync(
@@ -458,27 +545,32 @@ def sweep_sync(
         return report
     owned = client is None
     client = client or httpx.Client(timeout=FETCH_TIMEOUT)
+    newest: str | None = NEWEST  # read at most once a sweep, and only when needed
     try:
         for _ in range(passes):
             rows = log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
-            this = _Pass()
+            this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
                 report.fetched += 1
                 answer = _fetch_sync(client, key, generation_id)
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()
+                if control is NEWEST:
+                    if newest is NEWEST:
+                        newest = log.newest_pending(LLM_SERVER)
+                    control = this.choose(newest)
                 if control is not None:
                     report.fetched += 1
-                    if not this.judge_control(_fetch_sync(client, key, control)):
+                    if not this.judge_control(control, _fetch_sync(client, key, control)):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
                     report.fetched += 1
-                    this.judge_control(_fetch_sync(client, key, control))
+                    this.judge_control(control, _fetch_sync(client, key, control))
             this.close()
             landed = log.enrich_attempts(this.writes)
             if not _after_pass(rows, this, landed, report):
@@ -505,27 +597,32 @@ async def sweep_async(
         return report
     owned = client is None
     client = client or httpx.AsyncClient(timeout=FETCH_TIMEOUT)
+    newest: str | None = NEWEST  # read at most once a sweep, and only when needed
     try:
         for _ in range(passes):
             rows = await log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
-            this = _Pass()
+            this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
                 report.fetched += 1
                 answer = await _fetch_async(client, key, generation_id)
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()
+                if control is NEWEST:
+                    if newest is NEWEST:
+                        newest = await log.newest_pending(LLM_SERVER)
+                    control = this.choose(newest)
                 if control is not None:
                     report.fetched += 1
-                    if not this.judge_control(await _fetch_async(client, key, control)):
+                    if not this.judge_control(control, await _fetch_async(client, key, control)):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
                     report.fetched += 1
-                    this.judge_control(await _fetch_async(client, key, control))
+                    this.judge_control(control, await _fetch_async(client, key, control))
             this.close()
             landed = await log.enrich_attempts(this.writes)
             if not _after_pass(rows, this, landed, report):

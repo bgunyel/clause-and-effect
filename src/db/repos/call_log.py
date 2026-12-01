@@ -113,12 +113,16 @@ def _first_try_failed(exc: Exception) -> None:
     whether these did is the retry's to settle (#436's review round 3, C9).
     Counted here, a pass the retry committed whole read *failed* in the exit
     report and failed the standalone command, with nothing lost.
-    """
-    from src.db.engine import redact
 
+    **The exception's type only, never its text** (#436's review round 4,
+    C10): a driver's message carries the statement's bound parameters, and a
+    sweep write's include the whole generation record and its
+    ``workspace_id``. This line is logged on every failed pass, not once per
+    kind like the ledger's, whose own copy of the text is #464's.
+    """
     logger.warning(
-        "Enrichment sweep: a pass's transaction failed (%s: %s); trying it once more, "
-        "a savepoint per write.", type(exc).__name__, redact(exc),
+        "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "
+        "a savepoint per write.", type(exc).__name__,
     )
 
 
@@ -198,6 +202,22 @@ class AsyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+
+    async def newest_pending(self, llm_server: str) -> str | None:
+        """
+        The newest pending attempt's generation id
+        (:func:`~src.db.repos.statements.newest_pending`), or ``None`` when
+        there is none or the read failed, which the ledger counts.
+        """
+        if not engine_module.is_enabled():
+            return None
+        try:
+            statement = statements.newest_pending(llm_server)
+            async with engine_module.get_async_engine().connect() as conn:
+                return (await conn.execute(statement)).scalar()
+        except Exception as exc:
+            LEDGER.record_failed(exc, what="newest pending", where=engine_module.safe_target())
+            return None
 
     async def enrich_attempts(
         self, writes: Sequence[statements.EnrichmentWrite]
@@ -506,6 +526,18 @@ class SyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+
+    def newest_pending(self, llm_server: str) -> str | None:
+        """See :meth:`AsyncCallLog.newest_pending`."""
+        if not engine_module.is_enabled():
+            return None
+        try:
+            statement = statements.newest_pending(llm_server)
+            with engine_module.get_sync_engine().connect() as conn:
+                return conn.execute(statement).scalar()
+        except Exception as exc:
+            LEDGER.record_failed(exc, what="newest pending", where=engine_module.safe_target())
+            return None
 
     def enrich_attempts(
         self, writes: Sequence[statements.EnrichmentWrite]

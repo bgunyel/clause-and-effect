@@ -531,6 +531,21 @@ def test_the_pending_set_implies_the_partial_index_predicate():
     assert "LIMIT" in compiled
 
 
+def test_the_newest_pending_row_is_one_generation_id_by_age_with_no_floor():
+    """
+    The sweep's control of last resort (#436's review round 4, C1): the
+    newest attempt still pending, so that it lies past any block of failing
+    rows old enough to come first. No floor, because it is fetched and never
+    written. The whole statement, as a literal.
+    """
+    assert sql(statements.newest_pending("openrouter")) == (
+        "SELECT llm_attempt.generation_id \nFROM llm_attempt \n"
+        "WHERE llm_attempt.enriched_at IS NULL AND llm_attempt.generation_id IS NOT NULL "
+        "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR "
+        "ORDER BY llm_attempt.started_at DESC \n LIMIT %(param_1)s::INTEGER"
+    )
+
+
 def test_the_pending_set_is_ordered_least_recently_looked_at_first():
     """
     #436's review round 2, C1: ordered oldest first alone, a row with a lasting
@@ -669,13 +684,14 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert resolve(enabled_log.record_call(a_call())) is False
     assert resolve(enabled_log.record_attempt(an_attempt())) is False
     assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
+    assert resolve(enabled_log.newest_pending("openrouter")) is None
     assert resolve(enabled_log.enrich_attempts(
         [statements.EnrichmentWrite(ATTEMPT_ID, None)]
     )) == statements.EnrichmentLanded(0)
-    # Six, one each: a sweep pass whose transaction fails is tried once more
+    # Seven, one each: a sweep pass whose transaction fails is tried once more
     # before it is given up, and only the retry's failure is counted — the
     # first is logged, since whether anything was lost is the retry's to say.
-    assert LEDGER.failed == 6
+    assert LEDGER.failed == 7
 
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
@@ -868,15 +884,19 @@ def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
 
 
 def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
-    """Not counted, and not silent either."""
+    """
+    Not counted, and not silent either — and by its type only (#436's review
+    round 4, C10): a driver's message carries the bound parameters, a sweep
+    write's the whole generation record, and this line is logged every pass.
+    """
     transaction(enabled_log, monkeypatch, fail_at={2})
 
     with caplog.at_level(logging.WARNING, logger="src.db.repos.call_log"):
         resolve(enabled_log.enrich_attempts(PASS))
 
     assert caplog.messages == [
-        "Enrichment sweep: a pass's transaction failed (OSError: server closed the "
-        "connection unexpectedly); trying it once more, a savepoint per write."
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
     ]
 
 

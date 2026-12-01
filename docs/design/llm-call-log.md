@@ -1798,9 +1798,9 @@ no-op. What each answer becomes:
 | answer | inside the bound | past it | the pass |
 |---|---|---|---|
 | 200, a record | `FOUND` | `FOUND` | goes on |
-| 404 | deferred | `ABSENT` | goes on |
+| 404 naming the generation asked for | deferred | `ABSENT` | goes on |
 | refused — 401, 402, 429 | deferred | deferred | **ends** |
-| failed — any other status (a 5xx, a 400, a 403), a 200 that is not a record, or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+| failed — any other status (a 5xx, a 400, a 403), a 404 naming no generation, a 200 that is not a record, or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
 
 - **`FOUND`**, at any age, writes `routing_chain` (`provider_responses[]`
   verbatim), `latency` and `generation_record` (the whole body). A promoted
@@ -1823,15 +1823,32 @@ no-op. What each answer becomes:
   Only those three: until review round 2 every status but 200, 404 and 5xx
   was a refusal, so a 400, 403 or 410 about one generation — a key since
   rotated is one plausible source — ended every pass on its row (F2).
+- **A 404 is an answer only when its JSON error names the generation asked
+  for** (round 4, C2). Every 404 of the endpoint observed does —
+  `"Generation <id> not found"`, three inside the lag on 2026-09-05 and an
+  unknown id on 2026-12-01 — while the path form and an unknown route answer
+  `"Not Found"`, naming none. Any 404 stamped `ABSENT` past the bound until
+  then, so a route, proxy or CDN answering 404 to everything would have
+  stamped a backlog *permanently gone*; now it is a failure the control
+  judges. The trade: a rewording that drops the id turns every 404 into a
+  failure, a past-bound row with no record is then stamped `UNREACHABLE`
+  rather than `ABSENT`, and passes of young rows stop on a failed control —
+  loudly, each stop saying why.
 - **A failure is judged by the fetch after it**, because one fetch cannot say
   whether it is the row's or the endpoint's. Answered — a record or a 404 —
   the failure was the row's, and past the bound it is stamped `UNREACHABLE`.
   After a second failure in a row the pass asks again for the id it last saw
   answered: answered, both failures were their rows' own; failed, the fault
   is the endpoint's, both rows are deferred and the pass ends, so an exit
-  during an outage waits out three timeouts at most and not a hundred. With
-  no answered id yet in the pass, two failures end it unjudged, and the order
-  puts them behind every never-looked row for the next. A failure with no row
+  during an outage waits out three timed-out fetches and not a hundred — each
+  timed out per phase by httpx, not by a deadline on the whole fetch. With
+  no answered id yet in the pass, the control is the newest pending row, read
+  once a sweep, and failing that the pass's last row (round 4, C1): until then
+  two such failures ended the sweep, and the review measured three sweeps lost
+  behind a never-looked block of six 403s. The newest row was written after
+  any block old enough to come first, so it reaches past a block of any
+  length; if that row fails on its own account, every sweep that meets a head
+  pair stops until a newer row is written. A failure with no row
   after it gets one control fetch too, only when it is past the bound. Until
   review round 3 (F8) the second failure ended the pass with no control, so
   two rows failing for good side by side — or a block of them, as a rotated
@@ -2575,7 +2592,16 @@ control and the ledger's count of a retried pass: 23 more mutations, each
 caught. On a throwaway Postgres 17.4, two past-bound rows failing side by side
 at every look, 400 and 502 alike, were stamped `UNREACHABLE` in the second of
 six sweeps, and a pass whose first transaction raised and whose retry
-committed left the ledger at 3 written and 0 failed. The record's contents and the
+committed left the ledger at 3 written and 0 failed. Review round 4 changed
+what a 404 must say and where the control comes from: 20 more mutations,
+each caught once two survivors were given tests. Its 404 rule rests on
+OpenRouter's 404s read live on 2026-12-01 — an unknown id answered
+`"Generation <id> not found"`, the path form and an unknown route `"Not Found"`,
+a malformed id a 400 — beside the three in-lag 404s archived on 2026-09-05.
+On a throwaway Postgres 17.4, `newest_pending` named the newest row; a sweep
+over six never-looked 403 rows ahead of three healthy ones found all three in
+its first pass and stopped nothing; and five past-bound rows answered by a
+route's 404 were stamped nothing. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*).
 
