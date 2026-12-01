@@ -138,7 +138,7 @@ class _FakeConnection:
 
     def execute(self, statement):
         self.calls.append("execute")
-        return SimpleNamespace(all=list)
+        return SimpleNamespace(all=list, scalar=lambda: None)
 
     def __enter__(self):
         return self
@@ -688,10 +688,12 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert resolve(enabled_log.enrich_attempts(
         [statements.EnrichmentWrite(ATTEMPT_ID, None)]
     )) == statements.EnrichmentLanded(0)
-    # Seven, one each: a sweep pass whose transaction fails is tried once more
-    # before it is given up, and only the retry's failure is counted — the
+    # Five writes, one each: a sweep pass whose transaction fails is tried once
+    # more before it is given up, and only the retry's failure is counted — the
     # first is logged, since whether anything was lost is the retry's to say.
-    assert LEDGER.failed == 7
+    # The two working-set reads are reads (#440), and never counted as writes.
+    assert (LEDGER.attempted, LEDGER.failed) == (5, 5)
+    assert (LEDGER.reads_attempted, LEDGER.reads_failed) == (2, 2)
 
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
@@ -1006,8 +1008,8 @@ def test_a_snapshot_counts_nothing_further_and_since_is_the_difference():
     assert (after.attempted, after.written, after.failed, after.failures) == (
         5, 4, 1, {"ValueError": 1}
     )
-    assert after.report("Call log, the exit sweep's writes") == (
-        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError)."
+    assert after.report("Call log, the exit sweep") == (
+        "Call log, the exit sweep: 4 of 5 writes landed; 1 failed (1× ValueError)."
     )
 
 
@@ -1094,3 +1096,169 @@ def test_resetting_the_ledger_keeps_the_same_object():
 
     assert LEDGER is before
     assert LEDGER.written == 0
+
+
+# --------------------------------------------------------------------------
+# The ledger's reads (#440): counted apart from the writes
+# --------------------------------------------------------------------------
+
+
+def test_a_read_that_ran_is_counted_as_a_read_and_never_as_a_write():
+    ledger = WriteLedger()
+    ledger.record_read()
+
+    assert (ledger.reads_attempted, ledger.reads_ran, ledger.reads_failed) == (1, 1, 0)
+    assert (ledger.attempted, ledger.written, ledger.failed, ledger.failures) == (0, 0, 0, {})
+
+
+def test_a_failed_read_is_counted_as_a_read_and_never_as_a_write():
+    """
+    #440: a failed read was booked through ``record_failed``, so a process that
+    only read reported "0 of 1 writes landed; 1 failed" — a write lost that was
+    never attempted.
+    """
+    ledger = WriteLedger()
+    ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
+
+    assert (ledger.reads_attempted, ledger.reads_ran, ledger.reads_failed) == (1, 0, 1)
+    assert ledger.read_failures == {"OSError": 1}
+    assert (ledger.attempted, ledger.written, ledger.failed, ledger.failures) == (0, 0, 0, {})
+
+
+def test_a_failed_write_never_moves_the_read_counts():
+    ledger = WriteLedger()
+    ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
+
+    assert (ledger.reads_attempted, ledger.reads_ran, ledger.reads_failed) == (0, 0, 0)
+    assert ledger.read_failures == {}
+
+
+def test_a_failed_read_says_read_once_per_kind(caplog):
+    ledger = WriteLedger()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            ledger.record_read_failed(
+                OSError("refused"), what="identity floor", where="host:5432/db"
+            )
+
+    assert caplog.messages == [
+        "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
+        "Further failures of this kind are counted, not logged."
+    ]
+
+
+def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(caplog):
+    """The two kinds' first-of-kind rules are apart, as their counts are."""
+    ledger = WriteLedger()
+    with caplog.at_level(logging.WARNING):
+        ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
+        ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
+
+    assert caplog.text.count("Call log write failed") == 1
+    assert caplog.text.count("Call log read failed") == 1
+
+
+def test_the_report_of_reads_only_says_no_write_was_attempted():
+    ledger = WriteLedger()
+    for _ in range(6):
+        ledger.record_read()
+    ledger.record_read_failed(OSError("refused"), what="t", where="t")
+
+    assert ledger.report() == (
+        "Call log: no writes were attempted; 6 of 7 reads ran; 1 failed (1× OSError)."
+    )
+
+
+def test_the_report_of_reads_only_with_no_failure():
+    ledger = WriteLedger()
+    for _ in range(2):
+        ledger.record_read()
+
+    assert ledger.report() == "Call log: no writes were attempted; 2 of 2 reads ran."
+
+
+def test_the_report_lists_each_kinds_failures_under_that_kind():
+    ledger = WriteLedger()
+    for _ in range(3):
+        ledger.record_written()
+    ledger.record_failed(ValueError("bad id"), what="t", where="t")
+    for _ in range(4):
+        ledger.record_read()
+    for _ in range(2):
+        ledger.record_read_failed(OSError("refused"), what="t", where="t")
+
+    assert ledger.report() == (
+        "Call log: 3 of 4 writes landed; 1 failed (1× ValueError); "
+        "4 of 6 reads ran; 2 failed (2× OSError)."
+    )
+
+
+def test_the_report_of_writes_and_reads_that_all_succeeded():
+    ledger = WriteLedger()
+    ledger.record_written()
+    ledger.record_read()
+
+    assert ledger.report() == "Call log: 1 of 1 writes landed; 1 of 1 reads ran."
+
+
+def test_the_report_of_writes_only_is_unchanged_with_a_failure():
+    ledger = WriteLedger()
+    ledger.record_written()
+    ledger.record_failed(OSError("refused"), what="t", where="t")
+
+    assert ledger.report() == "Call log: 1 of 2 writes landed; 1 failed (1× OSError)."
+
+
+def test_resetting_the_ledger_zeroes_the_reads_in_the_same_object():
+    before = LEDGER
+    LEDGER.record_read()
+    LEDGER.record_read_failed(OSError("x"), what="t", where="t")
+    reset_ledger()
+
+    assert LEDGER is before
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (0, 0, 0)
+    assert LEDGER.read_failures == {}
+    assert LEDGER.report() == "Call log: nothing was written (no writes were attempted)."
+
+
+def test_a_snapshot_and_since_carry_the_reads():
+    LEDGER.record_read()
+    before = LEDGER.snapshot()
+    LEDGER.record_read()
+    LEDGER.record_read_failed(OSError("x"), what="t", where="t")
+
+    assert (before.reads_attempted, before.reads_ran, before.reads_failed) == (1, 1, 0)
+    after = LEDGER.since(before)
+    assert (after.reads_attempted, after.reads_ran, after.reads_failed) == (2, 1, 1)
+    assert after.read_failures == {"OSError": 1}
+    assert after.report("Call log, the exit sweep") == (
+        "Call log, the exit sweep: no writes were attempted; 1 of 2 reads ran; "
+        "1 failed (1× OSError)."
+    )
+
+
+def test_the_working_set_reads_book_as_reads_when_they_run(enabled_log, recorded_connection):
+    resolve(enabled_log.pending_enrichment("openrouter", limit=10))
+    resolve(enabled_log.newest_pending("openrouter"))
+
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 2, 0)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
+
+
+def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeypatch, caplog):
+    unreachable(monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
+        assert resolve(enabled_log.newest_pending("openrouter")) is None
+
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
+    assert "Call log read failed (pending enrichment)" in caplog.text
+    assert "Call log write failed" not in caplog.text
+
+
+@pytest.mark.parametrize("flavour", [SyncCallLog, AsyncCallLog], ids=["sync", "async"])
+def test_a_working_set_read_under_pytest_books_nothing(flavour):
+    assert resolve(flavour().pending_enrichment("openrouter", limit=10)) == []
+    assert resolve(flavour().newest_pending("openrouter")) is None
+    assert (LEDGER.reads_attempted, LEDGER.attempted) == (0, 0)

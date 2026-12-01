@@ -1160,7 +1160,7 @@ of them.
 **Built 2026-08-26.** Three modules, and the split between the first two is what
 makes the layer checkable: `statements.py` builds SQLAlchemy Core constructs and
 never executes them, `call_log.py` executes them and carries the failure policy,
-`ledger.py` counts what did not land. A repository that built and executed in one
+`ledger.py` counts what did not land, and what did not run. A repository that built and executed in one
 method could only be checked against a database; this way the SQL the log is
 about to write is compiled to a string and asserted against, with no connection
 and no rows — which is the only way to see the two properties below at all.
@@ -1283,7 +1283,13 @@ The statement and connect timeouts above are what make the first rule
 achievable: an unreachable database must cause skipped writes, not a stalled run.
 
 **Built in `src/db/repos/ledger.py`**, as a process-wide `WriteLedger` counting
-attempted, written and failed, plus a count per exception type. It is per
+attempted, written and failed, plus a count per exception type — and, apart
+from those, the same for reads: attempted, ran and failed, with their own count
+per exception type (#440). A read never moves a write count. One ledger and one
+line, not a second ledger: a second would need its own reset and its own line at
+the seam, and would be a second singleton open to the rebinding trap `reset()`
+documents. The name stayed `WriteLedger` though it now counts reads, because the
+rename would be churn the fix did not need. It is per
 process rather than per run, because that is what a process can honestly claim:
 `llm_run` is a database row, and a run whose writes all failed has no row to
 attach a count to. `LEDGER.report()` is the first of the two lines the
@@ -2015,9 +2021,19 @@ Four rules hold across all seven:
 - **A failed read is `None`**, not an empty result. That differs from
   `pending_enrichment`, whose empty list is harmless when it is wrong. An empty
   bypass count is a clean bill of health, and a read that did not run must not
-  be able to issue one. The failure is counted in `LEDGER`, the ledger
-  `pending_enrichment` already reports to. So a failed read shows in the run's
-  ledger line as a write that did not land. The two reads that take a parameter
+  be able to issue one. The failure is counted in `LEDGER` **as a read**, apart
+  from the writes, and its first warning of a kind says *read* (#440); a read
+  that ran is counted too. `pending_enrichment` and `newest_pending` count the
+  same way. Until #440 a failed read was booked as a failed write, so a process
+  that only read reported *0 of 1 writes landed; 1 failed* — a write lost that
+  was never attempted. The run's line now reads, for example, *no writes were
+  attempted; 6 of 7 reads ran; 1 failed (1× OSError)*, and a process that wrote
+  and did not read gets the line it got before. A read skipped because the log
+  is disabled, or refused before any query, counts nothing. The exit sweep's
+  line prints when the sweep attempted a write or a read of it failed, and the
+  standalone command counts a failed read among the failures that set its exit
+  code, since a working set it could not read answers `[]`, as nothing pending
+  does. The two reads that take a parameter
   raise `ValueError` on a malformed one, before any query, since that is the
   caller's bug. An enum member is read as its `.value`, as the recorder
   writes it. A repeated candidate set, which would double its n, is refused.

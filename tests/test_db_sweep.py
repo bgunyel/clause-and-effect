@@ -1217,7 +1217,8 @@ def command(monkeypatch):
     def sweep_sync(log, *, passes):
         calls.append((type(log).__name__, passes))
         if state["log_failed"]:
-            LEDGER.record_failed(OSError("could not connect"), what="t", where="t")
+            # The working set's read, as the repository books it (#440).
+            LEDGER.record_read_failed(OSError("could not connect"), what="t", where="t")
         for _ in range(state["set_aside"]):
             LEDGER.record_failed(ValueError("JSONB refused it"), what="t", where="t")
         return sweep.SweepReport(stopped=state["stopped"], set_aside=state["set_aside"])
@@ -1293,6 +1294,7 @@ def test_a_failure_before_the_sweep_is_not_the_sweeps(command):
     """Counted from the sweep's start: an earlier failure is the run's, already reported."""
     module, _, _ = command
     LEDGER.record_failed(OSError("earlier"), what="t", where="t")
+    LEDGER.record_read_failed(OSError("earlier"), what="t", where="t")
 
     assert module.main([]) == 0
 
@@ -1334,7 +1336,7 @@ def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypat
     LEDGER.reset()
     try:
         assert enrichment_sweep.main([]) == 1
-        assert LEDGER.failed == 1
+        assert (LEDGER.reads_failed, LEDGER.failed) == (1, 0)
     finally:
         LEDGER.reset()
 

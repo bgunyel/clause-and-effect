@@ -1480,7 +1480,7 @@ METHODS = [
 @pytest.mark.parametrize("method, kwargs", METHODS, ids=[m for m, _ in METHODS])
 def test_no_read_reaches_a_database_under_pytest(flavour, method, kwargs):
     assert resolve(getattr(flavour(), method)(**kwargs())) is None
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 @pytest.mark.parametrize("method, kwargs", METHODS, ids=[m for m, _ in METHODS])
@@ -1492,13 +1492,13 @@ def test_a_failed_read_is_none_and_counted(flavour, enabled, monkeypatch, method
     monkeypatch.setattr(engine_module, "get_async_engine", explode)
 
     assert resolve(getattr(flavour(), method)(**kwargs())) is None
-    assert LEDGER.failed == 1
+    assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 
 def test_calling_the_pin_read_without_a_regime_is_refused(flavour, enabled):
     with pytest.raises(TypeError, match="regime"):
         resolve(flavour().pin_read(declaration=declaration(), run_ids=[RUN]))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_the_pin_reads_regime_parameter_has_no_default(flavour):
@@ -1521,7 +1521,7 @@ def test_a_malformed_pin_read_raises_before_any_query(flavour, enabled, fields, 
 
     with pytest.raises(ValueError, match=message):
         resolve(flavour().pin_read(**kwargs))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_the_pin_read_runs_its_attempts_then_its_bypass_and_shapes_both(flavour, enabled, monkeypatch):
@@ -1532,6 +1532,8 @@ def test_the_pin_read_runs_its_attempts_then_its_bypass_and_shapes_both(flavour,
     assert result.outcome is pr.Outcome.MEMBER
     assert result.bypass == {(RUN, "minimax/minimax-m3"): 2}
     assert result.passed is False
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
     assert "JOIN llm_call" in sql(connection.executed[0])
     assert "llm_attempt.call_id IS NULL" in sql(connection.executed[1])
     assert connection.options == [{"isolation_level": "REPEATABLE READ"}]
@@ -1549,13 +1551,13 @@ def test_a_git_that_cannot_answer_fails_the_read_and_not_the_caller(flavour, ena
     ))
 
     assert result is None
-    assert LEDGER.failed == 1
+    assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 
 def test_the_positive_control_refuses_bad_names_before_any_query(flavour, enabled):
     with pytest.raises(ValueError, match="comparisons"):
         resolve(flavour().positive_control(model=MODEL, channel=CHANNEL, reference=PARASAIL, comparisons=[PARASAIL], run_ids=[RUN]))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_the_difficulty_read_shapes_what_it_executed(flavour, enabled, monkeypatch):
@@ -1800,7 +1802,7 @@ def test_the_difficulty_read_refuses_unpinned_cases_before_any_query(flavour, en
         resolve(flavour().failure_rate_against_difficulty(
             regime=pr.Regime.ORGANIC, run_ids=[RUN], cases=dict(QUOTES.cases), count_tokens=words
         ))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_r_g_s_count_under_a_pin_is_the_cells_own_non_served_attempts():
@@ -1895,7 +1897,7 @@ def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled):
 
     with pytest.raises(ValueError, match="tuples"):
         resolve(flavour().pin_read(declaration=bad, regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ancestry))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 # --------------------------------------------------------------------------
@@ -2136,7 +2138,7 @@ def test_a_parameter_that_cannot_be_called_is_refused_before_any_query(flavour, 
 
     with pytest.raises(ValueError, match=f"{field} must be callable"):
         resolve(getattr(flavour(), method)(**kwargs))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_the_shapings_refuse_a_parameter_that_cannot_be_called():

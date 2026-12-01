@@ -544,8 +544,59 @@ def test_the_exit_sweeps_writes_are_reported_apart_from_the_runs(
 
     assert [r.getMessage() for r in seam_records(caplog)][:2] == [
         "Call log: nothing was written (no writes were attempted).",
-        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError).",
+        "Call log, the exit sweep: 4 of 5 writes landed; 1 failed (1× ValueError).",
     ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exit_sweep_whose_working_set_could_not_be_read_has_a_line(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    #440: the working-set read's failure was a write's, so the sweep's line
+    appeared for it. Counted as a read now, it must still appear: a sweep that
+    could not reach the database wrote nothing, and saying nothing would be the
+    silent failure the ledger exists to prevent.
+    """
+    def sweep_fails_to_read():
+        LEDGER.record_read_failed(OSError("could not connect"), what="t", where="t")
+
+    async def sweep_fails_to_read_async():
+        sweep_fails_to_read()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_fails_to_read_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_fails_to_read)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour)
+
+    assert [r.getMessage() for r in seam_records(caplog)][:2] == [
+        "Call log: nothing was written (no writes were attempted).",
+        "Call log, the exit sweep: no writes were attempted; 0 of 1 reads ran; "
+        "1 failed (1× OSError).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exit_sweep_that_only_read_an_empty_working_set_has_no_line(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """Every exit reads the working set; one that ran and found nothing is no news."""
+    def sweep_reads():
+        LEDGER.record_read()
+
+    async def sweep_reads_async():
+        sweep_reads()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_reads_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_reads)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour)
+
+    lines = [r.getMessage() for r in seam_records(caplog)]
+    assert lines[0] == "Call log: nothing was written (no writes were attempted)."
+    assert not any(line.startswith("Call log, the exit sweep") for line in lines)
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -556,7 +607,7 @@ def test_a_run_whose_sweep_wrote_nothing_has_no_sweep_line(enabled, caplog, flav
 
     lines = [r.getMessage() for r in seam_records(caplog)]
     assert lines[0] == "Call log: 1 of 1 writes landed."
-    assert not any(line.startswith("Call log, the exit sweep's") for line in lines)
+    assert not any(line.startswith("Call log, the exit sweep") for line in lines)
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])

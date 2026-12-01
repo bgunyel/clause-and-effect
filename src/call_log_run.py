@@ -169,7 +169,7 @@ _COUNTING = False
 # own (#436's review round 5, C9).
 _BEFORE_SWEEP = None
 _PASSED_BEFORE_SWEEP: int | None = None
-SWEEP_LEDGER_LABEL = "Call log, the exit sweep's writes"
+SWEEP_LEDGER_LABEL = "Call log, the exit sweep"
 
 
 def entered() -> bool:
@@ -308,6 +308,13 @@ def _report() -> None:
     exit — are printed apart, on a line labelled as the sweep's and only when
     it attempted any (#436's review round 5, C9). Until then a run that wrote
     nothing reported the sweep's four writes and one failure as its own.
+
+    **Or when its working-set read failed** (#440). That failure was counted as
+    a write, so it reached this line; counted as a read it must still reach
+    it, or a sweep that could not read the database would leave no line at
+    all. A read that ran is no news — every enabled exit makes one — so it
+    alone prints nothing, as before. The line carries the sweep's reads as
+    well as its writes, so the label names the sweep and not its writes.
     """
     from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
     from src.db.repos.ledger import LEDGER
@@ -317,7 +324,7 @@ def _report() -> None:
     else:
         logger.info(_BEFORE_SWEEP.report())
         swept = LEDGER.since(_BEFORE_SWEEP)
-        if swept.attempted:
+        if swept.attempted or swept.reads_failed:
             logger.info(swept.report(SWEEP_LEDGER_LABEL))
     logger.info(seam_counters_line(_PASSED_BEFORE_SWEEP) if _COUNTING else SOCKET_OFF_LINE)
     logger.info(UNATTRIBUTED.report())
