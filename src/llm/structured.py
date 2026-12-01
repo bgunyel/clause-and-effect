@@ -54,7 +54,7 @@ def _warn_outside_the_seam() -> None:
     no entry-point seam open (#12, #433).
 
     **Here, and not in** :func:`~src.llm.call.llm_call`: the probes under
-    ``scripts/`` that build here call ``ainvoke`` themselves and never reach the
+    ``scripts/`` that build here call the model themselves and never reach the
     wrapper — ``git grep "build_structured_llm(" scripts/`` lists them; no
     count is given, because the last one written here was wrong by two (#450
     review round 2) — and ``get_llm`` beneath this is ``ai_common``'s and not
