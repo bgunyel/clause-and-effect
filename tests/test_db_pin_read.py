@@ -1120,6 +1120,34 @@ def test_with_no_planted_pin_the_control_is_unchecked_not_run_or_passed():
     assert control(rows).outcome is pr.ControlOutcome.ATTRIBUTION_UNCHECKED
 
 
+def test_the_control_reads_a_call_that_sent_no_provider_object_as_organic():
+    """
+    Every organic row here is SQL NULL, a call that sent no ``provider``
+    object. Read as an unknown regime, the control would be *not run* (#439).
+    """
+    rows = PLANTED + organic(PARASAIL, 2, status="STRUCTURE_PROBLEM", requested_provider=None) + organic(PARASAIL, 2, requested_provider=None) + organic(VENICE, 4, requested_provider=None) + organic(CORE, 3, requested_provider=None) + organic(CORE, 1, status="STRUCTURE_PROBLEM", requested_provider=None)
+
+    result = control(rows)
+
+    assert result.outcome is pr.ControlOutcome.AGREES
+    assert result.rates == {PARASAIL: (2, 4), VENICE: (0, 4), CORE: (1, 4)}
+    assert result.n_unknown_regime == 0
+
+
+def test_an_empty_only_on_the_reference_is_an_unknown_regime_and_does_not_run_the_control():
+    """
+    What OpenRouter does with ``only: []`` is not observed, so those rows are
+    not organic. The trade: a probe could relax that (#439).
+    """
+    rows = PLANTED + organic(PARASAIL, 4, requested_provider={"only": []}) + organic(VENICE, 4) + organic(CORE, 4)
+
+    result = control(rows)
+
+    assert result.outcome is pr.ControlOutcome.NOT_RUN
+    assert result.unserved == (PARASAIL,)
+    assert result.n_unknown_regime == 4
+
+
 @pytest.mark.parametrize("comparisons", [(), (PARASAIL,), (VENICE, VENICE), "Venice"])
 def test_malformed_comparisons_are_refused(comparisons):
     with pytest.raises(ValueError, match="comparisons"):
@@ -1247,7 +1275,7 @@ def test_failures_are_pooled_across_providers_per_case_in_difficulty_order():
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     rows = [
         (None, 1, None, None, None, None, 200, None),
-        served("gdpr_art5_case1", routing={"only": []}),
+        served("gdpr_art5_case1", routing={"only": VENICE}),
         served("gdpr_art5_case1", routing={"only": [VENICE], "allow_fallbacks": False}),
         served("gdpr_art5_case1", provider=None, http=None),
         served(None),
@@ -1263,6 +1291,29 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
         result.n_not_served, result.n_no_case, result.n_unresolved_case,
     ) == (1, 1, 1, 1, 1, 2)
     assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
+
+
+def test_difficulty_reads_a_call_that_sent_no_provider_object_as_organic():
+    """SQL NULL is a call that sent no ``provider`` object (#439)."""
+    rows = [served("gdpr_art5_case1", routing=None)]
+
+    result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
+
+    assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
+    assert (result.n_unknown_regime, result.n_other_regime) == (0, 0)
+
+
+def test_difficulty_counts_an_empty_only_as_an_unknown_regime_until_observed():
+    """
+    What OpenRouter does with ``only: []`` is not observed. The trade: it is
+    refused rather than read as organic, and a probe could relax it (#439).
+    """
+    rows = [served("gdpr_art5_case1", routing={"only": []})]
+
+    result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
+
+    assert result.points == ()
+    assert (result.n_unknown_regime, result.n_other_regime) == (1, 0)
 
 
 def test_difficulty_is_measured_on_the_pinned_quote_and_nowhere_else():

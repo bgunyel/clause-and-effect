@@ -619,9 +619,11 @@ def _only_of(requested_provider: Any) -> Any:
     the column's only writer and copies ``model_args["provider"]`` as the
     config holds it, and ``model_args`` is the request body; nothing else puts
     a ``provider`` object on the request. So NULL is a call that sent none,
-    which is routing with no ``only``. The column and its write both predate
-    every config that sends a ``provider`` object, so no older row is NULL
-    for want of recording (#439, decision 1).
+    which is routing with no ``only``. Nor is an older row NULL for want of
+    recording: the column was created in ``b54661c`` (migration
+    ``f5c1763874f3``), nothing outside ``src/db/`` wrote call rows until the
+    recorder arrived in ``321ad90`` an hour later, and the recorder wrote the
+    column from that commit on (#439, decision 1).
 
     Unreadable is a request that is neither NULL nor an object, an ``only``
     that is not a list of strings, and an **empty** ``only``.
