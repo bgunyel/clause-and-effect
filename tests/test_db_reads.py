@@ -497,6 +497,8 @@ def test_a_call_that_sent_no_provider_object_is_organic_routing():
     The recorder writes ``requested_provider`` from ``model_args["provider"]``,
     and nothing else puts a ``provider`` object on the request, so SQL NULL is a
     call that sent none: organic routing, a known regime (#439, decision 1).
+    The trade: it did not send ``require_parameters``, and it pools with calls
+    that did (#473).
     """
     rows = [(RUN_A, False, "m", None, "injected", "Baidu", 3)]
 
@@ -767,7 +769,11 @@ def test_a_boolean_status_is_an_unreadable_chain_and_not_a_try_that_served():
 
 
 def test_a_chain_of_a_call_that_sent_no_provider_object_is_read_as_organic():
-    """SQL NULL is a call that sent no ``provider`` object: organic (#439)."""
+    """
+    SQL NULL is a call that sent no ``provider`` object: organic (#439). The
+    trade: it did not send ``require_parameters``, and it pools with calls that
+    did (#473).
+    """
     rows = [(False, "m", None, False, [entry("Parasail", 429), entry("Venice", 429)], 3)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={"m": [{"Venice"}]})

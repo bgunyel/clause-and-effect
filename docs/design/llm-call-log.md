@@ -2070,7 +2070,15 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   It is read off the **contents** of `only`. *Forced* is one provider with
   `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`, and a
   null `requested_provider` is organic, since the recorder, its only writer,
-  writes null for a call that sent no `provider` object. Anything else is
+  writes null for a call that sent no `provider` object. That the body
+  carries exactly what `model_args` holds was observed by
+  `scripts/probe_wire_params.py`, whose control sent no `provider` once it
+  was removed from `model_args` (dev-log 2026-08-25 session 1, item 2). Pooling
+  null is a trade: a null request did not send `require_parameters`, which is
+  what keeps a provider that ignores `response_format` out, and organic pools
+  it with requests that did. No row should be null, since every config has
+  sent the object since before the recorder's first row (derived from git
+  history, not counted); #473 owns whether organic should split on it. Anything else is
   another routing, counted and never pooled. That includes a config pin and
   an `only` of one provider that allows fallbacks. An empty `only` is not
   another routing but an unknown regime, alongside a request that cannot be

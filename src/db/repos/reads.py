@@ -547,8 +547,10 @@ class ProviderVariance:
     - ``n_unknown_regime``: ``requested_provider`` holds no readable ``only``
       (see ``_only_of``), so what the call asked for is not known. A null
       request is not one of them: it is a call that sent no ``provider``
-      object, which is organic routing. An empty ``only`` is one, because
-      what OpenRouter does with it has not been observed (#439).
+      object, which is organic routing, grouped with requests that sent
+      ``require_parameters`` (a trade ``_only_of`` states, #473). An empty
+      ``only`` is one, because what OpenRouter does with it has not been
+      observed (#439).
     - ``n_headerless``: the request did not carry the header. Under it,
       ``served_provider`` may be read from the body alone, a different
       observation state, so the two conditions are not pooled.
@@ -618,12 +620,32 @@ def _only_of(requested_provider: Any) -> Any:
     **SQL NULL is organic routing, not an unknown regime.** The recorder is
     the column's only writer and copies ``model_args["provider"]`` as the
     config holds it, and ``model_args`` is the request body; nothing else puts
-    a ``provider`` object on the request. So NULL is a call that sent none,
-    which is routing with no ``only``. Nor is an older row NULL for want of
-    recording: the column was created in ``b54661c`` (migration
-    ``f5c1763874f3``), nothing outside ``src/db/`` wrote call rows until the
-    recorder arrived in ``321ad90`` an hour later, and the recorder wrote the
-    column from that commit on (#439, decision 1).
+    a ``provider`` object on the request. That last step is observed, not only
+    read off the code: ``scripts/probe_wire_params.py`` kept the wire body of
+    8 of 8 panelists on both channels, each carrying ``"provider":
+    {"require_parameters": true}``, and its control, one entry with
+    ``provider`` removed from ``model_args``, sent a body with none
+    (``docs/dev-log/devlog_2026-08-25_session-1.md``, item 2). That is the
+    judge's construction path on OpenRouter; the recorder's copy is still
+    code-read. So NULL is a call that sent none, which is routing with no
+    ``only``. Nor is an older row NULL for want of recording: the column was
+    created in ``b54661c`` (migration ``f5c1763874f3``), nothing outside
+    ``src/db/`` wrote call rows until the recorder arrived in ``321ad90`` an
+    hour later, and the recorder wrote the column from that commit on (#439,
+    decision 1).
+
+    **That is a trade too.** Organic pools every request with no ``only``, so
+    NULL now pools with ``{"require_parameters": true}``, the request every
+    config sends (``llm_config.py``, ``model_args``). A call that sent no
+    ``provider`` object did not send ``require_parameters``, so it could be
+    routed to a provider that ignores ``response_format`` and answers in
+    prose, which is the failure that constraint keeps out. Before #439 such a
+    call was refused as an unknown regime. No row should be NULL: the config
+    has sent the object since ``b2c92df`` (2026-08-23), before the recorder's
+    ``321ad90`` (2026-08-26); ``git log -S`` finds it added once and never
+    removed; and the recorder is the only writer. That is derived from
+    history, not counted in the table.
+    Whether organic should split on ``require_parameters`` is #473's.
 
     Unreadable is a request that is neither NULL nor an object, an ``only``
     that is not a list of strings, and an **empty** ``only``.
@@ -737,7 +759,8 @@ class JointRefusal:
     Excluded, each attempt once, under the first ground in this order:
     ``n_unattributed`` (no call row), ``n_unknown_regime`` (no readable
     ``only``, an empty one included, as in :class:`ProviderVariance`; a null
-    ``requested_provider`` is organic and is not counted here), ``n_unswept``
+    ``requested_provider`` is organic, the trade ``_only_of`` states, and is
+    not counted here), ``n_unswept``
     (``enriched_at`` null, since the chain is phase 2), ``n_no_chain`` (swept
     and no chain, or an empty one), ``n_unreadable_chain`` (not a list of
     objects each with a string ``provider_name`` and an integer ``status``),

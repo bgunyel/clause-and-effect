@@ -205,6 +205,9 @@ class Regime(Enum):
     - **organic**: no ``only`` at all. A null routing request is organic: the
       recorder writes the column from ``model_args["provider"]`` and is its
       only writer, so null is a call that sent no ``provider`` object (#439).
+      The trade: a null request did not send ``require_parameters``, and it
+      pools with requests that did. No row should be null; ``reads._only_of``
+      states the evidence and the trade, and #473 owns whether to split them.
 
     Anything else is neither. An ``only`` of two or more providers is a config
     pin, the acceptable set, and a one-provider ``only`` that allows fallbacks

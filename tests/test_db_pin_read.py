@@ -596,6 +596,8 @@ def test_a_call_that_sent_no_provider_object_is_organic_routing():
     SQL NULL is a call that sent no ``provider`` object, since the recorder is
     the column's only writer and copies ``model_args["provider"]`` (#439). In
     an organic read it is the cell's; in a forced read it is the other regime.
+    The trade: these 29 calls did not send ``require_parameters``, and they
+    count toward an organic cell's n beside calls that did (#473).
     """
     organic = read(cell(requested_provider=None), regime=pr.Regime.ORGANIC)
     forced = read(cell(requested_provider=None))
@@ -1124,6 +1126,8 @@ def test_the_control_reads_a_call_that_sent_no_provider_object_as_organic():
     """
     Every organic row here is SQL NULL, a call that sent no ``provider``
     object. Read as an unknown regime, the control would be *not run* (#439).
+    The trade: such a call did not send ``require_parameters``, and it pools
+    with calls that did (#473).
     """
     rows = PLANTED + organic(PARASAIL, 2, status="STRUCTURE_PROBLEM", requested_provider=None) + organic(PARASAIL, 2, requested_provider=None) + organic(VENICE, 4, requested_provider=None) + organic(CORE, 3, requested_provider=None) + organic(CORE, 1, status="STRUCTURE_PROBLEM", requested_provider=None)
 
@@ -1304,7 +1308,11 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
 
 
 def test_difficulty_reads_a_call_that_sent_no_provider_object_as_organic():
-    """SQL NULL is a call that sent no ``provider`` object (#439)."""
+    """
+    SQL NULL is a call that sent no ``provider`` object (#439). The trade: it
+    did not send ``require_parameters``, and it pools with calls that did
+    (#473).
+    """
     rows = [served("gdpr_art5_case1", routing=None)]
 
     result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
