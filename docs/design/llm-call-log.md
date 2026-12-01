@@ -382,7 +382,9 @@ The product path is **synchronous**: `generator.py` calls `.invoke()`, and
 `llm_call()` and `llm_call_sync()` (`src/llm/call.py`, #434), sharing one
 recording path — `recorder.build_call_row` for the row, and
 `recorder.record_call_sync` for the sync one's write. The two bodies differ only
-by `await`, and are written out twice as the repositories are: a shared body
+by `await` and the names it forces — `ainvoke` against `invoke`, `record_call`
+against `record_call_sync`, an `async def` against a `def` — and are written
+out twice as the repositories are: a shared body
 would need a generator driven by two trampolines, or the sync path running the
 async one under `asyncio.run`, which a caller already inside a loop cannot do
 and which would hide the socket's sync-client branch behind an async wrapper it
@@ -2066,9 +2068,9 @@ match, and no number was spent.
   run with `DB_URL` set is the observation, and its exit report, set against a
   row count, is what to read. The product path's `llm_call_sync()` (#434) is
   tested over `httpx.MockTransport` on the sync client and has written no live
-  row. The enrichment sweep (#436) is unbuilt, so no attempt row is enriched. Rows written before the seam existed keep
-  `finished_at` and `llm_run.seam_*` null, and read as runs that did not
-  finish.
+  row. The enrichment sweep (#436) is unbuilt, so no attempt row is enriched.
+  Rows written before the seam existed keep `finished_at` and `llm_run.seam_*`
+  null, and read as runs that did not finish.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular

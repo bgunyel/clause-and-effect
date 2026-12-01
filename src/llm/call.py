@@ -539,8 +539,9 @@ def llm_call_sync(
     generator driven by two trampolines, or the sync path would have to run the
     async one under ``asyncio.run`` — which the product path cannot do from
     inside a caller's loop, and which would put the socket's sync-client branch
-    behind an async wrapper it never sees in production. Two forty-line bodies
-    that differ by one keyword are cheaper to read than either.
+    behind an async wrapper it never sees in production. Two bodies that differ
+    by ``await`` and the three names it forces — ``async def record``,
+    ``ainvoke``, ``record_call`` — are cheaper to read than either.
 
     ``stage`` is ``"generate"`` from :mod:`~src.clause_and_effect.generators`,
     the one call site (design §Schema, decision of 2026-09-05 on #8). The case

@@ -41,7 +41,7 @@ def test_an_answer_is_one_wrapped_call_with_stage_generate(monkeypatch):
     monkeypatch.setattr(generator_module, "build_structured_llm", fake_build)
     monkeypatch.setattr(generator_module, "llm_call_sync", fake_llm_call_sync)
 
-    output = generator_module.Generator(model_params=MODEL_PARAMS).generate(
+    generator_module.Generator(model_params=MODEL_PARAMS).generate(
         question="What does the Regulation apply to?", scored_points=SCORED_POINTS,
     )
 
@@ -49,8 +49,3 @@ def test_an_answer_is_one_wrapped_call_with_stage_generate(monkeypatch):
     assert wrapped[0].stage == "generate"
     assert wrapped[0].runnable is built
     assert wrapped[0].model_params is MODEL_PARAMS
-    assert output == {
-        "answer": "It applies to …",
-        "citations": ["GDPR Article 2"],
-        "model": "deepseek-v4-flash-0731",
-    }

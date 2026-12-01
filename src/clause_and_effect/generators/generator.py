@@ -65,9 +65,6 @@ class Generator:
     def __init__(self, model_params: Dict[str, Any]):
         self.model_params = model_params
         self.model_name = model_params['model']
-        # Built once: `build_structured_llm` hands `get_llm` a copy of
-        # `model_args`, so a second build would not lose the sampling, but there
-        # is no second build to make.
         self.structured_llm = build_structured_llm(model_params, GeneratedAnswer)
 
 

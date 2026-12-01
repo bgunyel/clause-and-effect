@@ -2466,17 +2466,18 @@ per the priority order above.
   2026-08-26, one waiver written.
   - **Done:** the engines and the `DB_URL` gate, the three tables, Alembic and
     the applied migration, the repository layer, the `contextvar`, and
-    `llm_call()` wired at all five judge stage call sites.
-  - **What is left:** the **sync flavour** and its product-path call sites, the
-    `httpx` patch installed from an entry point rather than on import, and the
-    enrichment sweep at exit and as a re-runnable command.
-  - **The sync flavour is blocked on a decision, not on work.**
+    `llm_call()` wired at all five judge stage call sites; since #434 the sync
+    flavour, `llm_call_sync()`, wired at the product path's one call.
+  - **What is left:** the `httpx` patch installed from an entry point rather
+    than on import, and the enrichment sweep at exit and as a re-runnable
+    command.
+  - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
-    answer, billed and discarded**. Wrapping it means logging a call that should
-    not exist. Delete it, use it, or decide it stays; then the wrapper goes on.
-    Found 2026-08-26 while looking for the product path's call sites, which is
-    itself an argument for the log.
+    answer, billed and discarded**.~~ **Done #434** (decided on #8, 2026-09-05):
+    the structured call is the one kept, and the free-text call went. Found
+    2026-08-26 while looking for the product path's call sites, which is itself
+    an argument for the log.
   - **The timed region must exclude the write**, or every latency number in the
     eval becomes a latency-plus-bookkeeping number.
   - The first logged panel run is what answers the question the whole log was
@@ -2816,10 +2817,11 @@ deliberately deferred into this work rather than done piecemeal.
   the same name and no stated rule read as an accident later. Note both are run
   as `python -m`; a path invocation of `scripts/` fails because `pythonpath` in
   `pyproject.toml` is pytest-only.
-- [ ] `Generator.generate` (`src/clause_and_effect/generators/generator.py`)
+- [x] ~~`Generator.generate` (`src/clause_and_effect/generators/generator.py`)
   computes `structured_response` but never uses it, and `total_tokens` is dead.
   Token/cost accounting is not wired — needed for the operational cost metric
-  above.
+  above.~~ **Done #434:** one structured call through `llm_call_sync()`, whose
+  `llm_call` row carries the cost and tokens; `total_tokens` is gone.
 - [x] ~~`generate_gdpr_articles.py` has no corpus-level invariant: it printed
   `✅ Wrote 1 articles` and exited 0 while the corpus was collapsed.~~ **Done
   2026-08-06** (`b4265f9`). `_check_invariants` enforces 99 articles numbered
