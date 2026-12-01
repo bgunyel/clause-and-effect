@@ -626,9 +626,13 @@ def _only_of(requested_provider: Any) -> Any:
 
     **SQL NULL is organic routing, not an unknown regime.** The recorder is
     the column's only writer and copies ``model_args["provider"]`` as the
-    config holds it, and ``model_args`` is the request body; nothing else puts
-    a ``provider`` object on the request. That last step is observed, not only
-    read off the code: ``scripts/probe_wire_params.py`` kept the wire body of
+    config holds it, ``model_args["provider"]`` reaches the request body as
+    ``provider``, and nothing else puts a ``provider`` object on the request.
+    ``model_args`` is not the body as a whole: ``get_llm`` pops
+    ``temperature``, ``top_p`` and ``reasoning_effort`` and rebuilds them, so
+    ``reasoning_effort`` arrives as ``reasoning.effort``. The ``provider`` step
+    is observed, not only read off the code:
+    ``scripts/probe_wire_params.py`` kept the wire body of
     8 of 8 panelists on both channels, each carrying ``"provider":
     {"require_parameters": true}``, and its control, one entry with
     ``provider`` removed from ``model_args``, sent a body with none

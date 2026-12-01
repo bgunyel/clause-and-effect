@@ -531,6 +531,19 @@ def test_an_empty_only_is_an_unknown_regime_until_openrouter_is_observed():
     assert variance.n_unknown_regime == 2
 
 
+def test_a_headerless_null_request_falls_through_to_headerless():
+    """
+    The first-ground test below says a null request would fall through to
+    *headerless*; this row makes that a driven claim (#471 round 5, M14).
+    """
+    rows = [(RUN_A, False, "m", None, "absent", None, 4)]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert (variance.n_unknown_regime, variance.n_headerless) == (0, 4)
+    assert variance.groups == {}
+
+
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     """
     Four grounds, in order: no call to reach the model through, unknown regime,
@@ -785,6 +798,19 @@ def test_a_chain_of_a_call_that_sent_no_provider_object_is_read_as_organic():
     }
     assert read.n_unknown_regime == 0
     assert read.n_read == 3
+
+
+def test_an_unswept_null_request_falls_through_to_unswept():
+    """
+    The first-ground test above says a null request would fall through to
+    *unswept*; this row makes that a driven claim (#471 round 5, M15).
+    """
+    rows = [(False, MINIMAX, None, True, None, 2)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
+
+    assert (read.n_unknown_regime, read.n_unswept) == (0, 2)
+    assert read.groups == {}
 
 
 def test_a_chain_under_an_empty_only_is_an_unknown_regime_until_observed():

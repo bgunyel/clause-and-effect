@@ -2070,10 +2070,13 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   It is read off the **contents** of `only`. *Forced* is one provider with
   `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`, and a
   null `requested_provider` is organic, since the recorder, its only writer,
-  writes null for a call that sent no `provider` object. That the body
-  carries exactly what `model_args` holds was observed by
-  `scripts/probe_wire_params.py`, whose control sent no `provider` once it
-  was removed from `model_args` (dev-log 2026-08-25 session 1, item 2). Pooling
+  writes null for a call that sent no `provider` object. That
+  `model_args["provider"]` reaches the body as `provider`, and that removing
+  it from `model_args` sends no `provider`, was observed by
+  `scripts/probe_wire_params.py` and its control (dev-log 2026-08-25 session
+  1, item 2), on the judge's construction path to OpenRouter; the recorder's
+  copy into the column is read off the code. `model_args` is not the body as a
+  whole: `reasoning_effort` arrives as `reasoning.effort`. Pooling
   null is a trade: a null request did not send `require_parameters`, which is
   what keeps a provider that ignores `response_format` out, and organic pools
   it with requests that did. No row should be null, since every config has
