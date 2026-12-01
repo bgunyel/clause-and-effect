@@ -439,7 +439,9 @@ def _finish(
     included, even when the status line arrived — because the attempt got no
     response the caller could use, and R-g counts it as *no response*
     (#385, item 4). ``generation_id_header`` is the exception: it is written
-    whenever headers arrived, so the sweep can still look the generation up.
+    whenever headers arrived, so the generation can still be looked up — though
+    the enrichment sweep's working set reads ``generation_id`` only, and whether
+    it should fall back to this column is #467's.
     """
     try:
         request_seconds = time.perf_counter() - pending.started

@@ -36,16 +36,19 @@ means *the provider did not report it*, which is exactly what omitting produces.
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Float, Numeric, Select, Update, func, or_, select, text, update
+from sqlalchemy import (
+    Float, Numeric, Select, Update, and_, func, or_, select, text, update,
+)
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
 
-from src.db.models import Base, LlmAttempt, LlmCall, LlmRun
+from src.db.models import Base, EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
 
 
 def to_money(value: Any) -> Decimal | None:
@@ -210,55 +213,213 @@ def insert_attempt(attempt: LlmAttempt) -> PostgresInsert:
     return insert(LlmAttempt.__table__).values(values_of(attempt))
 
 
+# The give-up bound: how old an attempt must be before a 404 is read as
+# *permanently absent* and a failed fetch as *unreachable* (#23). **Unmeasured,
+# and registered as such**: the generation endpoint's lag has been observed five
+# times, 6.84 s to 13.84 s (design §*The generation record is not readable
+# immediately*), which says nothing about its tail and so bounds nothing. 24
+# hours is deliberately generous so that it is not later cited as a measured
+# window. It is the attempt's **age**, a property of
+# the subject, and never a try count, which would make a row's terminal state a
+# function of how often someone ran the sweep. Spelled as the SQL interval
+# literal it renders to, so a compiled-SQL test reads it.
+GIVE_UP_AGE = "24 hours"
+
+
+@dataclass(frozen=True)
+class EnrichmentWrite:
+    """
+    One row's part of a sweep pass, as data: what the sweep decided, before any
+    statement exists.
+
+    ``outcome`` ``None`` is a **deferral** — the row was looked at and nothing
+    terminal is known yet — and anything else is a **stamp** with that outcome.
+    Data rather than a statement so that the sweep's decisions can be asserted
+    against literals, and so that the repository builds every statement inside
+    its ``try`` (:meth:`AsyncCallLog._write`'s reason).
+    """
+
+    attempt_id: uuid.UUID
+    outcome: EnrichmentOutcome | None
+    routing_chain: list | None = None
+    latency: float | None = None
+    generation_record: dict | None = None
+
+
+@dataclass(frozen=True)
+class EnrichmentLanded:
+    """
+    What one pass's writes became: how many were committed — all of them, or
+    0 — and the rows **set aside**, whose own write the database refused and
+    which were committed as a deferral instead (``enrich_attempts``).
+    """
+
+    written: int
+    set_aside: frozenset[uuid.UUID] = frozenset()
+
+
+def enrichment_write(write: EnrichmentWrite) -> Update:
+    """The statement for one :class:`EnrichmentWrite`: a deferral or a stamp."""
+    if write.outcome is None:
+        return defer_enrichment(write.attempt_id)
+    return enrich_attempt(
+        write.attempt_id,
+        outcome=write.outcome,
+        routing_chain=write.routing_chain,
+        latency=write.latency,
+        generation_record=write.generation_record,
+    )
+
+
+def _looked_at() -> dict[str, Any]:
+    """
+    What every pass that looked at a row writes, stamping or deferring.
+
+    ``enrich_attempts`` is incremented in the database, never read and
+    rewritten, so two passes counting at once cannot lose one. The time is the
+    database's ``now()``, never a bind, because the 60 s floor in
+    :func:`pending_enrichment` compares it against the database's ``now()``:
+    a stamp in the sweep host's clock would compare two machines' clocks, and
+    a host two minutes behind would re-fetch on every pass (#436, from #437's
+    review). ``base.py``'s ``server_default=func.now()`` is the same choice.
+    """
+    attempt = LlmAttempt.__table__.c
+    return {
+        "enrich_attempts": attempt.enrich_attempts + 1,
+        "last_enrich_attempt_at": func.now(),
+    }
+
+
+def _unstamped(attempt_id: uuid.UUID):
+    """
+    The row, and only while no pass has stamped it.
+
+    Two sweeps finishing together select overlapping pending rows — the working
+    set is global and every entry point sweeps at exit. With this guard the
+    second write to a row a first pass stamped matches nothing, so the row keeps
+    the first pass's outcome and count, and a re-run changes nothing.
+    """
+    attempt = LlmAttempt.__table__.c
+    return and_(attempt.attempt_id == attempt_id, attempt.enriched_at.is_(None))
+
+
 def enrich_attempt(
     attempt_id: uuid.UUID,
     *,
-    enriched_at: datetime,
+    outcome: EnrichmentOutcome,
     routing_chain: list | None = None,
     latency: float | None = None,
+    generation_record: dict | None = None,
 ) -> Update:
     """
-    Phase 2: what the generation endpoint said, eight to ten seconds later.
+    Phase 2, **stamping**: what a sweep pass learned that is terminal.
 
-    **``enriched_at`` is required and the rest are not.** Trap 4: the stamp is
-    set even when the sweep finds nothing, or every future sweep re-fetches the
-    same permanently-missing generations forever. *Not yet swept* and *swept,
-    nothing there* must stay distinguishable, and they are only distinguishable
-    if the empty result still writes the timestamp.
+    **The stamp is not a parameter.** Trap 4: ``enriched_at`` is set even when
+    the sweep finds nothing, or every future sweep re-fetches the same
+    permanently-missing generations forever. It was a required argument until
+    #436; it is now the database's ``now()``, which no caller can omit — and
+    the clock the floor reads (:func:`_looked_at`).
+
+    **``outcome`` is required, and it keeps the invariant**: this is the only
+    statement that writes ``enriched_at``, and it writes ``enrichment_outcome``
+    beside it, so ``enrichment_outcome IS NULL`` exactly when ``enriched_at IS
+    NULL`` holds of every row this layer writes. The outcome is checked
+    against what it is stamped with, raising before any statement exists:
+    ``FOUND`` is a record in hand and needs one, and ``ABSENT`` and
+    ``UNREACHABLE`` are its absence and may carry no finding. Either mismatch
+    would state a fact the endpoint never did. The repository builds inside its
+    ``try``, so this is a counted miss and never a crash.
 
     The findings are written as ``None`` when absent rather than omitted,
     unlike an insert: this is an UPDATE, and the column being updated to null is
-    a statement about what enrichment found. There is nothing to default to.
-    That null is **SQL NULL** on the JSONB columns too, because the models build
-    them with ``none_as_null=True``. Bare ``JSONB()`` would bind the JSON value
-    ``null`` here, and ``routing_chain IS NULL`` would stop finding *swept,
-    nothing there* (#428, review round 1).
+    a statement about what enrichment found. That null is **SQL NULL** on the
+    JSONB columns too, because the models build them with ``none_as_null=True``.
+    Bare ``JSONB()`` would bind the JSON value ``null`` here, and
+    ``routing_chain IS NULL`` would stop finding *swept, nothing there* (#428,
+    review round 1).
 
-    **Which is exactly why only phase-2 columns may appear here.**
-    ``native_finish_reason`` and ``generation_time`` were findings of this
-    statement until #24 moved them to phase 1, where the socket is to write
-    them off the response body; left in, every stamp would bind them to NULL
-    and erase what the socket recorded. ``generation_record``,
-    ``enrichment_outcome``, ``enrich_attempts`` and ``last_enrich_attempt_at``
-    are the sweep step's to add, with the second statement builder #23 calls
-    for — so this builder does **not** yet keep ``enrichment_outcome IS NULL``
-    exactly when ``enriched_at IS NULL``, and the sweep must not be built on it
-    as it stands.
+    **Only phase-2 columns may appear here**, because every finding is bound
+    even when absent. ``native_finish_reason`` and ``generation_time`` were
+    findings of this statement until #24 moved them to phase 1, where the
+    socket writes them off the response body; left in, every stamp would erase
+    what the socket recorded. ``served_provider_alt`` is the same rule from the
+    other side: the chain's own provider reading is archived inside
+    ``routing_chain`` and ``generation_record`` and is never written over it,
+    nor used to cross-check ``served_provider`` (#436).
+
+    Guarded by :func:`_unstamped`, so a second stamp of one row is a no-op.
     """
+    if not isinstance(outcome, EnrichmentOutcome):
+        raise TypeError(f"outcome must be an EnrichmentOutcome, not {outcome!r}")
+    found = outcome is EnrichmentOutcome.FOUND
+    if found and generation_record is None:
+        raise ValueError("a FOUND stamp needs the generation record it found")
+    if not found and (
+        routing_chain is not None or latency is not None or generation_record is not None
+    ):
+        raise ValueError(f"an {outcome.value} stamp carries no finding")
     return (
         update(LlmAttempt.__table__)
-        .where(LlmAttempt.__table__.c.attempt_id == attempt_id)
+        .where(_unstamped(attempt_id))
         .values(
-            enriched_at=enriched_at,
+            enriched_at=func.now(),
+            enrichment_outcome=outcome.value,
             routing_chain=routing_chain,
             latency=latency,
+            generation_record=generation_record,
+            **_looked_at(),
         )
+    )
+
+
+def defer_enrichment(attempt_id: uuid.UUID) -> Update:
+    """
+    Phase 2, **deferring**: the row was looked at, and nothing terminal is known.
+
+    A 404 younger than the give-up bound, or a fetch that failed before it
+    (#23). It writes no stamp and no outcome — only the count and the time the
+    floor reads — so the row stays pending. A success swept inside the
+    endpoint's availability lag would otherwise lose its routing chain
+    permanently, and read *swept, nothing there*.
+
+    **A second builder, not a relaxed :func:`enrich_attempt`**: that builder's
+    stamp is trap 4's guarantee, and an optional stamp is one a caller can
+    forget.
+    """
+    return update(LlmAttempt.__table__).where(_unstamped(attempt_id)).values(**_looked_at())
+
+
+def newest_pending(llm_server: str) -> Select:
+    """
+    The generation id of the **newest** pending attempt: the sweep's control of
+    last resort (#436's review round 4, C1). When a pass's first rows fail with
+    nothing answered yet, the sweep cannot tell a block of failing rows from an
+    outage by asking the rows behind them, because a block old enough to come
+    first — rows written under a since-rotated key — can fill the whole pass.
+    The newest pending row was written after any such block, and is most often
+    inside the endpoint's lag, whose 404 is an answer. No floor: the control is
+    a fetch and writes nothing, so how recently the row was asked is no reason
+    to pass it over.
+    """
+    attempt = LlmAttempt.__table__.c
+    return (
+        select(attempt.generation_id)
+        .where(attempt.enriched_at.is_(None))
+        .where(attempt.generation_id.is_not(None))
+        .where(attempt.llm_server == llm_server)
+        .order_by(attempt.started_at.desc())
+        .limit(1)
     )
 
 
 def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
-    The sweep's working set: attempts with a generation id and no stamp.
+    The sweep's working set: attempts with a generation id and no stamp, each
+    with ``past_bound`` — whether it is older than :data:`GIVE_UP_AGE`, the
+    give-up bound, which is **unmeasured** (see the constant). Judged here, by
+    the database's clock against ``started_at``, so the sweep decides from a
+    column and never from its own clock. ``started_at`` is the socket host's
+    clock; minutes of skew against a 24 h bound move nothing.
 
     The predicate **implies** ``ix_llm_attempt_pending_enrichment`` rather than
     matching it: the 60 s rate floor is in the query and deliberately not in the
@@ -267,9 +428,25 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     to pending rows, is unaffected by how often a pending row may be re-asked.
     A partial index is used whenever the query's ``WHERE`` implies the index's,
     which is why the weaker relation still does the work. This table only
-    grows, since nothing is ever deleted (decision 19). Ordered oldest first so
-    a sweep that hits its limit makes progress through the backlog rather than
-    re-reading the same newest rows.
+    grows, since nothing is ever deleted (decision 19).
+
+    **Ordered least recently looked at first** — never-looked rows ahead of
+    all others, then by ``last_enrich_attempt_at``, then oldest first — so a
+    sweep that hits its limit makes progress through the backlog rather than
+    re-reading the same rows. Until #436's review round 2 it was oldest first
+    alone, and then a row with a persistent condition of its own — a refusal
+    about that generation, a timeout, a record the database refuses — came
+    first in every pass and ended every pass, for good: a head-of-line block,
+    one row stopping the sweep. Now every write a pass lands, a deferral
+    included, moves the row behind every row looked at before it, so a row's
+    own condition is met after the rows that were waiting longer. A row not
+    yet looked at can still come first, and what keeps it — or a block of
+    such rows — from holding up the rows behind it is the sweep's control,
+    not this order; ``src.db.sweep`` says what still ends a pass. A row
+    whose own write the database refuses lands a deferral in its place
+    (``enrich_attempts`` sets it aside), so the order reaches that row too.
+    ``NULLS FIRST`` is spelled, because Postgres sorts nulls last ascending and
+    would put never-looked rows behind every looked one.
 
     **The floor is spelled with ``text()``, and this is not the ``text()`` the
     departure-4 rule forbids.** That rule exists because ``onupdate`` is a
@@ -281,7 +458,13 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
     attempt = LlmAttempt.__table__.c
     return (
-        select(attempt.attempt_id, attempt.generation_id)
+        select(
+            attempt.attempt_id,
+            attempt.generation_id,
+            (attempt.started_at < func.now() - text(f"interval '{GIVE_UP_AGE}'")).label(
+                "past_bound"
+            ),
+        )
         .where(attempt.enriched_at.is_(None))
         .where(attempt.generation_id.is_not(None))
         .where(attempt.llm_server == llm_server)
@@ -291,6 +474,6 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
                 attempt.last_enrich_attempt_at < func.now() - text("interval '60 seconds'"),
             )
         )
-        .order_by(attempt.started_at)
+        .order_by(attempt.last_enrich_attempt_at.asc().nulls_first(), attempt.started_at)
         .limit(limit)
     )

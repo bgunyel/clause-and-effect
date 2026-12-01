@@ -243,6 +243,16 @@ def test_the_enumeration_finds_the_entry_points_a_list_once_missed():
     assert "scripts/probe_spend.py" not in ENTRY_POINTS
 
 
+def test_the_standalone_enrichment_sweep_is_enumerated():
+    """
+    #436: the standalone sweep enters the seam itself, so the per-file test
+    below holds it to the sync seam. Named here because the enumeration reads
+    tracked files only: an uncommitted command would be missing from it
+    silently, and this would be the line that says so.
+    """
+    assert "src/scripts/enrichment_sweep.py" in ENTRY_POINTS
+
+
 @pytest.mark.parametrize("path", ENTRY_POINTS)
 def test_every_entry_point_enters_the_seam_of_its_shape(path):
     tree = _tree(path)

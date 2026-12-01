@@ -109,7 +109,8 @@ Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
 and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
 call `sys.exit` after the block, not inside it. See
 `docs/design/llm-call-log.md` for what is built and what is still specification
-— the enrichment sweep does not exist yet.
+— the enrichment sweep (`src/db/sweep.py`) is built and has not yet swept a
+live row.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so

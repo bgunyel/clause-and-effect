@@ -198,13 +198,18 @@ class MetadataHeader(Enum):
 class EnrichmentOutcome(Enum):
     """
     What a **stamping** sweep pass saw (#23). Null exactly when ``enriched_at``
-    is null — an invariant the repository must enforce at the only point rows
-    enter, and **does not yet**: ``statements.enrich_attempt`` stamps
-    ``enriched_at`` without it, and the sweep step adds the outcome.
+    is null — an invariant the repository enforces at the only point rows
+    enter: ``statements.enrich_attempt`` is the one statement that writes
+    ``enriched_at``, and it requires an outcome and writes it beside the stamp
+    (#436). The deferring statement writes neither.
 
-    ``ABSENT`` is a 404 past the age bound; ``UNREACHABLE`` is a 5xx, a timeout
-    or a transport failure past it. Never ``ABSENT`` for a row the sweep did not
-    reach — that would assert the endpoint answered when it did not.
+    ``ABSENT`` is a 404 past the age bound whose error names the generation
+    asked for. ``UNREACHABLE`` is a failure past it — a status other than 200,
+    404, 401, 402 and 429, a 404 naming no generation, a 200 that is not a
+    record, a timeout or a transport failure — that was the row's and not the
+    endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
+    #436's review rounds 2 to 4). Never ``ABSENT`` for a row the sweep did not reach
+    — that would assert the endpoint answered when it did not.
     """
 
     FOUND = "FOUND"
@@ -519,7 +524,7 @@ class LlmAttempt(Base):
     # ours.
     request_seconds: Mapped[float] = mapped_column(Float, nullable=False)
 
-    # --- phase 2: the generation endpoint, 8-10 seconds later ---------------
+    # --- phase 2: the generation endpoint, seconds later (6.84-13.84 s) -----
     # `provider_responses[]` verbatim, one object per **upstream try** — not
     # the `'Parasail:429 -> Venice:200'` rendering the column was first
     # specified as, which is a string a reader would have to parse back (#18).
@@ -543,7 +548,7 @@ class LlmAttempt(Base):
     # partial index is built on.
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # `EnrichmentOutcome.value` — never `sqlalchemy.Enum` (decision 12). Null
-    # exactly when `enriched_at` is null; not yet enforced (see the enum).
+    # exactly when `enriched_at` is null, kept by the statements (see the enum).
     enrichment_outcome: Mapped[str | None] = mapped_column(String)
     # How many passes looked at this row, stamping or deferring. In **no**
     # predicate: the record that a row was looked at N times, which cannot be

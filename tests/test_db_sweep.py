@@ -1,0 +1,1395 @@
+"""
+The enrichment sweep (#436), over ``httpx.MockTransport`` serving the
+generation endpoint and a repository that records. Nothing here connects to
+anything.
+
+The sweep's decisions are asserted as the :class:`EnrichmentWrite` values it
+hands the repository — literals, never built the way the sweep builds them. The
+statements those become are compiled-SQL literals in ``test_db_repos.py``, and
+the one transaction a pass runs in is tested there too, against a fake engine.
+
+The record served as ``FOUND`` is the shape of the live record the build-time
+check read on 2026-12-01 (#436's ticket), trimmed to the keys the sweep reads
+plus two it must carry through untouched.
+"""
+import asyncio
+import logging
+import uuid
+
+import httpx
+import pytest
+
+from src.db import sweep
+from src.db.models import EnrichmentOutcome
+from src.db.repos.ledger import LEDGER
+from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
+
+KEY = "sk-or-test-key"
+OLD_FOUND = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001")
+YOUNG_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000002")
+OLD_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000003")
+ROW_4 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000004")
+ROW_5 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000005")
+
+CHAIN = [
+    {"provider_name": "Parasail", "status": 429, "latency": 120},
+    {"provider_name": "Wafer", "status": 200, "latency": 656},
+]
+RECORD = {
+    "data": {
+        "id": "gen-found",
+        "latency": 656,
+        "provider_name": "Wafer",
+        "provider_responses": CHAIN,
+        "total_cost": 1.0405e-05,
+        "workspace_id": "<redacted>",
+    }
+}
+
+
+# The generation endpoint's own 404, rendered for whichever id was asked: the
+# shape observed four times on two dates (#436's review round 4, C2).
+NOT_FOUND = "<the endpoint's 404 for the id asked>"
+# A route's 404: the path form and an unknown route answered this, live.
+ROUTE_404 = (404, {"error": {"message": "Not Found", "code": 404}})
+
+
+class Endpoint:
+    """
+    The generation endpoint: a status and body per id, or an exception to raise
+    — or a list of those, served in turn, one per request. Records every
+    request, so a test can say which ids were never asked.
+    """
+
+    def __init__(self, answers: dict):
+        self.answers = answers
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        gid = request.url.params["id"]
+        answer = self.answers[gid]
+        if isinstance(answer, list):
+            answer = answer.pop(0)
+        if answer == NOT_FOUND:
+            return httpx.Response(
+                404, json={"error": {"message": f"Generation {gid} not found", "code": 404}}
+            )
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        if body is RECORD:
+            # The record the endpoint keeps for the id asked: `data.id` is it.
+            body = {"data": {**RECORD["data"], "id": gid}}
+        if isinstance(body, (dict, list)):
+            return httpx.Response(status, json=body)
+        return httpx.Response(status, content=body)
+
+    @property
+    def asked(self) -> list[str]:
+        return [r.url.params["id"] for r in self.requests]
+
+
+class RecordingLog:
+    """
+    The repository, as the sweep sees it: a working set served pass by pass,
+    and every pass's writes recorded. ``lands`` false makes every pass roll
+    back, as :meth:`enrich_attempts` reports a lost transaction: 0 written.
+    ``set_aside`` names rows whose write the database refused and the
+    repository committed as a deferral instead.
+    """
+
+    def __init__(self, *passes: list, lands: bool = True, set_aside=frozenset(), newest=None):
+        self.passes = list(passes)
+        self.lands = lands
+        self.set_aside = frozenset(set_aside)
+        self.newest = newest
+        self.newest_asked = 0
+        self.written: list[list[EnrichmentWrite]] = []
+        self.asked: list[tuple[str, int]] = []
+
+    def pending_enrichment(self, llm_server, *, limit):
+        self.asked.append((llm_server, limit))
+        return self.passes.pop(0) if self.passes else []
+
+    def newest_pending(self, llm_server):
+        self.newest_asked += 1
+        return self.newest
+
+    def enrich_attempts(self, writes):
+        self.written.append(list(writes))
+        if not self.lands:
+            return EnrichmentLanded(0)
+        return EnrichmentLanded(len(writes), self.set_aside & {w.attempt_id for w in writes})
+
+
+class AsyncRecordingLog(RecordingLog):
+    async def pending_enrichment(self, llm_server, *, limit):
+        return RecordingLog.pending_enrichment(self, llm_server, limit=limit)
+
+    async def newest_pending(self, llm_server):
+        return RecordingLog.newest_pending(self, llm_server)
+
+    async def enrich_attempts(self, writes):
+        return RecordingLog.enrich_attempts(self, writes)
+
+
+def run_sweep(
+    flavour: str, log_rows, endpoint: Endpoint, *, passes=1, lands=True, set_aside=(),
+    newest=None,
+):
+    """One sweep through the flavour under test, over the endpoint given."""
+    transport = httpx.MockTransport(endpoint)
+    if flavour == "sync":
+        log = RecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+        with httpx.Client(transport=transport) as client:
+            report = sweep.sweep_sync(log, passes=passes, client=client, api_key=KEY)
+        return log, report
+
+    log = AsyncRecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+
+    async def go():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await sweep.sweep_async(log, passes=passes, client=client, api_key=KEY)
+
+    return log, asyncio.run(go())
+
+
+@pytest.fixture(params=["sync", "async"])
+def flavour(request):
+    """
+    Both, every time. The loops are written out twice, for the repositories'
+    reason, and the judge path is the async one.
+    """
+    return request.param
+
+
+# --------------------------------------------------------------------------
+# The fetch
+# --------------------------------------------------------------------------
+
+
+def test_the_fetch_asks_the_generation_endpoint_by_query_id_with_the_key(flavour):
+    """
+    ``GET /api/v1/generation?id=…`` — the query form. The path form,
+    ``/generation/{id}``, answered 404 for an id the query form found, live,
+    2026-12-01 (#436's build-time check).
+    """
+    endpoint = Endpoint({"gen-found": (200, RECORD)})
+
+    run_sweep(flavour, [[(OLD_FOUND, "gen-found", False)]], endpoint)
+
+    (request,) = endpoint.requests
+    assert request.method == "GET"
+    assert str(request.url) == "https://openrouter.ai/api/v1/generation?id=gen-found"
+    assert request.headers["authorization"] == "Bearer sk-or-test-key"
+
+
+def test_the_working_set_is_asked_for_openrouter_rows_a_pass_at_a_time(flavour):
+    log, _ = run_sweep(flavour, [], Endpoint({}))
+
+    assert log.asked == [("openrouter", 100)]
+
+
+def test_the_server_name_is_the_one_the_socket_captures_as():
+    """The working set filters on ``llm_server``, which the socket wrote."""
+    from src.db.capture import socket_patch
+
+    assert sweep.LLM_SERVER == "openrouter"
+    assert socket_patch.CAPTURE[("openrouter.ai", "/api/v1/chat/completions")] == "openrouter"
+
+
+# --------------------------------------------------------------------------
+# What each answer is written as
+# --------------------------------------------------------------------------
+
+
+def test_a_found_record_is_stamped_found_with_its_chain_latency_and_whole_body(flavour):
+    """
+    ``routing_chain`` is ``provider_responses[]`` verbatim, ``latency`` the
+    record's, and ``generation_record`` the whole body. The successful entry's
+    ``provider_name`` stays inside the chain: archived, and never a write of
+    its own (#436). Found at any age — this row is young.
+    """
+    endpoint = Endpoint({"gen-found": (200, RECORD)})
+
+    log, report = run_sweep(flavour, [[(OLD_FOUND, "gen-found", False)]], endpoint)
+
+    assert log.written == [[
+        EnrichmentWrite(
+            OLD_FOUND,
+            EnrichmentOutcome.FOUND,
+            routing_chain=[
+                {"provider_name": "Parasail", "status": 429, "latency": 120},
+                {"provider_name": "Wafer", "status": 200, "latency": 656},
+            ],
+            latency=656,
+            generation_record={
+                "data": {
+                    "id": "gen-found",
+                    "latency": 656,
+                    "provider_name": "Wafer",
+                    "provider_responses": [
+                        {"provider_name": "Parasail", "status": 429, "latency": 120},
+                        {"provider_name": "Wafer", "status": 200, "latency": 656},
+                    ],
+                    "total_cost": 1.0405e-05,
+                    "workspace_id": "<redacted>",
+                }
+            },
+        )
+    ]]
+    assert (report.found, report.written) == (1, 1)
+
+
+def test_a_young_404_writes_no_stamp_only_the_look(flavour):
+    """
+    The record is not readable immediately — five observations, 6.84 s to
+    13.84 s — so a 404 inside the give-up bound is a deferral, never a stamp
+    (#23).
+    """
+    endpoint = Endpoint({"gen-young": NOT_FOUND})
+
+    log, report = run_sweep(flavour, [[(YOUNG_404, "gen-young", False)]], endpoint)
+
+    assert log.written == [[EnrichmentWrite(YOUNG_404, None)]]
+    assert report.deferred == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [ROUTE_404, (404, b"<html><body>404 Not Found</body></html>"),
+     (404, {"error": {"message": "Generation gen-other not found", "code": 404}}),
+     (404, {"error": "Generation gen-old not found"})],
+    ids=["a-route", "a-cdn-page", "another-generation", "error-not-an-object"],
+)
+def test_a_404_that_names_no_generation_asked_is_a_failure_not_absent(flavour, answer):
+    """
+    Round 4, C2: any 404 was *absent*, so a route, a proxy or a CDN answering
+    404 to everything stamped a backlog ``ABSENT`` — permanently gone. Only a
+    404 whose JSON error names the id asked for is the endpoint's; any other
+    is a failure, and the record behind it tells the control the row's own.
+    """
+    endpoint = Endpoint({"gen-old": answer, "gen-ok": (200, RECORD)})
+    rows = [(OLD_404, "gen-old", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, _ = run_sweep(flavour, [rows], endpoint)
+
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+
+
+def test_a_route_answering_404_to_everything_stamps_nothing_absent(flavour):
+    """The review's measurement: five past-bound rows, every 404 a route's. Was five ABSENT."""
+    ids = [OLD_404, OLD_FOUND, YOUNG_404, ROW_4, ROW_5]
+    endpoint = Endpoint({f"gen-{i}": ROUTE_404 for i in range(5)})
+    rows = [(attempt_id, f"gen-{i}", True) for i, attempt_id in enumerate(ids)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert all(w.outcome is None for w in log.written[0])
+    assert report.absent == 0
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of a later row "
+        "(a 404 that is not the generation endpoint's; a 404 that is not the "
+        "generation endpoint's; then a 404 that is not the generation endpoint's)"
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (404, {"error": {"message": "Cannot GET /api/v1/generation?id=gen-old", "code": 404}}),
+        (404, {"message": "Route GET:/api/v1/generation?id=gen-old not found",
+               "error": "Not Found", "statusCode": 404}),
+        (404, {"error": {"message": "Generation gen-old not found", "code": 400}}),
+        (404, {"error": {"message": "Generation gen-old not found."}}),
+        (404, {"message": "Generation gen-old not found", "code": 404}),
+    ],
+    ids=["echoes-the-url", "a-top-level-message", "another-code", "reworded",
+         "the-sentence-outside-the-envelope"],
+)
+def test_only_the_endpoints_exact_404_is_absent(flavour, answer):
+    """
+    Round 5, C2: the id somewhere in the message was accepted, so a 404
+    echoing the URL stamped ``ABSENT`` for good — measured. Only the observed
+    sentence and code count; a rewording is a failure, loud, never ``ABSENT``.
+    """
+    endpoint = Endpoint({"gen-old": answer, "gen-ok": (200, RECORD)})
+    rows = [(OLD_404, "gen-old", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+    assert report.absent == 0
+
+
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_an_empty_generation_id_is_never_asked_and_never_absent(flavour, empty):
+    """
+    Round 5, C2: ``"" in "Not Found"`` is true, so a row with an empty id and
+    any 404 was stamped ``ABSENT`` — measured. The socket stores any string,
+    ``""`` included. Such a row is a failure that sends no request, judged by
+    the control like any other.
+    """
+    endpoint = Endpoint({"gen-ok": (200, RECORD)})
+    rows = [(OLD_404, empty, True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok"]
+    assert report.fetched == 1
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+
+
+@pytest.mark.parametrize("newest", ["", None])
+def test_an_empty_id_is_never_a_control(flavour, newest):
+    """The newest row's id, or the last row's, may be empty too: never asked."""
+    endpoint = Endpoint({"gen-1": (502, b""), "gen-2": (502, b"")})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True), (YOUNG_404, "", False)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, newest=newest)
+
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert [w.outcome for w in log.written[0]] == [None, None, None]
+    assert report.stopped is None
+
+
+def test_the_later_row_control_is_the_last_one_with_an_id(flavour):
+    """
+    The pass's very last row has an empty id: the control is the last row
+    before it that has one, so an outage still stops the pass at its third
+    fetch rather than running through every row.
+    """
+    endpoint = Endpoint({f"gen-{i}": (502, b"") for i in range(5)})
+    rows = [(uuid.UUID(int=i + 1), f"gen-{i}", True) for i in range(5)]
+    rows.append((uuid.UUID(int=99), "", True))
+
+    _, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-0", "gen-1", "gen-4"]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of a later row (502; 502; then 502)"
+    )
+
+
+def test_a_200_for_another_generation_is_a_failure_not_found(flavour):
+    """
+    Round 5, the same class on the 200 path: a record is ``FOUND`` for good,
+    so it must be the record of the id asked — its ``data.id``, as the one
+    archived record's was.
+    """
+    other = {"data": {**RECORD["data"], "id": "gen-someone-else"}}
+    endpoint = Endpoint({"gen-1": (200, other), "gen-ok": (200, RECORD)})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+    assert report.found == 1
+
+
+def test_an_old_404_is_stamped_absent(flavour):
+    endpoint = Endpoint({"gen-old": NOT_FOUND})
+
+    log, report = run_sweep(flavour, [[(OLD_404, "gen-old", True)]], endpoint)
+
+    assert log.written == [[EnrichmentWrite(OLD_404, EnrichmentOutcome.ABSENT)]]
+    assert report.absent == 1
+
+
+# Every answer that is neither a record, a 404 nor a refusal, with the detail
+# the sweep names it by.
+FAILURES = {
+    "502": ((502, b"bad gateway"), "502"),
+    "500": ((500, {"error": {}}), "500"),
+    "400": ((400, {"error": {}}), "400"),
+    "403": ((403, {"error": {}}), "403"),
+    "410": ((410, {"error": {}}), "410"),
+    "timeout": (httpx.ReadTimeout("timed out"), "ReadTimeout"),
+    "connect": (httpx.ConnectError("connection refused"), "ConnectError"),
+    "decoding": (httpx.DecodingError("bad gzip"), "DecodingError"),
+    "redirects": (httpx.TooManyRedirects("loop"), "TooManyRedirects"),
+    "not-json": ((200, b"<html>not json</html>"), "a 200 that is not a record"),
+    "no-data": ((200, {"error": "no data key"}), "a 200 that is not a record"),
+    "data-not-object": ((200, {"data": "not an object"}), "a 200 that is not a record"),
+    "a-list": ((200, [1, 2]), "a 200 that is not a record"),
+}
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+@pytest.mark.parametrize(
+    "past_bound, expected",
+    [(True, EnrichmentOutcome.UNREACHABLE), (False, None)],
+    ids=["old-stamped-unreachable", "young-deferred"],
+)
+def test_a_failure_the_endpoint_answered_after_is_the_rows_and_the_pass_goes_on(
+    flavour, failure, past_bound, expected
+):
+    """
+    One fetch cannot say whether a failure is the row's or the endpoint's, so
+    the next fetch is the control (#436's review round 2). Answered — a record
+    here — the failure was the row's: past the bound it is stamped
+    ``UNREACHABLE``, inside it deferred, and the pass goes on. Every
+    ``httpx.RequestError`` is a failure and none escapes the pass; a status the
+    sweep has no row for — a 400, a 403, a 410 — is a failure and not a
+    refusal (F2); a 200 that is not a record is a failure too.
+    """
+    answer, _ = FAILURES[failure]
+    endpoint = Endpoint({"gen-1": answer, "gen-2": (200, RECORD)})
+    rows = [(OLD_404, "gen-1", past_bound), (OLD_FOUND, "gen-2", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_404, expected), (OLD_FOUND, EnrichmentOutcome.FOUND),
+    ]
+    assert report.unreachable == (1 if past_bound else 0)
+    assert report.stopped is None
+
+
+@pytest.mark.parametrize("failure", FAILURES)
+def test_an_outage_stamps_nothing_and_ends_the_pass_at_the_second_failure(flavour, failure):
+    """
+    F1: five past-bound rows, the endpoint failing all of them alike. Before
+    round 2 a 5xx was stamped on sight and the pass went on — five permanent
+    ``UNREACHABLE`` stamps from one outage. Now the second failure in a row
+    says it is the endpoint's: both rows are deferred, nothing is stamped, and
+    the sweep stops, so an exit waits out three fetches and not a hundred. The
+    control with nothing answered is the newest pending row, which this
+    repository cannot name, so the pass's last row stands in (round 4).
+    """
+    answer, detail = FAILURES[failure]
+    ids = [OLD_404, OLD_FOUND, YOUNG_404, ROW_4, ROW_5]
+    endpoint = Endpoint({f"gen-{i}": answer for i in range(5)})
+    rows = [(attempt_id, f"gen-{i}", True) for i, attempt_id in enumerate(ids)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, passes=3)
+
+    assert endpoint.asked == ["gen-0", "gen-1", "gen-4"]
+    assert log.written == [[EnrichmentWrite(OLD_404, None), EnrichmentWrite(OLD_FOUND, None)]]
+    assert (report.unreachable, report.deferred) == (0, 2)
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of a later row "
+        f"({detail}; {detail}; then {detail})"
+    )
+
+
+def test_an_outage_after_answered_rows_is_told_by_the_control_and_stamps_nothing(flavour):
+    """
+    The endpoint answered the first row and then failed everything: the two
+    failures in a row get a control fetch of the answered id, which fails too,
+    so the fault is the endpoint's — both rows deferred, the pass over.
+    """
+    endpoint = Endpoint({
+        "gen-ok": [(200, RECORD), (503, b"")], "gen-1": (502, b""), "gen-2": (502, b""),
+        "gen-3": (200, RECORD),
+    })
+    rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", True),
+            (ROW_4, "gen-3", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-1", "gen-2", "gen-ok"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, None), (YOUNG_404, None),
+    ]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of an id it had answered "
+        "(502; 502; then 503)"
+    )
+
+
+def test_two_failures_in_a_row_the_control_answers_are_both_the_rows_own(flavour):
+    """
+    F8 (#436's review round 3): before, the second failure ended the pass
+    unjudged, so two rows failing for good side by side were deferred together
+    for ever. Now the answered id is asked again; it answers, so both failures
+    were their rows' own, the past-bound one is stamped, and the pass goes on.
+    """
+    endpoint = Endpoint({
+        "gen-ok": NOT_FOUND, "gen-1": (400, {}), "gen-2": (502, b""), "gen-3": (200, RECORD),
+    })
+    rows = [(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", False),
+            (ROW_4, "gen-3", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-1", "gen-2", "gen-ok", "gen-3"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, None), (OLD_404, EnrichmentOutcome.UNREACHABLE), (YOUNG_404, None),
+        (ROW_4, EnrichmentOutcome.FOUND),
+    ]
+    assert report.stopped is None
+
+
+@pytest.mark.parametrize(
+    "rows, asked",
+    [
+        ([(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", True)],
+         ["gen-ok", "gen-1", "gen-2", "gen-ok"]),
+        ([(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True)],
+         ["gen-ok", "gen-1", "gen-ok"]),
+    ],
+    ids=["after-two-failures", "at-the-end-of-the-pass"],
+)
+def test_a_refused_control_is_named_a_refusal_not_an_outage(flavour, rows, asked):
+    """
+    Round 3, R2-2: a control the endpoint refused was reported as *failed twice
+    in a row*, a rate limit named as an outage. It is the refusal's wording,
+    as when a row is refused, and the failures it would have judged are
+    deferred.
+    """
+    endpoint = Endpoint({
+        "gen-ok": [(200, RECORD), (429, {})], "gen-1": (502, b""), "gen-2": (502, b""),
+    })
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == asked
+    assert all(w.outcome is None for w in log.written[0][1:])
+    assert report.stopped == "the generation endpoint refused the sweep (429)"
+
+
+def test_a_failure_no_row_followed_is_judged_by_one_control_fetch(flavour):
+    """
+    The pass's last row failed and it is past the bound, so a stamp hangs on
+    the verdict: the id the pass last saw answered is asked again. Answered,
+    the failure was the row's.
+    """
+    endpoint = Endpoint({"gen-ok": (200, RECORD), "gen-bad": (502, b"bad gateway")})
+    rows = [(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-bad", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-bad", "gen-ok"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, EnrichmentOutcome.UNREACHABLE),
+    ]
+    assert report.fetched == 3
+    assert report.stopped is None
+
+
+def test_a_control_fetch_that_fails_is_the_endpoint_and_ends_the_sweep(flavour):
+    """The endpoint failed the control too: the row is deferred and the sweep stops."""
+    endpoint = Endpoint({
+        "gen-ok": [(200, RECORD), (503, b"unavailable")], "gen-bad": (502, b"bad gateway"),
+    })
+    rows = [(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-bad", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-bad", "gen-ok"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, None),
+    ]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of an id it had answered "
+        "(502; then 503)"
+    )
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-bad", False)],
+        [(OLD_404, "gen-bad", True)],
+        [(YOUNG_404, "gen-young", False), (OLD_404, "gen-bad", True)],
+    ],
+    ids=["inside-the-bound", "alone-in-the-pass", "nothing-answered-but-a-young-404"],
+)
+def test_no_control_fetch_when_no_stamp_hangs_on_it_or_nothing_was_answered(flavour, rows):
+    """
+    Inside the bound the row is deferred whatever the verdict, so nothing is
+    asked twice. Alone in the pass there is no answered id to ask, and the
+    failure is unproven: deferred, never stamped — the trade the module
+    docstring records. A young 404 *is* an answer, so the third case asks it.
+    """
+    endpoint = Endpoint({
+        "gen-ok": (200, RECORD), "gen-bad": (502, b"bad gateway"), "gen-young": NOT_FOUND,
+    })
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    if rows[0][1] == "gen-young":
+        assert endpoint.asked == ["gen-young", "gen-bad", "gen-young"]
+        assert log.written[0][-1] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+        return
+    assert endpoint.asked == [gid for _, gid, _ in rows]
+    assert log.written[0][-1] == EnrichmentWrite(OLD_404, None)
+    assert report.stopped is None
+
+
+def test_a_failure_judged_the_rows_is_said(flavour, caplog):
+    endpoint = Endpoint({"gen-bad": (403, {}), "gen-ok": NOT_FOUND})
+    rows = [(OLD_404, "gen-bad", True), (YOUNG_404, "gen-ok", False)]
+
+    with caplog.at_level(logging.WARNING, logger="src.db.sweep"):
+        run_sweep(flavour, [rows], endpoint)
+
+    assert caplog.messages == [
+        "Enrichment sweep: gen-bad failed (403) while the endpoint answered a fetch "
+        "after it; to be stamped UNREACHABLE when the pass commits."
+    ]
+
+
+@pytest.mark.parametrize("status", [401, 402, 429])
+def test_a_refusal_is_a_look_and_ends_the_pass_never_a_terminal_stamp(flavour, status):
+    """
+    No key, no credit, too fast: about the requester by definition, never the
+    generation, so no outcome may be stamped from one — not even past the bound,
+    where ``UNREACHABLE`` would make a key we can fix into a permanent verdict.
+    Every later fetch would be refused the same way, so the pass ends. Only
+    these three (F2): a 403 is a failure, above.
+    """
+    endpoint = Endpoint({"gen-1": (status, {"error": {}}), "gen-2": (200, RECORD)})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-1"]
+    assert log.written == [[EnrichmentWrite(OLD_404, None)]]
+    assert report.stopped == f"the generation endpoint refused the sweep ({status})"
+
+
+def test_a_refusal_after_a_failure_leaves_the_failure_unproven(flavour):
+    """The refusal is no answer about any generation, so the failure before it is deferred."""
+    endpoint = Endpoint({"gen-1": (502, b""), "gen-2": (429, {}), "gen-3": (200, RECORD)})
+    rows = [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True), (YOUNG_404, "gen-3", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert log.written == [[EnrichmentWrite(OLD_404, None), EnrichmentWrite(OLD_FOUND, None)]]
+    assert report.stopped == "the generation endpoint refused the sweep (429)"
+
+
+@pytest.mark.parametrize(
+    "data, chain, latency",
+    [
+        ({"id": "gen-1", "latency": "656", "provider_responses": "Wafer"}, None, None),
+        ({"id": "gen-1", "latency": True, "provider_responses": None}, None, None),
+        ({"id": "gen-1", "latency": 656.5}, None, 656.5),
+    ],
+    ids=["strings", "a-bool-and-a-null", "no-chain"],
+)
+def test_a_promoted_column_takes_only_a_value_of_its_type_the_record_keeps_all(
+    flavour, data, chain, latency
+):
+    """
+    A string bound to the ``latency`` column would have the row's write
+    refused and set aside, and the finding lost with it. So a promoted column
+    is written only when it has the column's type; the whole record is
+    archived either way, and the record wins any dispute with a promoted
+    column (#18).
+    """
+    endpoint = Endpoint({"gen-1": (200, {"data": data})})
+
+    log, _ = run_sweep(flavour, [[(OLD_FOUND, "gen-1", False)]], endpoint)
+
+    assert log.written == [[EnrichmentWrite(
+        OLD_FOUND, EnrichmentOutcome.FOUND,
+        routing_chain=chain, latency=latency, generation_record={"data": data},
+    )]]
+
+
+# --------------------------------------------------------------------------
+# Passes
+# --------------------------------------------------------------------------
+
+
+def full_pass(prefix: str, n: int = 100) -> list:
+    return [(uuid.uuid4(), f"{prefix}-{i}", False) for i in range(n)]
+
+
+def test_a_full_pass_is_followed_by_another_up_to_the_cap(flavour):
+    first, second, third = full_pass("a"), full_pass("b"), full_pass("c")
+    endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first + second + third})
+
+    log, report = run_sweep(flavour, [first, second, third], endpoint, passes=2)
+
+    assert len(log.written) == 2
+    assert report.fetched == 200
+
+
+def test_an_empty_working_set_is_no_pass_at_all(flavour):
+    """Nothing to fetch is not a pass: no write is attempted and none counted."""
+    log, report = run_sweep(flavour, [], Endpoint({}), passes=3)
+
+    assert log.written == []
+    assert report.passes == 0
+    assert report.line() == (
+        "Enrichment sweep: 0 fetched in 0 passes — 0 found, 0 absent, "
+        "0 unreachable, 0 deferred; 0 writes committed."
+    )
+
+
+def test_a_short_pass_is_the_last(flavour):
+    """Fewer rows than the limit means the working set is exhausted."""
+    rows = [(OLD_404, "gen-1", False)]
+    endpoint = Endpoint({"gen-1": NOT_FOUND})
+
+    log, _ = run_sweep(flavour, [rows, full_pass("never")], endpoint, passes=5)
+
+    assert len(log.written) == 1
+
+
+def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
+    """
+    With every refusal of one row's write set aside by the repository, a pass
+    that still did not land is the database's, and the next pass would fail
+    the same way; the sweep stops and says so. Its counts are of what was
+    committed, so it counts no outcome.
+    """
+    first = full_pass("a")
+    endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})
+
+    with caplog.at_level(logging.INFO):
+        log, report = run_sweep(flavour, [first, full_pass("b")], endpoint, passes=5, lands=False)
+
+    assert len(log.written) == 1
+    assert report.written == 0
+    assert (report.found, report.absent, report.unreachable, report.deferred) == (0, 0, 0, 0)
+    assert report.stopped == "a pass's writes did not land and were rolled back"
+    assert "rolled back" in caplog.text
+
+
+def test_no_key_skips_the_sweep_and_says_so(flavour, caplog, monkeypatch):
+    """No fetch can succeed without the key; the sweep reads no rows."""
+    monkeypatch.setattr(sweep, "_api_key", lambda: "")
+    log = RecordingLog([(OLD_404, "gen-1", True)])
+
+    with caplog.at_level(logging.INFO):
+        report = sweep.sweep_sync(log, passes=1, client=None)
+
+    assert log.asked == []
+    assert report.stopped == "no OPENROUTER_API_KEY"
+    assert "Enrichment sweep skipped: no OPENROUTER_API_KEY" in caplog.text
+
+
+def test_the_sweep_reports_one_line(flavour, caplog):
+    endpoint = Endpoint({
+        "gen-found": (200, RECORD), "gen-young": NOT_FOUND, "gen-old": NOT_FOUND,
+    })
+    rows = [
+        (OLD_FOUND, "gen-found", True), (YOUNG_404, "gen-young", False),
+        (OLD_404, "gen-old", True),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+        run_sweep(flavour, [rows], endpoint)
+
+    assert caplog.messages == [
+        "Enrichment sweep: 3 fetched in 1 pass — 1 found, 1 absent, 0 unreachable, "
+        "1 deferred; 3 writes committed."
+    ]
+
+
+def test_a_set_aside_row_is_counted_as_the_deferral_it_became(flavour, caplog):
+    """
+    The repository committed the row's deferral in place of its refused stamp
+    (F4), so the report counts a deferral and says so, and the sweep goes on.
+    """
+    endpoint = Endpoint({"gen-found": (200, RECORD), "gen-old": NOT_FOUND})
+    rows = [(OLD_FOUND, "gen-found", True), (OLD_404, "gen-old", True)]
+
+    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+        _, report = run_sweep(flavour, [rows], endpoint, set_aside={OLD_FOUND})
+
+    assert (report.found, report.absent, report.deferred, report.set_aside) == (0, 1, 1, 1)
+    assert report.stopped is None
+    assert caplog.messages == [
+        "Enrichment sweep: the database refused the FOUND write for attempt "
+        "aaaaaaaa-0000-4000-8000-000000000001; it was deferred instead.",
+        "Enrichment sweep: 2 fetched in 1 pass — 0 found, 1 absent, 0 unreachable, "
+        "1 deferred; 2 writes committed. 1 set aside: the database refused the "
+        "write, and the row was deferred instead.",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["sync", "async"])
+def test_the_client_the_sweep_builds_itself_times_out_and_follows_no_redirect(
+    flavour, monkeypatch
+):
+    """
+    C7: every other test hands the sweep a client, so the one it builds was
+    held by nothing — a mutant adding ``follow_redirects=True`` survived. Its
+    arguments are a literal here, and a redirect is read as the failure it is
+    rather than followed, then closed with the sweep.
+    """
+    endpoint = Endpoint({"gen-1": (302, b""), "gen-2": NOT_FOUND})
+    built, clients = [], []
+    real = httpx.Client if flavour == "sync" else httpx.AsyncClient
+
+    def build(**kwargs):
+        built.append(kwargs)
+        clients.append(real(transport=httpx.MockTransport(endpoint), **kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(httpx, "Client" if flavour == "sync" else "AsyncClient", build)
+    log = (RecordingLog if flavour == "sync" else AsyncRecordingLog)(
+        [(OLD_404, "gen-1", True), (YOUNG_404, "gen-2", False)]
+    )
+
+    if flavour == "sync":
+        sweep.sweep_sync(log, passes=1, api_key=KEY)
+    else:
+        asyncio.run(sweep.sweep_async(log, passes=1, api_key=KEY))
+
+    assert built == [{"timeout": 10.0}]
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert log.written[0][0] == EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)
+    assert clients[0].is_closed
+
+
+# --------------------------------------------------------------------------
+# No one row holds up the rest (#436's review round 2, C1)
+# --------------------------------------------------------------------------
+
+
+class ClockedStore:
+    """
+    Pending rows served the way the working-set query serves them: unstamped,
+    outside the 60 s floor on the store's clock, least recently looked at
+    first, then oldest. Every write of one pass is stamped with one time, as
+    ``now()`` is the transaction's start in Postgres. ``refuse`` names rows
+    whose stamp the database refuses, set aside as a deferral as
+    ``enrich_attempts`` does. The order is the statement's, pinned as compiled
+    SQL in ``test_db_repos.py``; this applies it, so the scenarios below say
+    what that order and the sweep do together, and nothing about the SQL.
+    """
+
+    def __init__(self, rows, refuse=()):
+        self.now = 0.0
+        self.refuse = set(refuse)
+        self.rows = {
+            attempt_id: {"generation_id": gid, "past_bound": old, "started": i,
+                         "looked_at": None, "looks": 0, "outcome": None}
+            for i, (attempt_id, gid, old) in enumerate(rows)
+        }
+
+    def pending_enrichment(self, llm_server, *, limit):
+        eligible = [
+            (attempt_id, row) for attempt_id, row in self.rows.items()
+            if row["outcome"] is None
+            and (row["looked_at"] is None or self.now - row["looked_at"] >= 60)
+        ]
+        eligible.sort(key=lambda item: (
+            item[1]["looked_at"] is not None, item[1]["looked_at"] or 0, item[1]["started"],
+        ))
+        return [(a, row["generation_id"], row["past_bound"]) for a, row in eligible][:limit]
+
+    def newest_pending(self, llm_server):
+        pending = [row for row in self.rows.values() if row["outcome"] is None]
+        return max(pending, key=lambda row: row["started"])["generation_id"] if pending else None
+
+    def enrich_attempts(self, writes):
+        set_aside = set()
+        for write in writes:
+            row = self.rows[write.attempt_id]
+            if row["outcome"] is not None:
+                continue
+            outcome = write.outcome
+            if outcome is not None and write.attempt_id in self.refuse:
+                set_aside.add(write.attempt_id)
+                outcome = None
+            row.update(looks=row["looks"] + 1, looked_at=self.now, outcome=outcome)
+        return EnrichmentLanded(len(writes), frozenset(set_aside))
+
+    def sweep(self, endpoint, *, passes=20):
+        with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+            report = sweep.sweep_sync(self, passes=passes, client=client, api_key=KEY)
+        self.now += 61
+        return report
+
+    def outcomes(self):
+        return {a: row["outcome"] for a, row in self.rows.items()}
+
+
+FOUR = [(OLD_404, "gen-bad", False), (OLD_FOUND, "gen-a", False),
+        (YOUNG_404, "gen-b", False), (ROW_4, "gen-c", False)]
+
+
+@pytest.mark.parametrize("failure", ["400", "403", "410", "502", "timeout", "a-list"])
+@pytest.mark.parametrize("past_bound", [False, True], ids=["young", "old"])
+def test_a_row_failing_for_good_holds_up_no_other_row(failure, past_bound):
+    """
+    The review's measurement, F2 and its siblings: the oldest of four rows
+    gets the same failure at every look, the other three are records. Before
+    round 2 a 400, 403 or 410 ended every pass on that row and 0 of 3 were
+    ever found. Now all three are found in the first sweep; the failing row is
+    stamped ``UNREACHABLE`` there if it is past the bound, and otherwise is
+    asked once a sweep.
+    """
+    answer, _ = FAILURES[failure]
+    rows = [(OLD_404, "gen-bad", past_bound)] + FOUR[1:]
+    endpoint = Endpoint({"gen-bad": answer, **{g: (200, RECORD) for _, g, _ in FOUR[1:]}})
+    store = ClockedStore(rows)
+
+    store.sweep(endpoint)
+    assert store.outcomes() == {
+        OLD_404: EnrichmentOutcome.UNREACHABLE if past_bound else None,
+        OLD_FOUND: EnrichmentOutcome.FOUND,
+        YOUNG_404: EnrichmentOutcome.FOUND,
+        ROW_4: EnrichmentOutcome.FOUND,
+    }
+    for _ in range(4):
+        store.sweep(endpoint)
+    assert endpoint.asked.count("gen-bad") == (1 if past_bound else 5)
+
+
+def test_a_row_the_database_refuses_holds_up_no_other_row():
+    """
+    F4, the review's measurement: the oldest row's write is refused whenever
+    it is in a pass. Before round 2 the pass rolled back, the sweep stopped,
+    and 0 of 3 were ever found. Now its write is set aside as a deferral, the
+    other three are found in the first sweep, and the refused row is asked
+    once a sweep and never stops one.
+    """
+    endpoint = Endpoint({g: (200, RECORD) for _, g, _ in FOUR})
+    store = ClockedStore(FOUR, refuse={OLD_404})
+
+    reports = [store.sweep(endpoint) for _ in range(5)]
+
+    assert store.outcomes() == {
+        OLD_404: None,
+        OLD_FOUND: EnrichmentOutcome.FOUND,
+        YOUNG_404: EnrichmentOutcome.FOUND,
+        ROW_4: EnrichmentOutcome.FOUND,
+    }
+    assert endpoint.asked.count("gen-bad") == 5
+    assert [r.stopped for r in reports] == [None] * 5
+    assert [r.set_aside for r in reports] == [1] * 5
+
+
+def test_two_rows_failing_with_nothing_answered_ask_the_newest_pending_row():
+    """
+    Round 4, C1: two failures with no answered id ended the sweep, so the
+    rows behind them waited a sweep. Now the newest pending row is the
+    control; it answers, both failures were their rows' own, and the pass
+    goes on to the rows behind them, in the same sweep.
+    """
+    rows = [(OLD_404, "gen-bad-1", False), (OLD_FOUND, "gen-bad-2", False),
+            (YOUNG_404, "gen-a", False), (ROW_4, "gen-b", False)]
+    endpoint = Endpoint({
+        "gen-bad-1": (400, {}), "gen-bad-2": (400, {}),
+        "gen-a": (200, RECORD), "gen-b": (200, RECORD),
+    })
+    store = ClockedStore(rows)
+
+    report = store.sweep(endpoint)
+
+    assert endpoint.asked == ["gen-bad-1", "gen-bad-2", "gen-b", "gen-a", "gen-b"]
+    assert (store.outcomes()[YOUNG_404], store.outcomes()[ROW_4]) == (
+        EnrichmentOutcome.FOUND, EnrichmentOutcome.FOUND,
+    )
+    assert report.stopped is None
+
+
+@pytest.mark.parametrize("block_size", [6, 150])
+def test_a_never_looked_block_at_the_head_holds_up_no_healthy_row(block_size):
+    """
+    The review's round-4 measurement: a block of never-looked rows answering
+    403 — the rotated-key block — ahead of three healthy rows, the standalone
+    shape. Before, the healthy rows were found in sweep 4 behind a block of
+    six, and every sweep stopped. Now they are found in the first sweep and
+    nothing stops — for a block longer than a pass too, which the pass's own
+    last row could not have reached past: the newest pending row does.
+    """
+    block = [(uuid.UUID(int=i + 1), f"gen-bad-{i}", False) for i in range(block_size)]
+    healthy = [(uuid.UUID(int=10_000 + i), f"gen-ok-{i}", False) for i in range(3)]
+    endpoint = Endpoint({
+        **{g: (403, {}) for _, g, _ in block}, **{g: (200, RECORD) for _, g, _ in healthy},
+    })
+    store = ClockedStore(block + healthy)
+
+    report = store.sweep(endpoint)
+
+    assert [store.outcomes()[a] for a, _, _ in healthy] == [EnrichmentOutcome.FOUND] * 3
+    assert all(store.outcomes()[a] is None for a, _, _ in block)
+    assert report.stopped is None
+
+
+def test_a_failed_control_of_the_newest_row_stops_the_sweep_and_says_which():
+    """
+    The trade the docstring records: the newest row failing on its own account
+    reads as an outage, and the sweep stops — until a newer row is written.
+    """
+    rows = [(OLD_404, "gen-bad-1", False), (OLD_FOUND, "gen-bad-2", False),
+            (YOUNG_404, "gen-a", False), (ROW_4, "gen-newest", False)]
+    endpoint = Endpoint({
+        "gen-bad-1": (400, {}), "gen-bad-2": (400, {}), "gen-a": (200, RECORD),
+        "gen-newest": (500, {}),
+    })
+    store = ClockedStore(rows)
+
+    report = store.sweep(endpoint)
+
+    assert endpoint.asked == ["gen-bad-1", "gen-bad-2", "gen-newest"]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of the newest pending row "
+        "(400; 400; then 500)"
+    )
+
+
+@pytest.mark.parametrize(
+    "newest, rows, asked, stopped",
+    [
+        (None,
+         [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True), (YOUNG_404, "gen-3", False)],
+         ["gen-1", "gen-2", "gen-3", "gen-3"], None),
+        ("gen-2",
+         [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True), (YOUNG_404, "gen-3", False)],
+         ["gen-1", "gen-2", "gen-3", "gen-3"], None),
+        ("gen-2",
+         [(OLD_404, "gen-1", True), (OLD_FOUND, "gen-2", True)],
+         ["gen-1", "gen-2"], None),
+    ],
+    ids=["newest-unread-falls-back-to-the-last-row", "newest-is-a-waiting-failure",
+         "the-pair-is-the-tail-and-holds-the-newest"],
+)
+def test_the_control_falls_back_to_the_last_row_and_then_to_nothing(
+    flavour, newest, rows, asked, stopped
+):
+    """
+    The newest row unread — the read failed — or one of the failures itself,
+    the pass's last row stands in. With no row left either, nothing in reach
+    can judge the pair: both deferred, and nothing stops.
+    """
+    endpoint = Endpoint({"gen-1": (502, b""), "gen-2": (502, b""), "gen-3": NOT_FOUND})
+
+    log, report = run_sweep(flavour, [rows], endpoint, newest=newest)
+
+    assert endpoint.asked == asked
+    assert [w.outcome for w in log.written[0][:2]] == (
+        [EnrichmentOutcome.UNREACHABLE] * 2 if len(rows) == 3 else [None, None]
+    )
+    assert report.stopped is stopped
+
+
+def test_the_newest_row_is_read_once_a_sweep_and_only_when_needed(flavour):
+    rows = [(OLD_404, "gen-1", False), (OLD_FOUND, "gen-2", False), (YOUNG_404, "gen-3", False),
+            (ROW_4, "gen-4", False), (ROW_5, "gen-5", False), (uuid.UUID(int=9), "gen-6", False)]
+    endpoint = Endpoint({
+        "gen-1": (502, b""), "gen-2": (502, b""), "gen-3": (502, b""), "gen-4": (502, b""),
+        "gen-5": (502, b""), "gen-6": (502, b""), "gen-ok": NOT_FOUND,
+    })
+
+    log, _ = run_sweep(flavour, [rows], endpoint, newest="gen-ok")
+    quiet, _ = run_sweep(flavour, [[(OLD_404, "gen-ok", False)]], Endpoint({"gen-ok": NOT_FOUND}))
+
+    assert endpoint.asked == [
+        "gen-1", "gen-2", "gen-ok", "gen-3", "gen-4", "gen-ok", "gen-5", "gen-6", "gen-ok",
+    ]
+    assert (log.newest_asked, quiet.newest_asked) == (1, 0)
+
+
+@pytest.mark.parametrize("failure", ["400", "502", "timeout", "a-list"])
+def test_two_past_bound_rows_failing_for_good_side_by_side_are_stamped(failure):
+    """
+    F8 as the review measured it: two past-bound rows failing at every look,
+    two records behind them, one pass a sweep. Before round 3: six sweeps, six
+    looks each, never stamped, every pass ended on them. Now the first sweep
+    asks the newest pending row, which answers, and stamps both; the next
+    sweeps have nothing left to ask.
+    """
+    answer, _ = FAILURES[failure]
+    rows = [(OLD_404, "gen-bad-1", True), (OLD_FOUND, "gen-bad-2", True),
+            (YOUNG_404, "gen-a", False), (ROW_4, "gen-b", False)]
+    endpoint = Endpoint({
+        "gen-bad-1": answer, "gen-bad-2": answer, "gen-a": (200, RECORD), "gen-b": (200, RECORD),
+    })
+    store = ClockedStore(rows)
+
+    reports = [store.sweep(endpoint, passes=1) for _ in range(3)]
+
+    assert store.outcomes() == {
+        OLD_404: EnrichmentOutcome.UNREACHABLE,
+        OLD_FOUND: EnrichmentOutcome.UNREACHABLE,
+        YOUNG_404: EnrichmentOutcome.FOUND,
+        ROW_4: EnrichmentOutcome.FOUND,
+    }
+    assert [r.fetched for r in reports] == [5, 0, 0]
+    assert reports[0].stopped is None
+
+
+def test_a_block_of_failing_rows_is_judged_in_one_pass():
+    """
+    The realistic shape of F8: a block of past-bound rows failing for good —
+    every row written under a since-rotated key — behind one row the endpoint
+    answers. Each pair costs a control fetch, and the whole block is stamped
+    in the one pass an exit runs.
+    """
+    block = [(uuid.UUID(int=i), f"gen-bad-{i}", True) for i in range(6)]
+    rows = [(OLD_FOUND, "gen-ok", False)] + block
+    endpoint = Endpoint({"gen-ok": NOT_FOUND, **{g: (403, {}) for _, g, _ in block}})
+    store = ClockedStore(rows)
+
+    report = store.sweep(endpoint, passes=1)
+
+    assert [store.outcomes()[a] for a, _, _ in block] == [EnrichmentOutcome.UNREACHABLE] * 6
+    assert endpoint.asked.count("gen-ok") == 4
+    assert (report.fetched, report.unreachable, report.stopped) == (10, 6, None)
+
+
+# --------------------------------------------------------------------------
+# Idempotence
+# --------------------------------------------------------------------------
+
+
+class Store:
+    """
+    The pending rows, kept the way the database keeps them for the sweep: a
+    stamp takes a row out of the working set, and a look puts it behind the
+    60 s floor, which this whole test runs inside. Applies what the statements
+    say; that the statements say it is ``test_db_repos.py``'s.
+    """
+
+    def __init__(self, rows):
+        self.rows = {
+            attempt_id: {"generation_id": gid, "past_bound": old, "outcome": None,
+                         "stamped": False, "looks": 0, "record": None}
+            for attempt_id, gid, old in rows
+        }
+
+    def pending_enrichment(self, llm_server, *, limit):
+        return [
+            (attempt_id, row["generation_id"], row["past_bound"])
+            for attempt_id, row in self.rows.items()
+            if not row["stamped"] and row["looks"] == 0
+        ][:limit]
+
+    def newest_pending(self, llm_server):
+        pending = [row["generation_id"] for row in self.rows.values() if not row["stamped"]]
+        return pending[-1] if pending else None
+
+    def enrich_attempts(self, writes):
+        for write in writes:
+            row = self.rows[write.attempt_id]
+            if row["stamped"]:
+                continue
+            row["looks"] += 1
+            if write.outcome is not None:
+                row.update(stamped=True, outcome=write.outcome, record=write.generation_record)
+        return EnrichmentLanded(len(writes))
+
+
+def test_a_second_sweep_over_the_same_fixtures_changes_nothing():
+    """
+    The acceptance criterion as stated: run twice, and the second run fetches
+    nothing and writes nothing. Stamped rows have left the working set and the
+    deferred one is behind the floor.
+    """
+    rows = [(OLD_FOUND, "gen-found", False), (YOUNG_404, "gen-young", False),
+            (OLD_404, "gen-old", True)]
+    endpoint = Endpoint({
+        "gen-found": (200, RECORD), "gen-young": NOT_FOUND, "gen-old": NOT_FOUND,
+    })
+    store = Store(rows)
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(store, passes=5, client=client, api_key=KEY)
+        after_first = {k: dict(v) for k, v in store.rows.items()}
+        second = sweep.sweep_sync(store, passes=5, client=client, api_key=KEY)
+
+    assert len(endpoint.requests) == 3
+    assert store.rows == after_first
+    assert (second.fetched, second.written) == (0, 0)
+    assert {k: (v["outcome"], v["looks"]) for k, v in store.rows.items()} == {
+        OLD_FOUND: (EnrichmentOutcome.FOUND, 1),
+        YOUNG_404: (None, 1),
+        OLD_404: (EnrichmentOutcome.ABSENT, 1),
+    }
+
+
+# --------------------------------------------------------------------------
+# The standalone command
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def command(monkeypatch):
+    from src.scripts import enrichment_sweep
+
+    calls = []
+    state = {"stopped": None, "log_failed": False, "set_aside": 0}
+
+    def sweep_sync(log, *, passes):
+        calls.append((type(log).__name__, passes))
+        if state["log_failed"]:
+            LEDGER.record_failed(OSError("could not connect"), what="t", where="t")
+        for _ in range(state["set_aside"]):
+            LEDGER.record_failed(ValueError("JSONB refused it"), what="t", where="t")
+        return sweep.SweepReport(stopped=state["stopped"], set_aside=state["set_aside"])
+
+    monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+    LEDGER.reset()
+    yield enrichment_sweep, calls, state
+    LEDGER.reset()
+
+
+def test_the_command_sweeps_twenty_passes_through_the_sync_repository(command):
+    module, calls, _ = command
+
+    assert module.main([]) == 0
+    assert calls == [("SyncCallLog", 20)]
+
+
+def test_the_command_takes_a_pass_count(command):
+    module, calls, _ = command
+
+    module.main(["--passes", "3"])
+
+    assert calls == [("SyncCallLog", 3)]
+
+
+def test_a_sweep_that_stopped_early_exits_1(command):
+    module, _, state = command
+    state["stopped"] = "the generation endpoint refused the sweep (401)"
+
+    assert module.main([]) == 1
+
+
+def test_a_sweep_the_call_log_failed_under_exits_1(command, caplog):
+    """
+    F6: the repository answers a working set it could not read with ``[]``,
+    the same answer as *nothing pending*, so the sweep ends with nothing
+    stopped. The ledger counted the failure, and the command reads it.
+    """
+    module, _, state = command
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main([]) == 1
+
+    assert "the call log counted 1 failure(s) during the sweep" in caplog.text
+    assert "that it does not account for" in caplog.text
+
+
+def test_a_set_aside_row_does_not_fail_the_command(command):
+    """
+    Round 3, C9: a set-aside row is refused again on every run, so counting it
+    made the exit code 1 on every run, one an operator learns to ignore. Its
+    ledger failure is the sweep's own report's, and is subtracted.
+    """
+    module, _, state = command
+    state["set_aside"] = 2
+
+    assert module.main([]) == 0
+
+
+def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, caplog):
+    module, _, state = command
+    state["set_aside"] = 2
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main([]) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
+def test_a_failure_before_the_sweep_is_not_the_sweeps(command):
+    """Counted from the sweep's start: an earlier failure is the run's, already reported."""
+    module, _, _ = command
+    LEDGER.record_failed(OSError("earlier"), what="t", where="t")
+
+    assert module.main([]) == 0
+
+
+def test_a_command_with_no_log_connected_sweeps_nothing_and_exits_1(command, caplog):
+    module, calls, _ = command
+
+    with caplog.at_level(logging.INFO):
+        assert module.main([], connected=False) == 1
+
+    assert calls == []
+    assert "the call log is not connected" in caplog.text
+
+
+@pytest.mark.parametrize("passes", ["0", "-1"])
+def test_a_pass_count_below_one_is_refused(command, passes):
+    module, calls, _ = command
+
+    with pytest.raises(SystemExit):
+        module.main(["--passes", passes])
+    assert calls == []
+
+
+def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypatch):
+    """
+    F6 as the review measured it: the gate open, the engine raising, the real
+    ``SyncCallLog`` and the real sweep. The working set reads ``[]``, nothing
+    is fetched and nothing stopped, and the exit code is still 1.
+    """
+    from src.db import engine as engine_module
+    from src.scripts import enrichment_sweep
+
+    def no_engine():
+        raise OSError("could not connect")
+
+    monkeypatch.setattr(engine_module, "is_enabled", lambda: True)
+    monkeypatch.setattr(engine_module, "get_sync_engine", no_engine)
+    monkeypatch.setattr(sweep, "_api_key", lambda: KEY)
+    LEDGER.reset()
+    try:
+        assert enrichment_sweep.main([]) == 1
+        assert LEDGER.failed == 1
+    finally:
+        LEDGER.reset()
+
+
+def test_the_newest_row_is_read_once_across_the_passes_of_a_sweep(flavour):
+    """
+    Each pass starts with no answered id, so each full pass of failing rows
+    asks for the newest row again; the sweep reads it once and reuses it.
+    """
+    first = [(uuid.uuid4(), f"gen-a-{i}", False) for i in range(100)]
+    second = [(uuid.uuid4(), f"gen-b-{i}", False) for i in range(3)]
+    endpoint = Endpoint({
+        **{g: (502, b"") for _, g, _ in first + second}, "gen-ok": NOT_FOUND,
+    })
+
+    log, report = run_sweep(flavour, [first, second], endpoint, passes=2, newest="gen-ok")
+
+    assert report.passes == 2
+    assert log.newest_asked == 1
+
+
+def test_a_control_answered_once_is_the_id_it_had_answered_after(flavour):
+    """
+    The newest row answered the first control, so the pass has an answered id
+    and the next pair's control is that id — named as such when it fails.
+    """
+    rows = [(OLD_404, "gen-1", False), (OLD_FOUND, "gen-2", False),
+            (YOUNG_404, "gen-3", False), (ROW_4, "gen-4", False)]
+    endpoint = Endpoint({
+        "gen-1": (502, b""), "gen-2": (502, b""), "gen-3": (502, b""), "gen-4": (502, b""),
+        "gen-ok": [NOT_FOUND, (503, b"")],
+    })
+
+    _, report = run_sweep(flavour, [rows], endpoint, newest="gen-ok")
+
+    assert endpoint.asked == ["gen-1", "gen-2", "gen-ok", "gen-3", "gen-4", "gen-ok"]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of an id it had answered "
+        "(502; 502; then 503)"
+    )
+
+
+def test_a_failed_newest_read_is_read_again_at_the_next_need(flavour):
+    """
+    Round 6: a failed read (``None``) was kept for the sweep, so every later
+    head pair fell back to a later row. It is read again at the next need;
+    one that answered is kept.
+    """
+    first = [(uuid.uuid4(), f"gen-a-{i}", False) for i in range(100)]
+    second = [(uuid.uuid4(), f"gen-b-{i}", False) for i in range(3)]
+    endpoint = Endpoint({g: (502, b"") for _, g, _ in first + second})
+    endpoint.answers[first[-1][1]] = NOT_FOUND
+    endpoint.answers[second[-1][1]] = NOT_FOUND
+
+    log, report = run_sweep(flavour, [first, second], endpoint, passes=2, newest=None)
+
+    assert report.passes == 2
+    assert log.newest_asked == 2

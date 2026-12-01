@@ -36,7 +36,7 @@ from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
-from src.db.models import LlmAttempt, LlmCall, LlmRun
+from src.db.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
 from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
 from src.db.repos import statements
 
@@ -314,7 +314,7 @@ def test_a_run_whose_counters_were_never_taken_writes_them_as_null():
 
 
 def test_enriching_an_attempt_carries_updated_at():
-    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT))
 
     assert "UPDATE llm_attempt SET" in compiled
     assert "updated_at=now()" in compiled
@@ -324,15 +324,16 @@ def test_enrichment_always_writes_the_stamp_even_when_it_found_nothing():
     """
     Trap 4. *Not yet swept* and *swept, nothing there* must stay
     distinguishable, or every sweep re-fetches the same permanently-missing
-    generations forever.
+    generations forever. The stamp is not a parameter at all since #436: it is
+    the database's clock, so no caller can build a stamping write without it.
     """
-    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT))
 
-    assert "enriched_at=" in compiled
+    assert "enriched_at=now()" in compiled
     assert "routing_chain=" in compiled
 
 
-def test_enrichment_sets_exactly_the_phase_2_findings_and_the_stamp():
+def test_enrichment_sets_exactly_the_phase_2_findings_the_stamp_and_the_count():
     """
     `native_finish_reason` and `generation_time` are phase 1 since #24. The
     socket is to write them off the response body. The stamping UPDATE binds
@@ -342,14 +343,133 @@ def test_enrichment_sets_exactly_the_phase_2_findings_and_the_stamp():
     **The whole SET list, not the two names that were moved.** Asserting that
     those two are absent would let any other phase-1 column in, such as
     `endpoints`, `served_provider` or `system_fingerprint`. Review round 1 of
-    #428 called this class *narrower than its prose*.
+    #428 called this class *narrower than its prose*. `served_provider_alt` in
+    particular: the chain's own provider reading is archived inside
+    `routing_chain` and `generation_record`, and never written over it (#436).
     """
-    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT))
     set_clause = compiled.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
 
     assert {item.split("=", 1)[0] for item in set_clause.split(", ")} == {
-        "routing_chain", "latency", "enriched_at", "updated_at",
+        "routing_chain", "latency", "generation_record", "enriched_at",
+        "enrichment_outcome", "enrich_attempts", "last_enrich_attempt_at", "updated_at",
     }
+
+
+def test_a_stamp_reads_the_database_clock_and_counts_the_look():
+    """
+    The 60 s floor compares `last_enrich_attempt_at` against the database's
+    `now()`, so a stamp in the sweep host's clock would compare two machines'
+    clocks: a host two minutes behind re-fetches on every pass (#436, comment
+    from #437's review). Both stamps are `now()` in the SQL, never a bind.
+    """
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.FOUND,
+                                             generation_record={"data": {}}))
+
+    assert "enriched_at=now()" in compiled
+    assert "last_enrich_attempt_at=now()" in compiled
+    assert "enrich_attempts=(llm_attempt.enrich_attempts + " in compiled
+
+
+def test_a_stamp_writes_the_outcome_value_not_its_name():
+    """
+    Decision 12: the column is text and holds `.value`. The two coincide for
+    this enum today, so the literal is the string, not the member.
+    """
+    compiled = statements.enrich_attempt(
+        ATTEMPT_ID, outcome=EnrichmentOutcome.UNREACHABLE
+    ).compile(dialect=postgresql.dialect())
+
+    assert compiled.params["enrichment_outcome"] == "UNREACHABLE"
+
+
+def test_a_stamp_never_overwrites_an_earlier_stamp():
+    """
+    Two sweeps finishing together select overlapping pending rows. The guard in
+    the WHERE makes the second stamp a no-op, so a row's outcome and its count
+    are the first pass's, and a re-run changes nothing (#436).
+    """
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT))
+
+    assert compiled.endswith(
+        "WHERE llm_attempt.attempt_id = %(attempt_id_1)s::UUID "
+        "AND llm_attempt.enriched_at IS NULL"
+    )
+
+
+def test_a_found_record_is_bound_whole_with_its_chain_and_latency():
+    chain = [{"provider_name": "Baidu", "status": 200}]
+    record = {"data": {"latency": 718, "provider_responses": chain}}
+    compiled = statements.enrich_attempt(
+        ATTEMPT_ID, outcome=EnrichmentOutcome.FOUND,
+        routing_chain=chain, latency=718, generation_record=record,
+    ).compile(dialect=postgresql.dialect())
+
+    assert compiled.params["routing_chain"] == [{"provider_name": "Baidu", "status": 200}]
+    assert compiled.params["latency"] == 718
+    assert compiled.params["generation_record"] == {
+        "data": {"latency": 718, "provider_responses": [{"provider_name": "Baidu", "status": 200}]}
+    }
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"outcome": "FOUND", "generation_record": {"data": {}}}, TypeError),
+        ({"outcome": None}, TypeError),
+        ({"outcome": EnrichmentOutcome.FOUND}, ValueError),
+        ({"outcome": EnrichmentOutcome.ABSENT, "latency": 1.0}, ValueError),
+        ({"outcome": EnrichmentOutcome.UNREACHABLE, "routing_chain": []}, ValueError),
+        ({"outcome": EnrichmentOutcome.ABSENT, "generation_record": {"data": {}}}, ValueError),
+    ],
+    ids=["a-string", "none", "found-without-record", "absent-with-latency",
+         "unreachable-with-chain", "absent-with-record"],
+)
+def test_a_stamp_that_would_misstate_what_was_found_is_refused(kwargs, error):
+    """
+    `FOUND` is a record in hand, and `ABSENT` and `UNREACHABLE` are its
+    absence: a terminal stamp carrying findings, or a `FOUND` carrying none,
+    would read as a fact the endpoint never stated. Refused at the builder,
+    which the repository calls inside its `try`, so a caller's bug is a counted
+    miss and never a crash.
+    """
+    with pytest.raises(error):
+        statements.enrich_attempt(ATTEMPT_ID, **kwargs)
+
+
+def test_a_deferral_counts_the_look_and_stamps_nothing():
+    """
+    #23: a 404 younger than the give-up bound writes no stamp — a second
+    statement builder, not a relaxed `enrich_attempt`, because that builder's
+    required stamp is trap 4's guarantee. Its whole SET list, read as a literal.
+    """
+    compiled = sql(statements.defer_enrichment(ATTEMPT_ID))
+
+    assert compiled == (
+        "UPDATE llm_attempt SET "
+        "enrich_attempts=(llm_attempt.enrich_attempts + %(enrich_attempts_1)s::INTEGER), "
+        "last_enrich_attempt_at=now(), updated_at=now() "
+        "WHERE llm_attempt.attempt_id = %(attempt_id_1)s::UUID "
+        "AND llm_attempt.enriched_at IS NULL"
+    )
+
+
+def test_a_deferral_adds_one_look():
+    compiled = statements.defer_enrichment(ATTEMPT_ID).compile(dialect=postgresql.dialect())
+
+    assert compiled.params == {"enrich_attempts_1": 1, "attempt_id_1": ATTEMPT_ID}
+
+
+@pytest.mark.parametrize(
+    "write, expected",
+    [
+        (statements.EnrichmentWrite(ATTEMPT_ID, None), "UPDATE llm_attempt SET enrich_attempts="),
+        (statements.EnrichmentWrite(ATTEMPT_ID, EnrichmentOutcome.ABSENT), "enriched_at=now()"),
+    ],
+    ids=["defer", "stamp"],
+)
+def test_a_write_with_no_outcome_defers_and_one_with_an_outcome_stamps(write, expected):
+    assert expected in sql(statements.enrichment_write(write))
 
 
 # psycopg is the dialect the sync path binds through. Its JSONB processor is
@@ -358,20 +478,22 @@ def test_enrichment_sets_exactly_the_phase_2_findings_and_the_stamp():
 PSYCOPG = postgresql.psycopg.dialect()
 
 
-def test_an_absent_routing_chain_is_bound_as_sql_null_not_json_null():
+@pytest.mark.parametrize("column", ["routing_chain", "generation_record"])
+def test_an_absent_finding_is_bound_as_sql_null_not_json_null(column):
     """
     Trap 4 depends on it. *Swept, nothing there* is `enriched_at` set with
     `routing_chain IS NULL`. Under bare `JSONB()` an absent finding was
     processed to `Jsonb(None)`, the JSON value `null`, and `IS NULL` is false
     for it (#428, review round 1, G1). A compiled-SQL literal reads the same
-    either way, so this reads the processed bind value.
+    either way, so this reads the processed bind value. `generation_record` is
+    the second JSONB finding since #436.
     """
-    compiled = statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN).compile(
-        dialect=PSYCOPG
-    )
-    type_ = compiled.binds["routing_chain"].type.dialect_impl(PSYCOPG)
+    compiled = statements.enrich_attempt(
+        ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT
+    ).compile(dialect=PSYCOPG)
+    type_ = compiled.binds[column].type.dialect_impl(PSYCOPG)
 
-    assert compiled.params["routing_chain"] is None
+    assert compiled.params[column] is None
     assert type_.bind_processor(PSYCOPG)(None) is None
 
 
@@ -406,8 +528,55 @@ def test_the_pending_set_implies_the_partial_index_predicate():
         "(llm_attempt.last_enrich_attempt_at IS NULL OR "
         "llm_attempt.last_enrich_attempt_at < now() - interval '60 seconds')"
     ) in compiled
-    assert "ORDER BY llm_attempt.started_at" in compiled
     assert "LIMIT" in compiled
+
+
+def test_the_newest_pending_row_is_one_generation_id_by_age_with_no_floor():
+    """
+    The sweep's control of last resort (#436's review round 4, C1): the
+    newest attempt still pending, so that it lies past any block of failing
+    rows old enough to come first. No floor, because it is fetched and never
+    written. The whole statement, as a literal.
+    """
+    assert sql(statements.newest_pending("openrouter")) == (
+        "SELECT llm_attempt.generation_id \nFROM llm_attempt \n"
+        "WHERE llm_attempt.enriched_at IS NULL AND llm_attempt.generation_id IS NOT NULL "
+        "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR "
+        "ORDER BY llm_attempt.started_at DESC \n LIMIT %(param_1)s::INTEGER"
+    )
+
+
+def test_the_pending_set_is_ordered_least_recently_looked_at_first():
+    """
+    #436's review round 2, C1: ordered oldest first alone, a row with a lasting
+    condition of its own came first in every pass and could end every pass, for
+    good. Least recently looked at first puts every row a pass writes behind
+    every row looked at before it. ``NULLS FIRST`` is spelled because Postgres
+    sorts nulls last ascending, which would put every never-looked row behind
+    every looked one; ``started_at`` breaks ties, oldest first.
+    """
+    compiled = sql(statements.pending_enrichment("openrouter", limit=10))
+
+    assert (
+        "ORDER BY llm_attempt.last_enrich_attempt_at ASC NULLS FIRST, "
+        "llm_attempt.started_at \n LIMIT"
+    ) in compiled
+
+
+def test_the_pending_set_carries_the_give_up_verdict_with_the_bound_inline():
+    """
+    The give-up bound is the attempt's **age** (#23), judged by the database's
+    clock against `started_at`, and selected beside each row so the sweep
+    decides from a column and never from its own clock. Spelled inline for
+    the floor's reason: a 24 h → 24 s mutation must turn this red.
+    """
+    compiled = sql(statements.pending_enrichment("openrouter", limit=10))
+
+    assert compiled.startswith(
+        "SELECT llm_attempt.attempt_id, llm_attempt.generation_id, "
+        "llm_attempt.started_at < now() - interval '24 hours' AS past_bound \n"
+        "FROM llm_attempt"
+    )
 
 
 def test_a_call_without_an_id_is_refused_rather_than_defaulted():
@@ -515,10 +684,14 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert resolve(enabled_log.record_call(a_call())) is False
     assert resolve(enabled_log.record_attempt(an_attempt())) is False
     assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
+    assert resolve(enabled_log.newest_pending("openrouter")) is None
     assert resolve(enabled_log.enrich_attempts(
-        [{"attempt_id": ATTEMPT_ID, "enriched_at": WHEN}]
-    )) == 0
-    assert LEDGER.failed == 6
+        [statements.EnrichmentWrite(ATTEMPT_ID, None)]
+    )) == statements.EnrichmentLanded(0)
+    # Seven, one each: a sweep pass whose transaction fails is tried once more
+    # before it is given up, and only the retry's failure is counted — the
+    # first is logged, since whether anything was lost is the retry's to say.
+    assert LEDGER.failed == 7
 
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
@@ -564,9 +737,278 @@ def test_a_single_row_write_asks_for_autocommit(enabled_log, recorded_connection
     assert "execute" in recorded_connection
 
 
+class _FakeSavepoint:
+    """
+    ``conn.begin_nested()``: a savepoint, released if its block exits cleanly
+    and rolled back to otherwise, the exception going on — SQLAlchemy's
+    contract, recorded rather than performed.
+    """
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def __enter__(self):
+        self.calls.append("savepoint")
+        return self
+
+    def __exit__(self, exc_type, *rest):
+        self.calls.append("release" if exc_type is None else "rollback to savepoint")
+        return False
+
+    async def __aenter__(self):
+        return self.__enter__()
+
+    async def __aexit__(self, *exc_info):
+        return self.__exit__(*exc_info)
+
+
+class _FakeTransaction:
+    """
+    ``engine.begin()``: one transaction around every statement, committed only
+    if the block exits cleanly, rolled back otherwise — SQLAlchemy's contract,
+    recorded rather than performed. ``fail_at`` holds the executes, counted
+    from 1 across every transaction the test opens, that raise.
+    """
+
+    def __init__(self, calls: list, fail_at: set[int]):
+        self.calls = calls
+        self.fail_at = fail_at
+        self.executed = 0
+
+    def begin_nested(self):
+        return _FakeSavepoint(self.calls)
+
+    def execute(self, statement):
+        self.executed += 1
+        if self.executed in self.fail_at:
+            self.calls.append("execute raised")
+            raise OSError("server closed the connection unexpectedly")
+        self.calls.append(str(statement.compile(dialect=postgresql.dialect())).split(" WHERE ")[0])
+        return SimpleNamespace(all=list)
+
+    def __enter__(self):
+        self.calls.append("begin")
+        return self
+
+    def __exit__(self, exc_type, *rest):
+        self.calls.append("commit" if exc_type is None else "rollback")
+        return False
+
+
+class _FakeAsyncTransaction(_FakeTransaction):
+    async def execute(self, statement):
+        return _FakeTransaction.execute(self, statement)
+
+    async def __aenter__(self):
+        return self.__enter__()
+
+    async def __aexit__(self, *exc_info):
+        return self.__exit__(*exc_info)
+
+
+def transaction(enabled_log, monkeypatch, *, fail_at=()) -> list:
+    calls: list = []
+    is_async = isinstance(enabled_log, AsyncCallLog)
+    tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(calls, set(fail_at))
+    engine = SimpleNamespace(begin=lambda: tx)
+    monkeypatch.setattr(
+        engine_module, "get_async_engine" if is_async else "get_sync_engine", lambda: engine
+    )
+    return calls
+
+
+PASS = [
+    statements.EnrichmentWrite(
+        ATTEMPT_ID, EnrichmentOutcome.FOUND, routing_chain=[], latency=718.0,
+        generation_record={"data": {}},
+    ),
+    statements.EnrichmentWrite(uuid.UUID("44444444-4444-4444-8444-444444444444"), None),
+    statements.EnrichmentWrite(
+        uuid.UUID("55555555-5555-4555-8555-555555555555"), EnrichmentOutcome.ABSENT
+    ),
+]
+STAMP = (
+    "UPDATE llm_attempt SET routing_chain=%(routing_chain)s::JSONB, latency=%(latency)s, "
+    "generation_record=%(generation_record)s::JSONB, enriched_at=now(), "
+    "enrichment_outcome=%(enrichment_outcome)s::VARCHAR, "
+    "enrich_attempts=(llm_attempt.enrich_attempts + %(enrich_attempts_1)s::INTEGER), "
+    "last_enrich_attempt_at=now(), updated_at=now()"
+)
+DEFER = (
+    "UPDATE llm_attempt SET "
+    "enrich_attempts=(llm_attempt.enrich_attempts + %(enrich_attempts_1)s::INTEGER), "
+    "last_enrich_attempt_at=now(), updated_at=now()"
+)
+
+
+def test_a_sweep_pass_is_one_transaction_committed_whole(enabled_log, monkeypatch):
+    """
+    #23: one transaction per pass, the one place the repositories leave
+    ``AUTOCOMMIT``. Each write is the statement its outcome calls for — a
+    stamp, a deferral, a stamp — in the pass's order, inside one ``begin``.
+    """
+    calls = transaction(enabled_log, monkeypatch)
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
+
+    assert calls == ["begin", STAMP, DEFER, STAMP, "commit"]
+    assert LEDGER.written == 3
+
+
+def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
+    enabled_log, monkeypatch
+):
+    """
+    A pass that half-lands leaves rows stamped whose siblings' findings were
+    lost, and trap 4 makes a stamp permanent. So a failure at the second write
+    rolls back the first. The pass is then tried once more, each write in a
+    savepoint, and here the failure does not recur: the whole pass commits,
+    nothing set aside. **Nothing was lost, so the ledger counts no failure**
+    (#436's review round 3, C9): the first transaction's failure is a warning.
+    Counted, a pass the retry committed whole read *failed* in the exit report
+    and failed the standalone command.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={2})
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
+
+    assert calls == [
+        "begin", STAMP, "execute raised", "rollback",
+        "begin",
+        "savepoint", STAMP, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit",
+    ]
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (3, 3, 0)
+
+
+def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
+    """
+    Not counted, and not silent either — and by its type only (#436's review
+    round 4, C10): a driver's message carries the bound parameters, a sweep
+    write's the whole generation record, and this line is logged every pass.
+    """
+    transaction(enabled_log, monkeypatch, fail_at={2})
+
+    with caplog.at_level(logging.WARNING, logger="src.db.repos.call_log"):
+        resolve(enabled_log.enrich_attempts(PASS))
+
+    assert caplog.messages == [
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
+    ]
+
+
+def test_a_row_whose_write_the_database_refuses_is_set_aside_as_a_deferral(
+    enabled_log, monkeypatch
+):
+    """
+    #436's review round 2, F4: one row the database cannot take — a record
+    holding ``\\u0000`` is the known shape — used to roll back every pass it
+    was in, for good, since it stayed pending and oldest. Now its write is
+    rolled back to its savepoint and replaced by a deferral, which binds only
+    the row's id, and the rest of the pass commits in the same transaction.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={1, 2})
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(
+        3, frozenset({ATTEMPT_ID})
+    )
+
+    assert calls == [
+        "begin", "execute raised", "rollback",
+        "begin",
+        "savepoint", "execute raised", "rollback to savepoint",
+        "savepoint", DEFER, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit",
+    ]
+    # The set-aside row is two statements, its refused stamp and the deferral
+    # that replaced it, so ``written + failed == attempted`` holds: the
+    # refusal is counted once, after the pass committed.
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (4, 3, 1)
+    assert LEDGER.failures == {"OSError": 1}
+
+
+@pytest.mark.parametrize(
+    "fail_at",
+    [{1, 2, 3}, {2, 4}],
+    ids=["the-deferral-in-place-of-a-stamp", "a-deferral-of-the-pass"],
+)
+def test_a_refused_deferral_is_the_database_and_loses_the_pass(
+    enabled_log, monkeypatch, fail_at
+):
+    """
+    A deferral binds nothing but the row's id, so when the database refuses
+    one the fault is not the row's — a dropped connection, a database down —
+    and nothing is set aside: the second transaction rolls back too and the
+    pass reports 0, which the sweep reads as *stop, run it again*.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at=fail_at)
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(0)
+
+    assert calls[-1] == "rollback"
+    assert "commit" not in calls
+    # One failure, the lost pass: a set-aside refusal is counted only once its
+    # pass commits, and the first transaction's failure is not counted at all.
+    assert (LEDGER.written, LEDGER.failed) == (0, 1)
+
+
+def test_a_malformed_write_costs_its_row_and_not_the_pass(enabled_log, monkeypatch):
+    """
+    The builders raise on a misstated outcome, inside the transaction, so it is
+    counted; on the second try it is rolled back to its savepoint and set aside
+    like any refused write — the row deferred, the rest committed.
+    """
+    calls = transaction(enabled_log, monkeypatch)
+    bad = statements.EnrichmentWrite(ATTEMPT_ID, EnrichmentOutcome.FOUND)
+
+    assert resolve(enabled_log.enrich_attempts([PASS[1], bad])) == statements.EnrichmentLanded(
+        2, frozenset({ATTEMPT_ID})
+    )
+
+    assert calls == [
+        "begin", DEFER, "rollback",
+        "begin",
+        "savepoint", DEFER, "release",
+        "savepoint", "rollback to savepoint",
+        "savepoint", DEFER, "release",
+        "commit",
+    ]
+    assert LEDGER.failures == {"ValueError": 1}
+
+
 # --------------------------------------------------------------------------
 # The ledger
 # --------------------------------------------------------------------------
+
+
+def test_a_snapshot_counts_nothing_further_and_since_is_the_difference():
+    """
+    The seam's split of the run's writes from the exit sweep's (#436's review
+    round 5, C9): a snapshot is a copy, and ``since`` what came after it,
+    failure kinds included and only those that grew.
+    """
+    LEDGER.record_written()
+    LEDGER.record_failed(OSError("x"), what="t", where="t")
+    before = LEDGER.snapshot()
+    for _ in range(4):
+        LEDGER.record_written()
+    LEDGER.record_failed(ValueError("y"), what="t", where="t")
+
+    assert (before.attempted, before.written, before.failed, before.failures) == (
+        2, 1, 1, {"OSError": 1}
+    )
+    after = LEDGER.since(before)
+    assert (after.attempted, after.written, after.failed, after.failures) == (
+        5, 4, 1, {"ValueError": 1}
+    )
+    assert after.report("Call log, the exit sweep's writes") == (
+        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError)."
+    )
 
 
 def test_repeated_failures_of_one_kind_are_logged_once(caplog):
@@ -582,6 +1024,40 @@ def test_repeated_failures_of_one_kind_are_logged_once(caplog):
 
     assert caplog.text.count("Call log write failed") == 1
     assert "5× OSError" in ledger.report()
+
+
+def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
+    """
+    #436's review round 6, C10: a sweep write binds a whole generation record,
+    and the driver's message quotes the bound parameters. The kind is still
+    counted and said; the message is not.
+    """
+    ledger = WriteLedger()
+    leak = ValueError("[parameters: {'generation_record': {'workspace_id': 'ws-1'}}]")
+    with caplog.at_level(logging.WARNING):
+        ledger.record_failed(leak, what="enrichment sweep", where="host:5432/db",
+                             withhold_message=True)
+
+    assert caplog.messages == [
+        "Call log write failed (enrichment sweep) at host:5432/db — ValueError: message "
+        "withheld: it carries the statement's bound parameters. Further failures of this "
+        "kind are counted, not logged."
+    ]
+    assert ledger.failures == {"ValueError": 1}
+
+
+@pytest.mark.parametrize("fail_at", [{1, 2}, {1, 2, 3}], ids=["set-aside", "pass-lost"])
+def test_a_sweep_writes_failure_never_logs_its_parameters(
+    enabled_log, monkeypatch, caplog, fail_at
+):
+    """Both ledger sites of a sweep pass: a set-aside refusal, and a lost retry."""
+    transaction(enabled_log, monkeypatch, fail_at=fail_at)
+
+    with caplog.at_level(logging.DEBUG):
+        resolve(enabled_log.enrich_attempts(PASS))
+
+    assert "server closed the connection" not in caplog.text
+    assert "message withheld: it carries the statement's bound parameters" in caplog.text
 
 
 def test_a_second_kind_of_failure_is_logged_too(caplog):

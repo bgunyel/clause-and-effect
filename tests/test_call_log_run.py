@@ -474,6 +474,20 @@ def test_opting_out_on_a_disabled_log_still_says_one_line(events, caplog, flavou
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_unreachable_log_at_warm_up_is_still_swept_at_exit(enabled, events, flavour):
+    """
+    For the patch's reason, below: an exit can come hours after a warm-up that
+    failed once, and the database may be back. #436's review round 4 asked
+    whether a ``False`` verdict should skip the sweep; it should not.
+    """
+    enabled.verdict = False
+
+    run_seam(flavour, lambda: None)
+
+    assert "sweep" in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_an_unreachable_log_still_gets_the_patch(enabled, flavour):
     """
     The install is gated on ``is_enabled()``, never on the warm-up: one
@@ -501,6 +515,79 @@ def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
         "Call log: no judge call was made, so no case was checked.",
         "Call log: no judge call was made, so no outer deadline was checked.",
     ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_sweeps_writes_are_reported_apart_from_the_runs(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    #436's review round 5, C9: the sweep writes through the run's ledger, so a
+    run that wrote nothing reported the sweep's four writes and a set-aside
+    row's refusal as its own — on every exit while that row is pending. The
+    run's line is its own writes; the sweep's are on a line of their own.
+    """
+    def sweep_writes():
+        events.append("sweep")
+        for _ in range(4):
+            LEDGER.record_written()
+        LEDGER.record_failed(ValueError("JSONB refused it"), what="t", where="t")
+
+    async def sweep_writes_async():
+        sweep_writes()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_writes_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_writes)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour)
+
+    assert [r.getMessage() for r in seam_records(caplog)][:2] == [
+        "Call log: nothing was written (no writes were attempted).",
+        "Call log, the exit sweep's writes: 4 of 5 writes landed; 1 failed (1× ValueError).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_run_whose_sweep_wrote_nothing_has_no_sweep_line(enabled, caplog, flavour):
+    """The run's own writes on its line, and no second line for a sweep that attempted none."""
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+
+    lines = [r.getMessage() for r in seam_records(caplog)]
+    assert lines[0] == "Call log: 1 of 1 writes landed."
+    assert not any(line.startswith("Call log, the exit sweep's") for line in lines)
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_sweeps_fetches_are_not_the_runs_passed_through(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    The same split for the socket's count (round 5, C9, swept): the sweep's
+    ``/generation`` fetches pass through the socket, and were the run's
+    *passed through* — which ``llm_run.seam_unmatched``, stamped before the
+    sweep, never counted. The run's figure is the one it stamped.
+    """
+    def sweep_fetches():
+        events.append("sweep")
+        for _ in range(3):
+            RUN.count_unmatched()
+
+    async def sweep_fetches_async():
+        sweep_fetches()
+
+    monkeypatch.setattr(seam, "_sweep_async", sweep_fetches_async)
+    monkeypatch.setattr(seam, "_sweep_sync", sweep_fetches)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=2, unmatched=1, written=2))
+
+    assert (
+        "Call log seam: 2 requests matched, 1 passed through, 2 attempt rows written. "
+        "The exit sweep's 3 fetches passed through besides."
+    ) in [r.getMessage() for r in seam_records(caplog)]
+    assert ("finish_run", RUN_ID, 2, 1) in events
 
 
 class Crash(Exception):
@@ -784,7 +871,10 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
 def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
     enabled, events, monkeypatch, caplog, flavour
 ):
-    """``finish_run`` and the sweep are on the normal path; a defect there is logged, and the report and dispose still run."""
+    """
+    ``finish_run`` is on the normal path; a defect there is logged, and the
+    sweep, the report and dispose still run.
+    """
     def broken(*args, **kwargs):
         raise RuntimeError("finish defect")
 
@@ -793,9 +883,38 @@ def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
     with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
-    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: finishing the run failed (RuntimeError: finish defect).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    The sweep has its own guard and its own label (#436's review round 2, C5):
+    before, it shared the finish's, so a sweep defect was reported as *finishing
+    the run* failing, on a run whose finish had landed.
+    """
+    async def broken_async():
+        raise RuntimeError("sweep defect")
+
+    def broken_sync():
+        raise RuntimeError("sweep defect")
+
+    monkeypatch.setattr(seam, "_sweep_async", broken_async)
+    monkeypatch.setattr(seam, "_sweep_sync", broken_sync)
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+
+    assert events == [
+        "setup_logging", "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
+    ]
+    assert [r.getMessage() for r in seam_records(caplog)] == [
+        "Call log: the enrichment sweep failed (RuntimeError: sweep defect).",
     ]
 
 
@@ -820,3 +939,37 @@ def test_a_seam_whose_entry_raises_does_not_act_on_the_last_run(
 
     assert events == ["setup_logging"]
     assert not seam.entered()
+
+
+# --------------------------------------------------------------------------
+# The exit hook reaches the enrichment sweep (#436)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatch, flavour):
+    """
+    The hook, unreplaced: the async seam sweeps through ``AsyncCallLog`` and an
+    awaited sweep, the sync one through ``SyncCallLog``. One pass at exit,
+    because an exit is not where a backlog is cleared; the standalone command
+    is. That the hook runs on a normal exit only is the lifecycle tests' above.
+    """
+    from src.db import sweep
+
+    calls = []
+
+    async def sweep_async(log, *, passes):
+        calls.append((type(log).__name__, passes))
+
+    def sweep_sync(log, *, passes):
+        calls.append((type(log).__name__, passes))
+
+    monkeypatch.setattr(sweep, "sweep_async", sweep_async)
+    monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+
+    if flavour == "async":
+        asyncio.run(seam._sweep_async())
+    else:
+        seam._sweep_sync()
+
+    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1)]

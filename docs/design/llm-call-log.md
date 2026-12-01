@@ -2,13 +2,13 @@
 
 > **Status: the logical-call half is built and wired; the attempt half's socket
 > is built and installed by the entry-point seam, which every entry point
-> enters.** As of 2026-12-01:
+> enters, and the enrichment sweep that completes its rows runs at each exit.**
+> As of 2026-12-01:
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); no seamed run has yet been observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -193,7 +193,7 @@ and from the 2026-08-25 probes named inline.
 | the call site (`await llm.ainvoke(...)`) | the value, the last generation's id and cost, its own wall clock | every retried attempt |
 | a LangChain callback handler | the same, plus the *outer* `.with_retry` attempts | every retry beneath it — **measured** |
 | the HTTP socket | **every** upstream request: id, cost, tokens, **and the served provider** | which logical call it belonged to |
-| `/api/v1/generation` | the routing chain, native finish reason, upstream latency | nothing, but only after **8–10 seconds** |
+| `/api/v1/generation` | the routing chain, native finish reason, upstream latency | nothing, but only after **7–14 seconds** (five observations) |
 
 ### The served provider does not reach the message, but it is on the wire
 
@@ -307,8 +307,15 @@ call 2: readable after 9735ms (27 attempts)   chain: Inceptron:200
 call 3: readable after 8044ms (22 attempts)   chain: DeepInfra:200
 ```
 
-OpenRouter writes the generation record asynchronously. For roughly nine seconds
-after a response arrives, **the data does not exist**. For scale: DeepSeek V4
+**Observed twice more since**, n=1 each: first 200 at 6.84 s on 2026-09-05
+(`docs/eval-reports/2026-09-05-openrouter-body-observations/generation_window.json`)
+and at 13.84 s on 2026-12-01, polling every ~1.6 s (#436's build-time check,
+recorded on the ticket). Five observations, 6.84 s to 13.84 s, and nothing
+about the tail.
+
+OpenRouter writes the generation record asynchronously. For seconds after a
+response arrives — 6.84 to 13.84 in the five observations — **the data does
+not exist**. For scale: DeepSeek V4
 Flash, the fastest panelist, answers a real A2 prompt in about 7 seconds.
 
 Since the socket now supplies the provider, the cost and the id directly, this
@@ -701,7 +708,10 @@ standard library.
   stamps `finished_at` and writes `llm_run.seam_matched` and `seam_unmatched`
   from the socket's counters on `RUN` — or null for both when the patch never
   went on, because nobody counted and a 0 would say somebody had (#450 review
-  round 2). Then the sweep hook, a no-op until #436.
+  round 2). Then one pass of the enrichment sweep (§*The enrichment sweep*,
+  #436), after `finish_run` so that a Ctrl-C during it still leaves a
+  finished run. Its fetches pass through the socket, so the exit report's
+  *passed through* counts them and the stamped `seam_unmatched` does not.
 - **`finally`.** Two INFO lines, `LEDGER.report()` and the seam counters' —
   *Call log seam: N requests matched, M passed through, K attempt rows
   written.*, with *J matched requests have no attempt row.* appended when K is
@@ -1728,68 +1738,226 @@ observations it lists have been made.
 
 A row is written immediately with everything the socket saw, and completed
 later — at the end of the script, or the next day, or never — by a sweep that
-fetches `/api/v1/generation` for attempts whose enrichment is still null.
+fetches `GET /api/v1/generation?id=<generation_id>` for attempts whose
+enrichment is still null. **Built (#436)**: `src/db/sweep.py`, over the
+statement builders in `src/db/repos/statements.py` and the repositories'
+`pending_enrichment` and `enrich_attempts`. The query form is the one that
+resolves: the path form `/generation/{id}` answered 404, live on 2026-12-01,
+for an id the query form found — so the observations README's
+*`GET /api/v1/generation/{id}`* is wrong, and stands as history.
 
 ```
-UPDATE llm_attempt ... WHERE enriched_at IS NULL AND generation_id IS NOT NULL
-                         AND llm_server = 'openrouter'
-                         AND (last_enrich_attempt_at IS NULL
-                              OR last_enrich_attempt_at < now() - interval '60 seconds')
+SELECT attempt_id, generation_id,
+       started_at < now() - interval '24 hours' AS past_bound
+  FROM llm_attempt
+ WHERE enriched_at IS NULL AND generation_id IS NOT NULL
+   AND llm_server = 'openrouter'
+   AND (last_enrich_attempt_at IS NULL
+        OR last_enrich_attempt_at < now() - interval '60 seconds')
+ ORDER BY last_enrich_attempt_at ASC NULLS FIRST, started_at LIMIT 100
 ```
 
-The working set is built and compiled-SQL tested as `pending_enrichment` in
-`src/db/repos/statements.py`; the sweep that consumes it is not built. The
-query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather than
-equalling it: the floor is query-only, because `now() - interval` is not
+The query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather
+than equalling it: the floor is query-only, because `now() - interval` is not
 immutable and Postgres refuses it in an index predicate, so the index keeps the
-predicate it was created with.
+predicate it was created with. Both constants are spelled inline, so a
+compiled-SQL test reads them and a 60 s → 60 h or 24 h → 24 s mutation goes
+red.
 
-**Both**, per the decision: entry points call it at exit, and a standalone
-re-runnable command mops up rows still inside the nine-second lag. The sweep is
-idempotent and interruptible, and a row that is never enriched is still a true
-record of what was known at call time — which, since 2026-08-26, includes the
-served provider.
+**Least recently looked at first** — never-looked rows ahead of every looked
+one, then by the last look, then oldest — so that every row a pass writes goes
+behind every row looked at before it. Until #436's review round 2 the order
+was `started_at` alone, and a row with a lasting condition of its own — a
+status about that generation, a record the database refuses — came first in
+every pass and ended every pass: one row stopping the sweep for good, measured
+by the review as 0 of 3 younger rows ever found. `NULLS FIRST` is spelled
+because Postgres sorts nulls last ascending. One pass's looks share one
+`now()`, the transaction's, so rows looked at together keep their age order.
+
+**Both**, per decision 18: every entry point's seam runs **one pass** at a
+normal exit (§*The entry-point seam*), and `python -m src.scripts.enrichment_sweep
+[--passes N]`, which enters the seam itself, mops up rows still inside the lag
+and any backlog one pass did not reach. The working set is **global**, not per
+run, so any exit sweeps any process's pending rows. The sweep is idempotent
+and interruptible: an interrupted pass never commits, so it degrades to *run it
+again*, and a row that is never enriched is still a true record of what was
+known at call time — which, since 2026-08-26, includes the served provider.
 
 The sweep is **exhaustive** — no sampling draw, because a draw makes
 `enriched_at IS NULL` mean *unswept or never drawn* and needs a third state to
 separate them, which is the corruption the outcome column exists to remove.
 
-A pass either **stamps** or **defers**, and they are different writes:
+A pass either **stamps** or **defers**, and they are different statements
+(#23). `enrich_attempt` stamps: `enriched_at` and `enrichment_outcome`
+together, always. `defer_enrichment` is the second builder, not a relaxed
+first one, because the first's stamp is trap 4's guarantee. Both increment
+`enrich_attempts` in the database, set `last_enrich_attempt_at`, and match
+only a row no pass has stamped, so the second of two concurrent stamps is a
+no-op. What each answer becomes:
 
-- The endpoint returns a record: stamp `enriched_at` and `FOUND`, at any age.
-- A 404 against an attempt that was itself a **200**: stamp nothing. Increment
-  `enrich_attempts`, set `last_enrich_attempt_at`, leave the row pending. A
-  success swept inside the availability lag would otherwise lose its routing
-  chain permanently, and the row would then read *swept, nothing there* —
-  indistinguishable from the truthful version of itself.
-- Past the **24 h** age bound, the stamping pass records what it actually saw:
-  `ABSENT` for a 404, `UNREACHABLE` for a 5xx, a timeout or a transport failure.
-  Never `ABSENT` for a row the sweep did not reach — that would assert the
-  endpoint answered when it did not.
+| answer | inside the bound | past it | the pass |
+|---|---|---|---|
+| 200, the record of the generation asked for (`data.id`) | `FOUND` | `FOUND` | goes on |
+| 404, exactly the endpoint's *Generation <id> not found* for the id asked | deferred | `ABSENT` | goes on |
+| refused — 401, 402, 429 | deferred | deferred | **ends** |
+| failed — any other status (a 5xx, a 400, a 403), any other 404, a 200 that is not a record or is another generation's, an empty id (never asked), or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+
+- **`FOUND`**, at any age, writes `routing_chain` (`provider_responses[]`
+  verbatim), `latency` and `generation_record` (the whole body). A promoted
+  column is written only when the value has the column's type — a string
+  bound to `latency` would have the row's write refused and set aside, and
+  the finding lost — and the whole record is archived either way and wins any
+  dispute.
+- **A deferral** writes no stamp. A success swept inside the availability lag
+  would otherwise lose its routing chain permanently, and the row would then
+  read *swept, nothing there* — indistinguishable from the truthful version of
+  itself.
+- **Past the bound**, a stamp records what the pass actually saw. Never
+  `ABSENT` for a row the sweep did not reach — that would assert the endpoint
+  answered when it did not — and so a row a pass did not fetch, because the
+  pass ended before it, is written nothing.
+- **A refusal is about the key, never the row**: 401, 402 and 429 say so by
+  definition — no key, no credit, too fast. It never stamps, even past the
+  bound, where `UNREACHABLE` would turn a key we can fix into a permanent
+  verdict; and every later fetch would be refused alike, so the pass ends.
+  Only those three: until review round 2 every status but 200, 404 and 5xx
+  was a refusal, so a 400, 403 or 410 about one generation — a key since
+  rotated is one plausible source — ended every pass on its row (F2).
+- **A 404 is an answer only when it is exactly the endpoint's** (rounds 4 and
+  5, C2): `{"error": {"message": "Generation <id> not found", "code": 404}}`
+  for the id asked. Every 404 of the endpoint observed is — three inside the
+  lag on 2026-09-05 and an unknown id on 2026-12-01 — while the path form and
+  an unknown route answer `"Not Found"`. Any 404 stamped `ABSENT` past the
+  bound until round 4, so a route, proxy or CDN answering 404 to everything
+  would have stamped a backlog *permanently gone*. Round 4's check — the id
+  anywhere in the message — still stamped a 404 echoing the URL `ABSENT`, and
+  any 404 for a row with an empty id; both measured in round 5. **A 200 is a
+  record only when its `data.id` is the id asked**, for the same reason: one
+  archived record shows it, and a record that is not this generation's would
+  be stamped `FOUND` for good. A row with an empty id is never asked; the
+  socket stores any string. **The trade:** a rewording of the 404, or records
+  named otherwise, turns every such answer into a failure — young rows are
+  deferred as before, a past-bound row is stamped `UNREACHABLE` rather than
+  `ABSENT` or `FOUND`, and passes stop on failed controls — loudly, each row
+  and stop saying why at every exit, with the 24 h bound as the time to notice
+  before anything is stamped. Where an answer can be misread either way, it
+  is misread toward the loud one.
+- **A failure is judged by the fetch after it**, because one fetch cannot say
+  whether it is the row's or the endpoint's. Answered — a record or a 404 —
+  the failure was the row's, and past the bound it is stamped `UNREACHABLE`.
+  After a second failure in a row the pass asks again for the id it last saw
+  answered: answered, both failures were their rows' own; failed, the fault
+  is the endpoint's, both rows are deferred and the pass ends, so an exit
+  during an outage waits out three timed-out fetches and not a hundred — each
+  timed out per phase by httpx, not by a deadline on the whole fetch. With
+  no answered id yet in the pass, the control is the newest pending row, read
+  once a sweep, and failing that the pass's last row (round 4, C1): until then
+  two such failures ended the sweep, and the review measured three sweeps lost
+  behind a never-looked block of six 403s. The newest row was written after
+  any block old enough to come first, so it reaches past a block of any
+  length; if that row fails on its own account, every sweep that meets a head
+  pair stops until a newer row is written. A failure with no row
+  after it gets one control fetch too, only when it is past the bound. Until
+  review round 3 (F8) the second failure ended the pass with no control, so
+  two rows failing for good side by side — or a block of them, as a rotated
+  key would leave — kept one look time, stayed adjacent in every later order,
+  and were never stamped: measured live by the review, six sweeps, both rows
+  49 h old, six looks each, no outcome. Before round
+  2 a 5xx past the bound was stamped on sight and the pass went on, so one
+  outage stamped every past-bound row of a pass `UNREACHABLE` — five of five,
+  as the review measured it — and *no answer* ended the pass but stamped its
+  row, one more per exit for as long as the outage lasted (F1).
+- **The trade, taken knowingly.** The control separates the row from the
+  endpoint, not a blip from a lasting fault: a transient failure of one
+  past-bound row while the next fetch is answered is stamped `UNREACHABLE`
+  from that one observation. Telling them apart would mean looking at the row
+  again later, which is a try count, and a try count was rejected for the
+  give-up bound (next paragraph). It is bounded to rows already 24 h old and
+  failing at the very fetch that looks at them. The other side of it: a
+  failure alone in its pass is never stamped, and is asked again once a
+  sweep, behind every other row, until a pass that also holds an answered row
+  judges it. A *200 that is not a record* is a failure
+  like the rest; until round 2 it had its own row and was deferred for ever.
+
+**One transaction per pass, all or nothing** — the one place the repositories
+leave `AUTOCOMMIT`. A pass that half-landed would leave rows stamped whose
+siblings' findings were lost, and trap 4 makes a stamp permanent. **A failed
+pass is tried once more, each write in a savepoint** (review round 2, F4): a
+write refused there is rolled back to its savepoint and **set aside** — its
+row is written a deferral instead, the look and no stamp — and the rest of the
+pass commits, still in one transaction, all or none. Before, one row the
+database could not take rolled back every pass it was in, for good. A deferral
+binds only the row's id, so a refused deferral is the database's fault, not
+the row's, and loses the pass; a pass that did not land ends the sweep, since
+the next would fail alike. The savepoints cost two round trips a write, paid
+only after a failure.
 
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives
 up after one look, an hourly cron after twenty-four. Age is a property of
-provider availability. **The 24 h constant is deliberately generous and
-explicitly unmeasured** — 4.62–6.84 s at n=1 bounds nothing — and is registered
-as unmeasured so that it is not later cited as a measured window.
+provider availability. **The 24 h constant (`statements.GIVE_UP_AGE`) is
+deliberately generous and explicitly unmeasured** — five observations of the
+lag, 6.84 s to 13.84 s, bound nothing — and is registered as unmeasured so that
+it is not later cited as a measured window. The database judges it, as
+`past_bound` beside each row, so the sweep reads no clock of its own.
 
 `enrichment_outcome` is a plain `String` per decision 12: a Python `Enum` whose
 `.value` is written, never `sqlalchemy.Enum` — the native form creates the
 database type decision 12 forbids and the non-native form stores `.name`, which
-is the wrong string. The repository must enforce the invariant at the only point
-rows enter: **`enrichment_outcome IS NULL` exactly when `enriched_at IS NULL`.**
-**It does not yet.** `enrich_attempt` stamps `enriched_at` and writes no
-outcome; the sweep step adds both (see *Known gaps*).
+is the wrong string. The repository enforces the invariant at the only point
+rows enter: **`enrichment_outcome IS NULL` exactly when `enriched_at IS NULL`**,
+because `enrich_attempt` is the one statement that writes `enriched_at`, it
+requires an outcome, and it refuses a `FOUND` without a record and an `ABSENT`
+or `UNREACHABLE` with a finding.
 
 **A 60 s floor bounds the re-fetch rate**, and it is a different kind of bound
 from the give-up: *a bound on state must be a property of the subject; a bound on
 rate is legitimately a property of the operator.* *This generation is permanently
 gone* is a claim about OpenRouter and cannot be derived from how often a command
 was run; *do not re-ask more than once a minute* claims nothing about the row.
-The exposure it closes is not one looped mop-up — the working set is **global**
-and every entry point is to sweep at exit, so N processes finishing together
-would sweep overlapping pending rows, and the panel is that case by default.
+**It bounds sequential re-fetching, and only that**: a sweep that starts after
+another's pass committed does not re-ask the rows that pass looked at. It does
+not bound concurrent sweeps, and the working set is **global** and every entry
+point sweeps at exit, so N processes finishing together — the panel's case by
+default — can fetch the same pending rows. A pass writes its looks in one
+transaction *after* all of its fetches, so a second process that selects while
+the first is still fetching sees the same rows; the review measured it, three
+rows fetched by both of two overlapping sweeps (#436's review round 2, F3; this
+paragraph said the floor closed it until then). What stays **consistent** is
+the stamps: `enrich_attempt` and `defer_enrichment` match only an unstamped
+row, so the second stamp of a row is a no-op and the row keeps the first
+committed pass's outcome. Consistent, not necessarily right: the first commit
+wins whatever it says, so a transient `UNREACHABLE` from one sweep beats a
+`FOUND` an overlapping sweep fetched (review round 3; #463). What is spent is a duplicate fetch, and a deferral counted twice in
+`enrich_attempts` — two looks that both happened. Claiming rows at selection
+is not built. `FOR UPDATE SKIP LOCKED` would hold a transaction open across up
+to a hundred HTTP fetches, so it was rejected. Writing the look before the fetch
+would close all but the gap between one sweep's select and its claim's commit,
+at a second transaction per pass, which departs from #23's one. That is left
+until the duplicates are measured, and is #463.
+**Both sides of the floor are the database's clock**: the stamps are `now()` in the
+SQL, never a bound Python `datetime`, because a sweep host two minutes behind
+the database would otherwise re-fetch on every pass (#436, from #437's
+review).
+
+**The phase-2 provider reading** — the successful entry's `provider_name`
+inside the chain — is archived in `routing_chain` and `generation_record` and
+nowhere else. It is never used as a cross-check and never written over
+`served_provider_alt`; the stamp's SET list, pinned whole, is the test.
+
+**What the record holds, checked live on 2026-12-01** (#436's build-time check,
+one completion and its record, recorded on the ticket):
+
+- **No prompt or completion text.** No string in the record held the prompt's
+  marker or the completion. So archiving the record whole keeps *the prompt is
+  deliberately not stored* true — at n=1, on a short prompt.
+- **No `user_id`.** The record carries `workspace_id`, which identifies the
+  account: harmless in the database, and a leak if a record is pasted into a
+  public document. The observations README places a `user_id` *inside the
+  `/generation` record*; in its own files the one `user_id` is in
+  `errors.json`, the body of the 400, and the record carries `workspace_id`,
+  as it did live. The README is append-only and stands as history; this is the
+  correction.
 
 ### What is deliberately not stored
 
@@ -2045,9 +2213,11 @@ because the *residual* risk is real: the attempt rows are only as complete as th
 socket patch's coverage, and any model client that does not go through `httpx`
 bypasses it entirely.
 
-**3. The generation endpoint's nine-second lag is not a constant.** It was
-measured three times on one model at one time of day. A sweep that assumes ten
-seconds is enough will silently leave rows unenriched under load. The sweep is
+**3. The generation endpoint's lag is not a constant.** It was measured
+three times on one model at one time of day at 8.0–9.7 s, and has since been
+observed at 6.84 s and 13.84 s — past the ten seconds a sweep might have
+assumed. A sweep that assumes a fixed wait is enough will silently leave rows
+unenriched under load. The sweep is
 therefore re-runnable and records its failures rather than assuming success.
 
 **4. `enriched_at` must be set even when enrichment finds nothing**, or every
@@ -2229,9 +2399,12 @@ match, and no number was spent.
   repository writes were observed on 2026-08-26 at the first revision's column
   set, and the socket has never seen live OpenRouter traffic. The first seamed
   run with `DB_URL` set is the observation, and its exit report, set against a
-  row count, is what to read. The product path's `llm_call_sync()` (#434) is
+  row count, is what to read. The report's `Call log:` line and *passed
+  through* are the run's own; the exit sweep's writes and fetches are stated
+  apart (#436's review round 5), so neither has to be subtracted. The product path's `llm_call_sync()` (#434) is
   tested over `httpx.MockTransport` on the sync client and has written no live
-  row. The enrichment sweep (#436) is unbuilt, so no attempt row is enriched.
+  row. The enrichment sweep (#436) has run only against a throwaway Postgres
+  17 over `httpx.MockTransport`, so no live attempt row has been enriched.
   Rows written before the seam existed keep `finished_at` and `llm_run.seam_*`
   null, and read as runs that did not finish.
 - **The repository layer is unexercised under concurrency.** Every latency
@@ -2239,7 +2412,7 @@ match, and no number was spent.
   five have not been measured. The `enrich_attempts` transaction in particular
   has only ever held three rows.
 - **The reads have never been run against real data.** Beside
-  `pending_enrichment`, whose sweep does not exist, the layer now offers the
+  `pending_enrichment`, which the sweep reads, the layer now offers the
   seven descriptive acceptance reads, true cost per run among them (§*The
   descriptive acceptance reads*). They are tested as compiled SQL and over
   literal rows, and none has been executed against a database. Cost per case
@@ -2250,9 +2423,12 @@ match, and no number was spent.
   predicate. It does not show what the planner picks once the table holds rows
   and statistics. Nor does it bound the `Sort`: the index is keyed on
   `llm_server` alone, so every pending row for that server is read and sorted
-  on `started_at` before the `LIMIT` applies, and a backlog makes each sweep
+  — on `last_enrich_attempt_at NULLS FIRST, started_at` since #436's review
+  round 2 — before the `LIMIT` applies, and a backlog makes each sweep
   pass cost its size. That wants re-reading once the socket has written a
-  working set, and is the sweep's (#436) to weigh.
+  working set. The sweep (#436) was built without changing it: re-read on a
+  throwaway Postgres 17 at the sweep's query, the plan is the same shape, and
+  nothing yet measures a backlog.
 - **Autogenerate does not compare server defaults.** `compare_server_default`
   is off — Alembic's default, and left there because turning it on produces
   spurious diffs from Postgres rewriting default expressions. A change to
@@ -2267,12 +2443,38 @@ match, and no number was spent.
   product-path row (`stage='generate'`) still reads *undeclared*: nothing on
   that path imposes or declares a deadline, and the registers, which only
   `stage_call` feeds, do not count it.
-- **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
-  `enriched_at` and writes no `enrichment_outcome`, so the invariant in
-  §*The enrichment sweep* holds of no statement built today; the sweep step adds
-  the outcome and the deferring builder together. It no longer writes
-  `native_finish_reason` or `generation_time`, which are phase 1 and would
-  otherwise be erased by every stamp.
+- **The sweep has never swept a live row.** Its fetch was observed live once,
+  in the build-time check's script (one completion, its record); the sweep's
+  own code has run over `httpx.MockTransport`, and its statements against a
+  throwaway Postgres 17. The first seamed run with `DB_URL` set is its first
+  live pass, and the line *Enrichment sweep: N fetched in P passes — …* is what
+  to read.
+- **What the sweep costs at exit is unmeasured.** Fetches are sequential, one
+  round trip each, up to 100 at an entry point's exit. A judged panel run
+  leaves far more than one pass, which is the standalone command's to clear.
+- **A row whose write the database refuses is never enriched.** It no longer
+  blocks the sweep — the write is set aside as a deferral (§*The enrichment
+  sweep*) — but nothing about the row changes, so it is fetched once a sweep,
+  refused once a sweep, and never stamped. Its refusal is a ledger failure on
+  every run, by the rule that every write that did not land is counted, and
+  the standalone command subtracts it from the failures that fail its exit
+  code, because a code that is 1 on every run is one an operator learns to
+  ignore (review round 3, C9). The one known shape is a record
+  holding a `\u0000`, which JSONB refuses; none has been seen live. The
+  set-aside path was run once on a throwaway Postgres 17 (footer), not on the
+  live instance.
+- **The working set skips a generation id the header alone carried.** It
+  selects `generation_id IS NOT NULL`, as #436 specified, though the model
+  calls *body first, header as fallback* a read-side constant; an attempt whose
+  body carried no id and whose header did is never swept. Whether to fall back
+  is #467's.
+- **Concurrent sweeps fetch the same rows.** The floor bounds sequential
+  re-fetching only (§*The enrichment sweep*); stamps stay correct, and the
+  cost — duplicate fetches at exit — is unmeasured (#463).
+- **A write failure's warning carries its bound parameters.** The ledger's
+  first-of-kind line prints the driver's exception, and for a sweep write that
+  holds the whole generation record, `workspace_id` included, which `redact`
+  does not remove (#464).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -2378,8 +2580,56 @@ by its static scan of `src/eval/` and `scripts/` (six clauses, names followed
 through re-exports across all of `src/` and `scripts/`), by `tests/test_db_socket.py`'s
 eight-call concurrency wire test, and by `tests/test_call_log_run.py`'s report
 lines; each test was mutation-checked on the pull request, and none was run
-against live OpenRouter. Every statement about the enrichment sweep is still a
-specification.
+against live OpenRouter. The enrichment sweep's statements were checked
+against the code at the commit that added it (#436): by
+`tests/test_db_sweep.py`, over `httpx.MockTransport` serving the generation
+endpoint and a repository that records; by `tests/test_db_repos.py`'s
+compiled-SQL literals and its fake transaction, committed or rolled back; by
+`tests/test_call_log_run.py`'s exit-hook test; and by the adoption test, which
+enumerates the standalone command. 52 mutations of the five files were each
+caught on the pull request. Its statements were also run once against a
+throwaway local Postgres 17 at `6c0e1d2a9b47` through `SyncCallLog`: a stamp,
+an `ABSENT` and a deferral landed as written, a second sweep fetched nothing
+and left every row unchanged, `updated_at` included, a pass whose second write
+the database refused rolled back its first, the 60 s floor held a row looked
+at 30 s before and released one looked at 61 s before, and `EXPLAIN` read
+`Index Scan using ix_llm_attempt_pending_enrichment`. Review round 2 changed
+the order, the failure rule and the set-aside path, and they were checked the
+same ways: 31 single-edit mutations, each caught, and a second throwaway
+Postgres 17.4 at the same revision. There the working set came back least
+recently looked at first, with a row looked at 30 s before held back by the
+floor. A pass holding a record with a `\u0000` committed its other two writes
+and set that row aside as a deferral, on psycopg and on asyncpg alike. A sweep
+whose oldest row drew a 400 at every look found the three rows behind it in
+one pass. `EXPLAIN` still read the partial index, now sorted on
+`last_enrich_attempt_at NULLS FIRST, started_at`. Review round 3 changed the
+control and the ledger's count of a retried pass: 23 more mutations, each
+caught. On a throwaway Postgres 17.4, two past-bound rows failing side by side
+at every look, 400 and 502 alike, were stamped `UNREACHABLE` in the second of
+six sweeps, and a pass whose first transaction raised and whose retry
+committed left the ledger at 3 written and 0 failed. Review round 4 changed
+what a 404 must say and where the control comes from: 20 more mutations,
+each caught once two survivors were given tests. Its 404 rule rests on
+OpenRouter's 404s read live on 2026-12-01 — an unknown id answered
+`"Generation <id> not found"`, the path form and an unknown route `"Not Found"`,
+a malformed id a 400 — beside the three in-lag 404s archived on 2026-09-05.
+On a throwaway Postgres 17.4, `newest_pending` named the newest row; a sweep
+over six never-looked 403 rows ahead of three healthy ones found all three in
+its first pass and stopped nothing; and five past-bound rows answered by a
+route's 404 were stamped nothing. Review round 5 required the 404's exact
+sentence and code and a record's `data.id`, never asked an empty id, and split
+the exit report: 17 more mutations, each caught once one fixture was
+sharpened. On the same throwaway Postgres, a past-bound row with an empty id
+was not asked and not stamped, three past-bound rows whose 404 echoed the URL
+were stamped nothing, and a seamed run that wrote nothing reported
+`Call log: nothing was written` with the sweep's `4 of 5 writes landed; 1
+failed (1× DataError)` on a line of its own. Review round 6 withheld the
+message of a sweep write's failure from the ledger's warning: 5 mutations,
+each caught, and on the same Postgres a set-aside record holding a
+`workspace_id` left neither it nor Postgres's `CONTEXT:` in any log line, on
+psycopg or asyncpg. The record's contents and the
+endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
+has never swept a live row (*Known gaps*).
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL

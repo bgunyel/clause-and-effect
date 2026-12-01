@@ -50,7 +50,9 @@ class WriteLedger:
             self.attempted += 1
             self.written += 1
 
-    def record_failed(self, exc: Exception, *, what: str, where: str) -> None:
+    def record_failed(
+        self, exc: Exception, *, what: str, where: str, withhold_message: bool = False
+    ) -> None:
         """
         Count a failed write and say so, once per failure kind.
 
@@ -60,6 +62,13 @@ class WriteLedger:
         failure is counted, and the first of each kind is also a warning; the
         count is reported at the end, which is the number that actually matters. ``where`` is
         :func:`~src.db.engine.safe_target` and never the URL.
+
+        ``withhold_message`` says the type and not the message, for a caller
+        whose statement binds what must not reach a log: a driver's message
+        quotes the bound parameters, and Postgres's ``CONTEXT:`` the JSON
+        around a refused character. The enrichment sweep's writes bind a whole
+        generation record, ``workspace_id`` included (#436's review round 6,
+        C10). Every other write's message is #464's.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -71,10 +80,14 @@ class WriteLedger:
         from src.db.engine import redact
 
         if first_of_kind:
+            message = (
+                "message withheld: it carries the statement's bound parameters"
+                if withhold_message else redact(exc)
+            )
             logger.warning(
                 "Call log write failed (%s) at %s — %s: %s. "
                 "Further failures of this kind are counted, not logged.",
-                what, where, kind, redact(exc),
+                what, where, kind, message,
             )
         else:
             logger.debug("Call log write failed (%s): %s", what, kind)
@@ -94,7 +107,7 @@ class WriteLedger:
             self.failed = 0
             self.failures = {}
 
-    def report(self) -> str:
+    def report(self, label: str = "Call log") -> str:
         """
         One line, for an entry point to log at the end of a run.
 
@@ -104,15 +117,42 @@ class WriteLedger:
         """
         with self._lock:
             if self.attempted == 0:
-                return "Call log: nothing was written (no writes were attempted)."
+                return f"{label}: nothing was written (no writes were attempted)."
             if self.failed == 0:
-                return f"Call log: {self.written} of {self.attempted} writes landed."
+                return f"{label}: {self.written} of {self.attempted} writes landed."
             kinds = ", ".join(
                 f"{count}× {kind}" for kind, count in sorted(self.failures.items())
             )
             return (
-                f"Call log: {self.written} of {self.attempted} writes landed; "
+                f"{label}: {self.written} of {self.attempted} writes landed; "
                 f"{self.failed} failed ({kinds})."
+            )
+
+    def snapshot(self) -> "WriteLedger":
+        """
+        A copy of the counts as they stand, which counts nothing further. The
+        seam takes one before the exit sweep, so that the run's line covers the
+        run's writes and the sweep's are reported apart (#436's review round 5).
+        """
+        with self._lock:
+            return WriteLedger(
+                attempted=self.attempted, written=self.written, failed=self.failed,
+                failures=dict(self.failures),
+            )
+
+    def since(self, earlier: "WriteLedger") -> "WriteLedger":
+        """What was counted after ``earlier``, a :meth:`snapshot` of this ledger."""
+        with self._lock:
+            failures = {
+                kind: count - earlier.failures.get(kind, 0)
+                for kind, count in self.failures.items()
+                if count > earlier.failures.get(kind, 0)
+            }
+            return WriteLedger(
+                attempted=self.attempted - earlier.attempted,
+                written=self.written - earlier.written,
+                failed=self.failed - earlier.failed,
+                failures=failures,
             )
 
 

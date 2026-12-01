@@ -26,7 +26,20 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   through from other loggers is the paragraph's first point, not this one.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
-  sweep hook, a no-op until the enrichment sweep (#436) fills it. The counters
+  enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
+  working set, so any process's pending rows and not only this run's. It runs
+  whatever warm-up said, for the reason the patch goes on whatever it said: an
+  exit can come hours after a warm-up that failed once, and the database may be
+  back by then. When it is not, the sweep's first read costs a connect timeout
+  and one ledger failure, beside the run's own write failures, and fetches
+  nothing (#436's review round 4 asked; this is why). After
+  ``finish_run`` and not before, so a Ctrl-C during the sweep still leaves a
+  finished run; its fetches pass through the socket, and its writes go through
+  the run's ledger, so the exit report states both apart from the run's own —
+  the run's *passed through* and its ``Call log:`` line are what the run did,
+  as the stamped ``seam_unmatched`` is (#436's review round 5, C9). In the
+  standalone sweep command the sweep is the run's body, so there the run's line
+  is the sweep's work, as it should be. The counters
   are null when the patch never went on — opted out, or the install failed —
   because then nobody counted, and a 0 would say somebody had.
 - **``finally``.** The ledger's line and the seam counters' line — requests
@@ -151,6 +164,12 @@ _DEPTH = 0
 _VERDICT = False
 _ENABLED = False
 _COUNTING = False
+# The ledger as it stood when the exit sweep began, or None when no sweep ran:
+# the run's line is printed from it, and the sweep's writes on a line of their
+# own (#436's review round 5, C9).
+_BEFORE_SWEEP = None
+_PASSED_BEFORE_SWEEP: int | None = None
+SWEEP_LEDGER_LABEL = "Call log, the exit sweep's writes"
 
 
 def entered() -> bool:
@@ -158,22 +177,31 @@ def entered() -> bool:
     return _DEPTH > 0
 
 
-def seam_counters_line() -> str:
+def seam_counters_line(passed_before_sweep: int | None = None) -> str:
     """
     The seam counters' line of the exit report: what the socket saw against what
     landed. A matched request with no attempt row is stated as a number, because
     a gap a reader has to subtract for is a gap nobody notices.
+
+    ``passed_before_sweep`` is the passed-through count when the exit sweep
+    began: the run's, which is what ``llm_run.seam_unmatched`` stamps. The
+    sweep's own fetches pass through the socket too, and are stated apart,
+    for the ledger line's reason (#436's review round 5, C9).
     """
     from src.db.capture.context import RUN
 
     matched = RUN.seam_matched
     written = RUN.attempts_written
+    passed = RUN.seam_unmatched if passed_before_sweep is None else passed_before_sweep
     line = (
         f"Call log seam: {matched} requests matched, "
-        f"{RUN.seam_unmatched} passed through, {written} attempt rows written."
+        f"{passed} passed through, {written} attempt rows written."
     )
     if written < matched:
         line += f" {matched - written} matched requests have no attempt row."
+    swept = RUN.seam_unmatched - passed
+    if swept:
+        line += f" The exit sweep's {swept} fetches passed through besides."
     return line
 
 
@@ -204,8 +232,9 @@ def _open_run() -> bool:
     anything below raises, the ``finally`` that follows acts on this run's
     state — nothing — and not on the last run's.
     """
-    global _VERDICT, _ENABLED
+    global _VERDICT, _ENABLED, _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
     _VERDICT = _ENABLED = False
+    _BEFORE_SWEEP = _PASSED_BEFORE_SWEEP = None
     from src.db import engine as engine_module
     from src.db.capture.context import reset_run, reset_forgotten
     from src.db.repos.ledger import reset_ledger
@@ -272,12 +301,25 @@ def _report() -> None:
     by stage. Lines of their own, because the ledger's says whether the rows
     landed and these whether they say what they claim; a reader of one must
     not take it as covering the other.
+
+    **The ledger's line is the run's own writes**, set against its row count
+    (design §*Known gaps*). The exit sweep writes through the same ledger, so
+    its writes — any process's pending rows, a set-aside row's refusal on every
+    exit — are printed apart, on a line labelled as the sweep's and only when
+    it attempted any (#436's review round 5, C9). Until then a run that wrote
+    nothing reported the sweep's four writes and one failure as its own.
     """
     from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
     from src.db.repos.ledger import LEDGER
 
-    logger.info(LEDGER.report())
-    logger.info(seam_counters_line() if _COUNTING else SOCKET_OFF_LINE)
+    if _BEFORE_SWEEP is None:
+        logger.info(LEDGER.report())
+    else:
+        logger.info(_BEFORE_SWEEP.report())
+        swept = LEDGER.since(_BEFORE_SWEEP)
+        if swept.attempted:
+            logger.info(swept.report(SWEEP_LEDGER_LABEL))
+    logger.info(seam_counters_line(_PASSED_BEFORE_SWEEP) if _COUNTING else SOCKET_OFF_LINE)
     logger.info(UNATTRIBUTED.report())
     logger.info(UNDECLARED_DEADLINES.report())
 
@@ -324,12 +366,34 @@ def _report_and_dispose_sync() -> None:
             _failed(what, exc)
 
 
+def _mark_sweep() -> None:
+    """Snapshot the ledger and the passed-through count before the exit sweep adds to them."""
+    global _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
+    from src.db.capture.context import RUN
+    from src.db.repos.ledger import LEDGER
+
+    _BEFORE_SWEEP = LEDGER.snapshot()
+    _PASSED_BEFORE_SWEEP = RUN.seam_unmatched
+
+
 async def _sweep_async() -> None:
-    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+    """
+    The exit sweep (#436): ``EXIT_PASSES`` passes of :mod:`src.db.sweep`
+    through the judge path's repository. Imported here, so importing the seam
+    loads neither ``httpx`` nor SQLAlchemy.
+    """
+    from src.db import sweep
+    from src.db.repos import AsyncCallLog
+
+    await sweep.sweep_async(AsyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 def _sweep_sync() -> None:
-    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+    """The exit sweep, through the product path's repository. See :func:`_sweep_async`."""
+    from src.db import sweep
+    from src.db.repos import SyncCallLog
+
+    sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 @asynccontextmanager
@@ -365,9 +429,15 @@ async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
                     from src.db.repos import AsyncCallLog
 
                     await AsyncCallLog().finish_run(**fields)
-                await _sweep_async()
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
+            # Its own guard and its own label: a sweep that raises is not the
+            # run failing to finish, and a finish that raised still sweeps.
+            try:
+                _mark_sweep()
+                await _sweep_async()
+            except Exception as exc:  # noqa: BLE001
+                _failed("the enrichment sweep", exc)
     finally:
         try:
             if outermost and _ENABLED:
@@ -403,9 +473,13 @@ def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
                     from src.db.repos import SyncCallLog
 
                     SyncCallLog().finish_run(**fields)
-                _sweep_sync()
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
+            try:
+                _mark_sweep()
+                _sweep_sync()
+            except Exception as exc:  # noqa: BLE001
+                _failed("the enrichment sweep", exc)
     finally:
         try:
             if outermost and _ENABLED:
