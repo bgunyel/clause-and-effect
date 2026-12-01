@@ -79,6 +79,7 @@ from src.eval.dataset import load_tier1
 from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import deadline_in_force, with_case
 from src.llm_config import FUNCTION_CALLING, JSON_SCHEMA, get_llm_config
 from src.call_log_run import call_log_run
 
@@ -137,10 +138,12 @@ async def run_cell(case, entry: Dict, channel: str) -> Cell:
     params = dict(entry, structured_output=channel)
     started = time.perf_counter()
     try:
-        response = await asyncio.wait_for(
-            tag_claims(case.question, case.answer, params),
-            timeout=CALL_TIMEOUT_SECONDS,
-        )
+        # Declared for the reason `probe_a2_panel.run_cell` gives (#385).
+        with deadline_in_force(CALL_TIMEOUT_SECONDS):
+            response = await asyncio.wait_for(
+                with_case(case.case_id, tag_claims(case.question, case.answer, params)),
+                timeout=CALL_TIMEOUT_SECONDS,
+            )
     except asyncio.TimeoutError:
         return Cell(
             model=short_name(entry["model"]), case_id=case.case_id, channel=channel,

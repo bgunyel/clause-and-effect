@@ -14,7 +14,7 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   seam should do this is open (#450, open question 1). Then, only when the depth goes from 0 to 1, ``reset_run()`` and
   ``reset_ledger()`` — on entry and not on exit, so a second lifecycle in one
   process starts fresh and a test can still read the first one's ledger after
-  the block. Then the warm-up. Then the socket patch is installed **if
+  the block; the unattributed-case register (#435) is reset with them. Then the warm-up. Then the socket patch is installed **if
   ``is_enabled()``**, unless the entry point passed ``capture_attempts=False``
   (below) — never on the warm-up's result, which is ``False`` both
   for *disabled* and for *enabled but unreachable*, and only the first
@@ -32,7 +32,8 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
 - **``finally``.** The ledger's line and the seam counters' line — requests
   matched, passed through, attempt rows written, and how many matched requests
   have no row, or, when the patch never went on, one line saying the socket was
-  off in place of zeros — then dispose. Not on a disabled log, where nothing can have been
+  off in place of zeros — then the unattributed-case line, judge calls that
+  named no case by stage (#435), then dispose. Not on a disabled log, where nothing can have been
   attempted: every writer gates on ``is_enabled()``.
 
 **``finish_run`` is the normal path's and never the ``finally``'s.** A run with
@@ -202,11 +203,12 @@ def _open_run() -> bool:
     global _VERDICT, _ENABLED
     _VERDICT = _ENABLED = False
     from src.db import engine as engine_module
-    from src.db.capture.context import reset_run
+    from src.db.capture.context import reset_run, reset_unattributed
     from src.db.repos.ledger import reset_ledger
 
     reset_run()
     reset_ledger()
+    reset_unattributed()
     _ENABLED = engine_module.is_enabled()
     return _ENABLED
 
@@ -260,12 +262,18 @@ def _patch_on() -> bool:
 def _report() -> None:
     """
     The ledger's line and the seam counters' line, at INFO — or, when the patch
-    never went on, the line saying so in place of counters nobody took.
+    never went on, the line saying so in place of counters nobody took — then
+    the unattributed-case register's line (#21, #435): judge calls made with no
+    case set, by stage. A line of its own, because the ledger's says whether
+    the rows landed and this one whether they say what they claim; a reader
+    of one must not take it as covering the other.
     """
+    from src.db.capture.context import UNATTRIBUTED
     from src.db.repos.ledger import LEDGER
 
     logger.info(LEDGER.report())
     logger.info(seam_counters_line() if _COUNTING else SOCKET_OFF_LINE)
+    logger.info(UNATTRIBUTED.report())
 
 
 def _failed(what: str, exc: Exception) -> None:

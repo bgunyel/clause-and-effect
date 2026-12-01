@@ -31,11 +31,13 @@ same fact twice and make the column the copy that can drift.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, TypeVar
 
 from pydantic import BaseModel
 
+from src.db.capture.context import UNATTRIBUTED, current_case
 from src.llm.call import LlmResponse, LlmResponseError, llm_call, require_payload
 
 if TYPE_CHECKING:
@@ -43,6 +45,8 @@ if TYPE_CHECKING:
     from langchain_core.runnables import Runnable
 
     from src.llm.structured import StructuredPayload
+
+logger = logging.getLogger(__name__)
 
 # The structured-output shape a judge stage returns. Each stage has its own.
 _SchemaT = TypeVar("_SchemaT", bound=BaseModel)
@@ -125,7 +129,23 @@ async def stage_call(
     re-raise of a failure that was still billed — happens down there. This
     exists so the five stage call sites stay one line each and so a stage that
     fails says which stage it was.
+
+    **It is also where a forgotten** ``with_case`` **is noticed** (#21). Every
+    judge stage reaches the log through here and nothing on the product path
+    does, so ``current_case() is None`` needs no ``stage`` test, no list and no
+    sentinel to mean exactly *a case was judged without being named*. The first
+    such call of a stage warns; the rest are counted in
+    :data:`~src.db.capture.context.UNATTRIBUTED`, whose line the entry-point
+    seam prints at exit. This is the backstop: the static test in
+    ``tests/test_case_attribution.py`` is what names the site.
     """
+    if current_case() is None and UNATTRIBUTED.record(stage):
+        logger.warning(
+            "stage %s: a judge call was made with no case set; wrap the stage's "
+            "coroutine in with_case(case_id, ...). Further unattributed %s calls "
+            "are counted, not logged.",
+            stage, stage,
+        )
     try:
         response = await llm_call(
             runnable,

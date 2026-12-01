@@ -463,14 +463,17 @@ async def llm_call(
     # tests, or to read a prompt — must not pay it.
     from src.db import engine as db_engine
     from src.db.capture import recorder
-    from src.db.capture.context import call_context, current_case
+    from src.db.capture.context import call_context, current_case, current_deadline
     from src.db.models import CallStatus
 
     enabled = db_engine.is_enabled()
     # Built only when the log is on: the first call to `RUN.row()` shells out to
     # git, and a fresh clone with no DB_URL must not run a subprocess to make a
     # model call.
-    context = recorder.new_call_context(stage, current_case()) if enabled else None
+    context = (
+        recorder.new_call_context(stage, current_case(), current_deadline())
+        if enabled else None
+    )
 
     async def record(status, *, raw=None, error=None, error_message=None) -> None:
         if not enabled:
@@ -583,11 +586,14 @@ def llm_call_sync(
     # Deferred for the reason `llm_call` gives.
     from src.db import engine as db_engine
     from src.db.capture import recorder
-    from src.db.capture.context import call_context, current_case
+    from src.db.capture.context import call_context, current_case, current_deadline
     from src.db.models import CallStatus
 
     enabled = db_engine.is_enabled()
-    context = recorder.new_call_context(stage, current_case()) if enabled else None
+    context = (
+        recorder.new_call_context(stage, current_case(), current_deadline())
+        if enabled else None
+    )
 
     def record(status, *, raw=None, error=None, error_message=None) -> None:
         if not enabled:

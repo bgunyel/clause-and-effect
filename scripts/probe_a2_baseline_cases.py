@@ -43,6 +43,7 @@ from typing import List
 from scripts.probe_spend import format_spend
 from src.eval.dataset import load_tier1
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 
@@ -195,7 +196,10 @@ async def main() -> None:
     print(f"cases: {len(CASES)}, all resolved from the golden set\n")
 
     responses = await asyncio.gather(*[
-        tag_claims(loaded[c.case_id].question, loaded[c.case_id].answer, model_params)
+        with_case(
+            c.case_id,
+            tag_claims(loaded[c.case_id].question, loaded[c.case_id].answer, model_params),
+        )
         for c in CASES
     ])
     outputs = [r.value for r in responses]

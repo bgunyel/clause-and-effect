@@ -50,6 +50,7 @@ from typing import List
 
 from scripts.probe_spend import format_spend
 from src.eval.sufficiency.stage_a2 import A2_INSTRUCTIONS, tag_claims
+from src.db.capture.context import with_case
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 
@@ -263,7 +264,11 @@ async def main() -> None:
           f"temperature={model_params['model_args']['temperature']}\n")
 
     responses = await asyncio.gather(*[
-        tag_claims(p.question, p.answer, model_params) for p in PROBES
+        with_case(
+            f"synthetic:a2_adversarial_{i}",
+            tag_claims(p.question, p.answer, model_params),
+        )
+        for i, p in enumerate(PROBES, start=1)
     ])
     outputs = [r.value for r in responses]
 

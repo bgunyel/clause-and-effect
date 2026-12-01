@@ -95,6 +95,7 @@ from src.eval.dataset import load_tier1
 from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import deadline_in_force, with_case
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 
@@ -168,10 +169,15 @@ async def run_cell(case, model_params: Dict) -> Cell:
     """
     started = time.perf_counter()
     try:
-        response = await asyncio.wait_for(
-            tag_claims(case.question, case.answer, model_params),
-            timeout=CALL_TIMEOUT_SECONDS,
-        )
+        # Declared with the same number the `wait_for` imposes, because the
+        # wrapper two frames down cannot see it (#385): the call row records the
+        # bound a TIMEOUT cell was cut off at, and a row under no declaration
+        # reads as *undeclared*, never as *no deadline*.
+        with deadline_in_force(CALL_TIMEOUT_SECONDS):
+            response = await asyncio.wait_for(
+                with_case(case.case_id, tag_claims(case.question, case.answer, model_params)),
+                timeout=CALL_TIMEOUT_SECONDS,
+            )
     except asyncio.TimeoutError:
         # Named separately from every other failure. A model that answers wrongly
         # and a model that never answers are different findings about a panelist,

@@ -1519,3 +1519,74 @@ def test_a_sync_wrapped_call_and_its_attempt_meet_through_the_tally(rows, monkey
     assert call.request_timeouts == [
         {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
     ]
+
+
+def test_eight_gathered_calls_under_with_case_each_carry_their_own_identity(rows, monkeypatch):
+    """
+    #435's concurrency wire test: eight ``llm_call()`` gathered at once, each
+    wrapped in ``with_case``, each making two real requests through the
+    installed socket — interleaved, because the transport yields between them.
+    Every call row has its own ``call_id`` and its own ``case_id``; every
+    attempt row names its call, and each call's attempts are ``seq`` 1 and 2,
+    not a shared count across the gather. ``timeout`` differs per call, so a
+    tally shared between calls would show up as a foreign timeout too.
+    """
+    from src.db.capture import recorder
+    from src.db.capture.context import with_case
+    from src.llm.call import llm_call
+
+    calls = []
+
+    async def record_call(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(recorder, "record_call", record_call)
+
+    async def yielding(request):
+        await asyncio.sleep(0)
+        return ok(request)
+
+    transport = Transport(yielding)
+
+    class Runnable:
+        def __init__(self, seconds):
+            self.seconds = seconds
+
+        async def ainvoke(self, prompt):
+            async with httpx.AsyncClient(transport=transport.async_()) as client:
+                await client.post(COMPLETIONS, content=b"{}", timeout=self.seconds)
+                await client.post(COMPLETIONS, content=b"{}", timeout=self.seconds)
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    cases = [f"gdpr_art{n}_case1" for n in range(5, 13)]
+
+    async def main():
+        await asyncio.gather(*[
+            with_case(case_id, llm_call(
+                Runnable(float(i + 1)), "the prompt", stage="A2",
+                model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+            ))
+            for i, case_id in enumerate(cases)
+        ])
+
+    asyncio.run(main())
+
+    assert sorted(c.case_id for c in calls) == sorted([
+        "gdpr_art5_case1", "gdpr_art6_case1", "gdpr_art7_case1", "gdpr_art8_case1",
+        "gdpr_art9_case1", "gdpr_art10_case1", "gdpr_art11_case1", "gdpr_art12_case1",
+    ])
+    assert len({c.call_id for c in calls}) == 8
+    by_call = {c.call_id: c for c in calls}
+    seqs = {}
+    for attempt in rows:
+        seqs.setdefault(attempt.call_id, []).append(attempt.seq)
+    assert set(seqs) == set(by_call)
+    assert all(sorted(s) == [1, 2] for s in seqs.values())
+    # Each call's own timeout, and only its own: art5 was the first gathered.
+    timeouts = {c.case_id: c.request_timeouts for c in calls}
+    assert timeouts["gdpr_art5_case1"] == [{"connect": 1.0, "read": 1.0, "write": 1.0, "pool": 1.0}]
+    assert timeouts["gdpr_art12_case1"] == [{"connect": 8.0, "read": 8.0, "write": 8.0, "pool": 8.0}]
+    assert all(c.seam_matched == 2 for c in calls)
+    assert RUN.seam_matched == 16

@@ -10,7 +10,12 @@ Three scopes, each with a different lifetime and a different owner:
   — and read by every call underneath it. It is a `contextvar` rather than an
   argument because the five stage functions take a question and an answer, not a
   case id, and threading one through five signatures to reach a log would put
-  the log into the judge's API.
+  the log into the judge's API. The caller sets it with :func:`with_case`
+  around each stage coroutine (#435); :data:`UNATTRIBUTED` counts the judge
+  calls made without one.
+- **The outer deadline** is declared by whoever imposes it, with
+  :func:`deadline_in_force`, because the wrapper cannot see a ``wait_for``
+  above it (#385, #435).
 - **The call** is set by the wrapper for the duration of one model call, and
   **read by the socket patch**, which otherwise sees an HTTP request with no
   idea what produced it.
@@ -27,6 +32,7 @@ reports it instead of missing it.
 """
 from __future__ import annotations
 
+import math
 import os
 import socket
 import sys
@@ -37,10 +43,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Awaitable, Iterator, TypeVar
 
 # `src/db/capture/context.py` -> capture -> db -> src -> the repository.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_T = TypeVar("_T")
+
+# The namespace of a case id that is not a golden case (#21): a probe's
+# hand-written input is `synthetic:<name>`. Golden ids mint as
+# `gdpr_art{n}_case{i}` (`src/eval/dataset.py`), so a column holding both stays
+# self-describing, and "resolves in the golden set" is a property of the string.
+SYNTHETIC_PREFIX = "synthetic:"
 
 
 class CallTally:
@@ -96,6 +110,26 @@ class CallTally:
 
 
 @dataclass(frozen=True)
+class Deadline:
+    """
+    The outer deadline a caller declared for the calls underneath it (#385).
+
+    **Three states, from two fields**, written as the two ``llm_call`` columns
+    of the same meaning: declared with a bound (``True``, a positive number),
+    declared none (``True``, ``None``), and undeclared (``False``, ``None``).
+    *Undeclared* is the default and is never read as *no deadline*: a probe
+    that forgot to declare the ``wait_for`` that cut its calls short must not
+    publish them as unbounded.
+    """
+
+    declared: bool
+    seconds: float | None
+
+
+UNDECLARED = Deadline(declared=False, seconds=None)
+
+
+@dataclass(frozen=True)
 class CallContext:
     """
     What is in flight right now, as the socket will see it.
@@ -111,6 +145,7 @@ class CallContext:
     call_id: uuid.UUID
     stage: str | None
     case_id: str | None
+    deadline: Deadline = UNDECLARED
     tally: CallTally = field(default_factory=CallTally, compare=False, repr=False)
 
 
@@ -119,6 +154,9 @@ _current_call: ContextVar[CallContext | None] = ContextVar(
 )
 _current_case: ContextVar[str | None] = ContextVar(
     "clause_and_effect_current_case", default=None
+)
+_current_deadline: ContextVar[Deadline] = ContextVar(
+    "clause_and_effect_current_deadline", default=UNDECLARED
 )
 
 
@@ -145,12 +183,170 @@ def case_context(case_id: str | None) -> Iterator[None]:
 
     ``None`` is allowed and clears it — the product path has no case, and design
     §Schema says that is not a gap.
+
+    **Not the form a judge or probe call site uses**: around a ``gather`` it
+    stamps every case with the first's id. :func:`with_case` is, and says why.
     """
     token = _current_case.set(case_id)
     try:
         yield
     finally:
         _current_case.reset(token)
+
+
+async def with_case(case_id: str, coro: Awaitable[_T]) -> _T:
+    """
+    Await ``coro`` with ``case_id`` as the case of every model call inside it.
+
+    **The form every case-iterating call site uses, and the only one** (#21).
+    A coroutine does not snapshot the context when it is created; the Task
+    that ``asyncio.gather`` wraps it in copies whatever is current *then*.
+    Measured on #21, two cases each:
+
+    - ``with case_context(...)`` around the comprehension element sets nothing
+      — ``[('c1', None), ('c2', None)]`` — because the coroutine has not run
+      by the time the block exits;
+    - one ``with`` around the whole gather stamps every case with the first's
+      id — ``[('c1', 'c1'), ('c2', 'c1')]`` — silently wrong;
+    - this wrapper per coroutine — ``[('c1', 'c1'), ('c2', 'c2')]``.
+
+    It works because the context is set *inside* the coroutine this function
+    returns, so it is set in whichever Task ends up running it, and the stage
+    coroutine is awaited directly in that same Task. A stage that gathers in
+    turn (``stage_a_twocall.decompose``) hands the case on, because its child
+    Tasks copy a context that already holds it.
+
+    **Used at every site, including the three inside** ``judge.probe_case``
+    where a per-case Task already exists and a bare ``with`` would do. Nesting
+    is harmless — the contextvar is set to the same value — and one shape is
+    what keeps the static test that enforces it (``tests/test_case_attribution``)
+    a single clause.
+
+    A golden case is named by its ``case_id``; an input that is not one is
+    named ``synthetic:<name>`` (:data:`SYNTHETIC_PREFIX`), so whether an id
+    resolves in the golden set is decidable from the string.
+    """
+    with case_context(case_id):
+        return await coro
+
+
+class UnattributedCases:
+    """
+    How many judge calls were made with no case set, by stage (#21).
+
+    **Why it exists.** ``None`` is a legitimate ``case_id`` — the product path
+    has no case — so a judge call whose site forgot :func:`with_case` writes a
+    row that a product call could have written. The table cannot tell the two
+    apart; this count, kept where the judge's adapter can see the difference,
+    can. ``stage_call`` feeds it, and only ``stage_call``: the product path
+    never passes through the judge's adapter, so it is never counted.
+
+    **A sibling of the contextvar, not a widened** ``WriteLedger``. The ledger
+    answers *are these all the rows?* — ``attempted == written + failed`` — and
+    an unattributed row that landed has no place in that sum. This answers *do
+    the rows say what they claim?*, a different fact with a different reader,
+    and it sits here because what it counts is that this module's contextvar
+    was never set.
+
+    **First of a stage is the caller's to warn about; the rest are counted.**
+    :meth:`record` says which, so the warning volume is bounded by the number
+    of stages however many sites forgot. Keying on stage collapses sites —
+    six call sites call ``tag_claims`` — which is accepted: the static test
+    names the site, and this only has to make the forgetting loud.
+
+    Locked for the reason :class:`RunRegistry`'s counters are: a few integer
+    operations, from whatever thread or task.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def record(self, stage: str) -> bool:
+        """Count one unattributed call. ``True`` when it is its stage's first."""
+        with self._lock:
+            self._counts[stage] = self._counts.get(stage, 0) + 1
+            return self._counts[stage] == 1
+
+    def by_stage(self) -> dict[str, int]:
+        """The counts so far, by stage; empty when every call named its case."""
+        with self._lock:
+            return dict(self._counts)
+
+    def report(self) -> str:
+        """The register's line of the seam's exit report."""
+        counts = self.by_stage()
+        if not counts:
+            return "Call log: every judge call named its case."
+        per_stage = ", ".join(f"{stage}: {n}" for stage, n in sorted(counts.items()))
+        return (
+            f"Call log: {sum(counts.values())} judge calls named no case "
+            f"({per_stage}); their rows have a null case_id."
+        )
+
+    def reset(self) -> None:
+        with self._lock:
+            self._counts = {}
+
+
+# One per process, reset at the run boundary with `RUN` and the ledger.
+UNATTRIBUTED = UnattributedCases()
+
+
+def reset_unattributed() -> None:
+    """Forget the unattributed counts. At the seam's run boundary, and for tests."""
+    UNATTRIBUTED.reset()
+
+
+def current_deadline() -> Deadline:
+    """The outer deadline declared around this code, or :data:`UNDECLARED`."""
+    return _current_deadline.get()
+
+
+@contextmanager
+def deadline_in_force(seconds: float | None) -> Iterator[None]:
+    """
+    Declare the outer deadline every model call underneath this runs under.
+
+    **The wrapper cannot see an outer deadline, so the caller says it** (#385).
+    ``probe_a2_panel`` cuts each cell off with an ``asyncio.wait_for`` two
+    frames above :func:`~src.llm.call.llm_call`; nothing the wrapper can read
+    says so, and a call that deadline cut short would otherwise be a
+    ``TRANSPORT_PROBLEM`` with no bound beside it. Enter this around the
+    ``wait_for`` with the same number, and the call rows carry it.
+
+    ``None`` declares *no outer deadline*, which is a statement; not entering
+    this at all leaves the calls *undeclared*, which is the absence of one.
+    The two are different rows (:class:`Deadline`).
+
+    **The declared bound, not the remaining budget.** A call made late under a
+    90 s declaration records 90. What was left when it started is not what
+    anybody chose, and comparing cells by it would compare scheduling.
+
+    A contextvar, so a declaration made before a ``gather`` or a ``wait_for``
+    reaches every call they run: their Tasks copy it.
+
+    Raises:
+        ValueError: on a bound that is not a positive finite number — at the
+            declaration, so a bad value is found on the first run and before a
+            model call is paid for. Zero and negatives are #385's; NaN and
+            infinity are refused too, because *no bound* is spelled ``None``
+            and a second spelling of it would be a state the columns lack.
+    """
+    if seconds is None:
+        deadline = Deadline(declared=True, seconds=None)
+    else:
+        if not (math.isfinite(seconds) and seconds > 0):
+            raise ValueError(
+                f"deadline_in_force({seconds!r}): a declared deadline must be a "
+                f"positive, finite number of seconds; declare None for no deadline."
+            )
+        deadline = Deadline(declared=True, seconds=float(seconds))
+    token = _current_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _current_deadline.reset(token)
 
 
 @contextmanager

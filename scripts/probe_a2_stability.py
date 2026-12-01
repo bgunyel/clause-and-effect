@@ -91,6 +91,7 @@ from src.llm.call import CallRecord, sum_costs
 from ai_common.enums import ModelNames
 
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case
 from src.llm_config import get_llm_config, panelist
 from src.call_log_run import call_log_run
 
@@ -310,9 +311,9 @@ async def main() -> None:
     for run in range(1, RUNS + 1):
         outputs = await asyncio.gather(
             *[
-                tag_claims(
+                with_case(c.case_id, tag_claims(
                     loaded[c.case_id].question, loaded[c.case_id].answer, model_params
-                )
+                ))
                 for c in CASES
             ],
             return_exceptions=True,
