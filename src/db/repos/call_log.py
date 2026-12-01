@@ -100,6 +100,21 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
     return git_is_ancestor(ancestor, descendant)
 
 
+
+def _sweep_failed(exc: Exception) -> None:
+    """One refusal during a sweep pass, counted and, first of its kind, said."""
+    LEDGER.record_failed(exc, what="enrichment sweep", where=engine_module.safe_target())
+
+
+def _landed(
+    writes: Sequence[statements.EnrichmentWrite], set_aside: Collection[uuid.UUID] = ()
+) -> statements.EnrichmentLanded:
+    """A committed pass: every write counted written, a set-aside one as its deferral."""
+    for _ in writes:
+        LEDGER.record_written()
+    return statements.EnrichmentLanded(len(writes), frozenset(set_aside))
+
+
 class AsyncCallLog:
     """
     The judge path's repository. Every method is a coroutine, and none raise
@@ -159,10 +174,12 @@ class AsyncCallLog:
             )
             return []
 
-    async def enrich_attempts(self, writes: Sequence[statements.EnrichmentWrite]) -> int:
+    async def enrich_attempts(
+        self, writes: Sequence[statements.EnrichmentWrite]
+    ) -> statements.EnrichmentLanded:
         """
-        Write one sweep pass **in one transaction**, and return how many writes
-        landed: all of them, or 0.
+        Write one sweep pass **in one transaction**, and say what landed: all
+        of the writes, or none.
 
         The one place a transaction earns its extra round trips, and the one
         place the repositories leave ``AUTOCOMMIT`` (#23): this is the only
@@ -172,25 +189,55 @@ class AsyncCallLog:
 
         Each write is a stamp or a deferral
         (:func:`~src.db.repos.statements.enrichment_write`), **built inside the
-        transaction**, so a write the builder refuses rolls back the pass and
+        transaction**, so a write the builder refuses fails the transaction and
         is counted, for :meth:`_write`'s reason. The count is of writes
         executed, not rows changed: a write to a row another sweep stamped
         first matches nothing, on purpose (``statements._unstamped``).
+
+        **A failed transaction is tried once more, with each write in a
+        savepoint** (#436's review round 2, F4). A write the database or the
+        builder refuses there is rolled back to its savepoint and **set aside**:
+        its row is written a deferral instead — the look, and no stamp — and
+        the rest of the pass commits. Before this, one row the database could
+        not take (a record holding ``\\u0000``, which JSONB refuses, is the one
+        known shape) rolled back every pass it was in, for good, since nothing
+        about it changed. Still one transaction and still all or nothing: the
+        second transaction commits every write, a set-aside one as its
+        deferral, or none. A deferral binds only the row's id, so when the
+        database refuses even that, the fault is not the row's — a dropped
+        connection, a database down — and the pass is lost: ``written`` 0, which
+        the sweep reads as *stop*. The savepoints cost two round trips a write,
+        paid only after a failure. Each refusal is counted in the ledger.
         """
         if not engine_module.is_enabled() or not writes:
-            return 0
+            return statements.EnrichmentLanded(0)
         try:
             async with engine_module.get_async_engine().begin() as conn:
                 for write in writes:
                     await conn.execute(statements.enrichment_write(write))
         except Exception as exc:
-            LEDGER.record_failed(
-                exc, what="enrichment sweep", where=engine_module.safe_target()
-            )
-            return 0
-        for _ in writes:
-            LEDGER.record_written()
-        return len(writes)
+            _sweep_failed(exc)
+        else:
+            return _landed(writes)
+
+        set_aside: set[uuid.UUID] = set()
+        try:
+            async with engine_module.get_async_engine().begin() as conn:
+                for write in writes:
+                    try:
+                        async with conn.begin_nested():
+                            await conn.execute(statements.enrichment_write(write))
+                    except Exception as exc:
+                        if write.outcome is None:
+                            raise
+                        _sweep_failed(exc)
+                        async with conn.begin_nested():
+                            await conn.execute(statements.defer_enrichment(write.attempt_id))
+                        set_aside.add(write.attempt_id)
+        except Exception as exc:
+            _sweep_failed(exc)
+            return statements.EnrichmentLanded(0)
+        return _landed(writes, set_aside)
 
     # --- the descriptive acceptance reads (#429) ---------------------------
     # Each is a statement builder and a shaping function from `reads`, joined
@@ -432,22 +479,42 @@ class SyncCallLog:
             )
             return []
 
-    def enrich_attempts(self, writes: Sequence[statements.EnrichmentWrite]) -> int:
-        """See :meth:`AsyncCallLog.enrich_attempts`: one transaction, all or 0."""
+    def enrich_attempts(
+        self, writes: Sequence[statements.EnrichmentWrite]
+    ) -> statements.EnrichmentLanded:
+        """
+        See :meth:`AsyncCallLog.enrich_attempts`: one transaction, all or
+        none, and once more with savepoints after a failure.
+        """
         if not engine_module.is_enabled() or not writes:
-            return 0
+            return statements.EnrichmentLanded(0)
         try:
             with engine_module.get_sync_engine().begin() as conn:
                 for write in writes:
                     conn.execute(statements.enrichment_write(write))
         except Exception as exc:
-            LEDGER.record_failed(
-                exc, what="enrichment sweep", where=engine_module.safe_target()
-            )
-            return 0
-        for _ in writes:
-            LEDGER.record_written()
-        return len(writes)
+            _sweep_failed(exc)
+        else:
+            return _landed(writes)
+
+        set_aside: set[uuid.UUID] = set()
+        try:
+            with engine_module.get_sync_engine().begin() as conn:
+                for write in writes:
+                    try:
+                        with conn.begin_nested():
+                            conn.execute(statements.enrichment_write(write))
+                    except Exception as exc:
+                        if write.outcome is None:
+                            raise
+                        _sweep_failed(exc)
+                        with conn.begin_nested():
+                            conn.execute(statements.defer_enrichment(write.attempt_id))
+                        set_aside.add(write.attempt_id)
+        except Exception as exc:
+            _sweep_failed(exc)
+            return statements.EnrichmentLanded(0)
+        return _landed(writes, set_aside)
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
 

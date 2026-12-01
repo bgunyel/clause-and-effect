@@ -25,45 +25,79 @@ What each answer is written as (#23), per row, as an
 |---|---|---|---|
 | 200, a record | ``FOUND`` | ``FOUND`` | goes on |
 | 404 | deferred | ``ABSENT`` | goes on |
-| 5xx | deferred | ``UNREACHABLE`` | goes on |
-| no answer: any ``httpx.RequestError`` — a transport failure, a timeout, a decoding failure, a redirect loop | deferred | ``UNREACHABLE`` | **ends** |
-| refused: any other status — 401, 403, 429 | deferred | deferred | **ends** |
-| 200 that is not a record | deferred | deferred | goes on |
+| refused: 401, 402, 429 | deferred | deferred | **ends** |
+| failed: any other status — a 5xx, a 400, a 403 —, a 200 that is not a record, or no answer (any ``httpx.RequestError``) | deferred | ``UNREACHABLE`` if the endpoint answered the next fetch, else deferred | goes on; **ends** at a second failure in a row |
 
 A **deferral** writes no stamp: it counts the look and sets the time the 60 s
 floor reads, and the row stays pending (``defer_enrichment``). The give-up
 bound is the attempt's **age** and is **unmeasured**
 (``statements.GIVE_UP_AGE`` says why); the database judges it, as
-``past_bound`` beside each row, so this module reads no clock.
+``past_bound`` beside each row, so this module reads no clock. A row the pass
+did not fetch is written nothing — never ``ABSENT``, which would assert the
+endpoint answered.
 
-**Why the rows the table does not take from #23 are what they are.** A
-*refusal* says nothing about the generation — a wrong key, a rate limit — so no
-terminal outcome may be stamped from it, even past the bound, where
-``UNREACHABLE`` would make a fixable key into a permanent verdict; and every
-later fetch in the pass would be refused the same way, so the pass ends. *No
-answer* ends the pass for a different reason: every later fetch would wait out
-the same timeout, at an entry point's exit. A row the pass did not fetch is
-written nothing — never ``ABSENT``, which would assert the endpoint answered.
-A *200 that is not a record* goes on, because the working set is oldest first:
-ending the pass on one row would end every pass on it. **The trade, taken
-knowingly:** such a row never reaches a terminal state — no outcome describes
-an endpoint that answered with something other than a record — so it is
-fetched again once a minute for as long as anything sweeps, which is the
-re-fetch trap 4 exists to prevent, bounded here by the floor and by being one
-row. Each fetch logs a warning, so the row cannot go unnoticed; none has been
-seen. Its promoted columns
-follow the same logic one level down: ``latency`` is written only when it is a
-number and ``routing_chain`` only when it is a list, because a string bound to
-a ``Float`` fails the pass's transaction and then every later pass's, while the
-whole record is archived either way and wins any dispute with a promoted
-column (#18).
+**A refusal is about the key, never the row.** 401, 402 and 429 say so by
+definition — no key, no credit, too fast — so no outcome may be stamped from
+one, even past the bound, where ``UNREACHABLE`` would make a fixable key into a
+permanent verdict; and every later fetch would be refused alike, so the pass
+ends. Only these three: until #436's review round 2 (F2) *every* status but
+200, 404 and 5xx ended the pass, so a 400 or a 403 that was about one
+generation — a key since rotated is one plausible source — ended every pass on
+the row that drew it.
+
+**A failure may be the row's or the endpoint's, and one fetch cannot tell
+which** (review round 2, F1). So the next fetch is the control. If the
+endpoint answers it — a record or a 404 — the failure was the row's, and a row
+past the bound is stamped ``UNREACHABLE``; if the next fetch fails too, it is
+the endpoint's, both rows are deferred, and the pass ends, since every later
+fetch would most likely fail alike and an exit should not wait out a timeout
+per row. A failure with no row after it gets one control fetch, of the id the
+pass last saw answered, and only when a stamp hangs on it: past the bound, with
+an answered id to ask. Before round 2 a 5xx past the bound was stamped on
+sight and the pass went on, so an outage stamped every past-bound row of the
+pass ``UNREACHABLE`` — a backlog of transients written as permanent verdicts,
+which the standalone mop-up, run *because* of an outage, would have done a
+hundred rows at a time; and *no answer* ended the pass but stamped its one row,
+so every exit during an outage stamped one more.
+
+**What the control costs, and what it does not see — the trade, taken
+knowingly.** A failure costs one fetch more than it did: two timeouts, not one,
+at an exit during an outage that times out. A failure alone in the pass — the
+only row, or every other row also failing — is never stamped, and is fetched
+again at each sweep, behind every other row (the working set's order). And a
+**transient** failure of one row while the endpoint answers the next — a 502
+on one fetch, a dropped connection — reads as the row's, and past the bound it
+is stamped ``UNREACHABLE`` from that one observation. The control separates
+the row from the endpoint, not a blip from a lasting fault; that would take
+looking at the row again later, which is a try count, and #23 rejected a try
+count for the give-up bound. It is bounded to rows already past the 24 h bound
+and failing at the very fetch that looks at them. The *200 that is not a
+record* used to be its own row of the table, deferred for ever: now it is a
+failure like the rest, and reaches ``UNREACHABLE`` when the control says it is
+the row's.
+
+**A row's own condition holds up the rows behind it for one sweep at most.**
+The working set is ordered least recently looked at first, so every row a pass
+writes goes behind every row looked at before it; until round 2 it was oldest
+first, and a row with a lasting condition of its own came first in every pass
+and could end every pass. Now such a row — or two failing side by side, which
+read as the endpoint failing and end the pass — is fetched once a sweep, after
+the rest. And a row whose write the
+database refuses is set aside as a deferral, not allowed to roll back the
+pass (``enrich_attempts``). A promoted column is still written only when it
+has the column's type — ``latency`` when it is a number, ``routing_chain`` when
+it is a list — because a string bound to a ``Float`` would have its row's write
+set aside and lose the finding, while the whole record is archived either way
+and wins any dispute with a promoted column (#18).
 
 **One transaction per pass, all or nothing** (``enrich_attempts``). A pass
-whose writes rolled back ends the sweep: its rows are still pending and still
-oldest, so the next pass would fetch them again and fail the same way.
-Interrupted — a Ctrl-C at exit — the open transaction is never committed, and
-the sweep degrades to *run it again*, never to a biased sample: the sweep is
-exhaustive, and a row it did not finish is one it did not touch.
+whose writes did not land ends the sweep: with every refusal of one row's
+write set aside, what is left is the database itself, and the next pass would
+fail alike. Interrupted — a Ctrl-C at exit — the open transaction is never
+committed, and the sweep degrades to *run it again*, never to a biased sample:
+the sweep is exhaustive, and a row it did not finish is one it did not touch.
+The report's counts are of what was committed, so a pass that rolled back
+counts no outcome.
 
 **The phase-2 provider reading** — the successful entry's ``provider_name``
 inside the chain — is archived in ``routing_chain`` and ``generation_record``
@@ -80,15 +114,16 @@ database, a leak if a record is pasted into a public document.
 **The sync and async loops are written out twice**, for the repositories'
 reason (:mod:`src.db.repos.call_log`): they differ only by ``await``, and a
 shared body would hide which path a reader is on. Everything that decides is
-shared — :func:`_read`, :func:`_decide`, :func:`_after_pass` — so what is
-duplicated is the iteration and nothing else.
+shared — :func:`_read`, :class:`_Pass`, :func:`_after_pass` — so what is
+duplicated is the iteration and the fetch, and nothing else.
 
 **What it costs is unmeasured.** Fetches are sequential, one round trip each,
-``PASS_LIMIT`` to a pass; the exit sweep runs ``EXIT_PASSES`` passes, so it
-adds up to that many round trips to an entry point's exit. The fetches go
-through ``httpx``, so the socket patch sees them and passes them through: an
-exit report's *passed through* counts them, and ``llm_run.seam_unmatched``,
-stamped before the sweep, does not.
+``PASS_LIMIT`` to a pass and a control fetch at most; the exit sweep runs
+``EXIT_PASSES`` passes, so it adds up to that many round trips to an entry
+point's exit. The fetches go through ``httpx``, so the socket patch sees them
+and passes them through: an exit report's *passed through* counts them, and
+``llm_run.seam_unmatched``, stamped before the sweep, does not. ``fetched``
+counts every request, the control included.
 
 Import cost: ``httpx`` and the statements' module (SQLAlchemy). The seam
 imports this inside its exit hook only.
@@ -102,7 +137,7 @@ from typing import Any, Protocol
 import httpx
 
 from src.db.models import EnrichmentOutcome
-from src.db.repos.statements import EnrichmentWrite
+from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
 
 logger = logging.getLogger(__name__)
 
@@ -119,11 +154,18 @@ EXIT_PASSES = 1
 # Per fetch, in seconds. Unmeasured: no round trip to this endpoint has been
 # timed, and the value only bounds how long one stalled fetch holds an exit.
 FETCH_TIMEOUT = 10.0
+# The statuses that are about the requester by definition — no key, no
+# credit, too fast — and never about the generation asked for. Every other
+# status but 200 and 404 is a failure the next fetch judges (module docstring).
+REFUSED = frozenset({401, 402, 429})
 
 
 @dataclass
 class SweepReport:
-    """What one sweep did, for its log line and for a caller that asks."""
+    """
+    What one sweep did, for its log line and for a caller that asks. The
+    outcome counts are of writes committed; ``fetched`` counts every request.
+    """
 
     passes: int = 0
     fetched: int = 0
@@ -131,6 +173,7 @@ class SweepReport:
     absent: int = 0
     unreachable: int = 0
     deferred: int = 0
+    set_aside: int = 0
     written: int = 0
     stopped: str | None = None
 
@@ -141,6 +184,11 @@ class SweepReport:
             f"{self.found} found, {self.absent} absent, {self.unreachable} unreachable, "
             f"{self.deferred} deferred; {self.written} writes committed."
         )
+        if self.set_aside:
+            line += (
+                f" {self.set_aside} set aside: the database refused the write, "
+                f"and the row was deferred instead."
+            )
         if self.stopped is not None:
             line += f" Stopped: {self.stopped}."
         return line
@@ -150,34 +198,39 @@ class SweepReport:
 class _Answer:
     """One fetch, read: the kind of answer, and the record when there is one."""
 
-    kind: str  # "record" | "absent" | "server_error" | "no_answer" | "refused" | "unreadable"
+    kind: str  # "record" | "absent" | "refused" | "failed"
     record: dict | None = None
     detail: str = ""
+
+    @property
+    def answered(self) -> bool:
+        """The endpoint answered about the generation: a record, or that there is none."""
+        return self.kind in ("record", "absent")
 
 
 class _SyncLog(Protocol):
     def pending_enrichment(self, llm_server: str, *, limit: int) -> list: ...
-    def enrich_attempts(self, writes: list[EnrichmentWrite]) -> int: ...
+    def enrich_attempts(self, writes: list[EnrichmentWrite]) -> EnrichmentLanded: ...
 
 
 def _read(response: httpx.Response | None, error: Exception | None) -> _Answer:
     """What the endpoint said, or that it said nothing."""
     if error is not None:
-        return _Answer("no_answer", detail=type(error).__name__)
+        return _Answer("failed", detail=type(error).__name__)
     assert response is not None
     status = response.status_code
     if status == 404:
         return _Answer("absent")
-    if status >= 500:
-        return _Answer("server_error", detail=str(status))
-    if status != 200:
+    if status in REFUSED:
         return _Answer("refused", detail=str(status))
+    if status != 200:
+        return _Answer("failed", detail=str(status))
     try:
         body = response.json()
     except ValueError:
         body = None
     if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
-        return _Answer("unreadable")
+        return _Answer("failed", detail="a 200 that is not a record")
     return _Answer("record", record=body)
 
 
@@ -188,49 +241,92 @@ def _number(value: Any) -> int | float | None:
     return None
 
 
-def _decide(
-    attempt_id: Any, generation_id: str, past_bound: bool, answer: _Answer, report: SweepReport
-) -> tuple[EnrichmentWrite, str | None]:
-    """
-    The write for one row, and why the pass must end, or ``None``. The module
-    docstring's table, as code; counts into ``report``.
-    """
+def _answered_write(attempt_id: Any, past_bound: bool, answer: _Answer) -> EnrichmentWrite:
+    """The write for a row the endpoint answered: ``FOUND``, ``ABSENT``, or a deferral."""
     if answer.kind == "record":
         data = answer.record["data"]
         chain = data.get("provider_responses")
-        report.found += 1
         return EnrichmentWrite(
             attempt_id,
             EnrichmentOutcome.FOUND,
             routing_chain=chain if isinstance(chain, list) else None,
             latency=_number(data.get("latency")),
             generation_record=answer.record,
-        ), None
-
-    stop = None
-    terminal = None
-    if answer.kind == "absent":
-        terminal = EnrichmentOutcome.ABSENT
-    elif answer.kind in ("server_error", "no_answer"):
-        terminal = EnrichmentOutcome.UNREACHABLE
-        if answer.kind == "no_answer":
-            stop = f"the generation endpoint was not reached ({answer.detail})"
-    elif answer.kind == "refused":
-        stop = f"the generation endpoint refused the sweep ({answer.detail})"
-    else:
-        logger.warning(
-            "Enrichment sweep: the 200 for %s is not a generation record; "
-            "the row stays pending.", generation_id,
         )
+    return EnrichmentWrite(attempt_id, EnrichmentOutcome.ABSENT if past_bound else None)
 
-    if terminal is not None and past_bound:
-        if terminal is EnrichmentOutcome.ABSENT:
-            report.absent += 1
-        else:
-            report.unreachable += 1
-        return EnrichmentWrite(attempt_id, terminal), stop
-    report.deferred += 1
-    return EnrichmentWrite(attempt_id, None), stop
+
+class _Pass:
+    """
+    One pass's decisions: the module docstring's table, as the state the two
+    loops drive — :meth:`take` each row's answer, then :meth:`control` and
+    :meth:`close`. Holds at most one failure awaiting its control.
+    """
+
+    def __init__(self) -> None:
+        self.writes: list[EnrichmentWrite] = []
+        self.stop: str | None = None
+        self._last_answered: str | None = None
+        self._suspect: tuple[Any, str, bool, str] | None = None
+
+    def take(self, attempt_id: Any, generation_id: str, past_bound: bool, answer: _Answer) -> bool:
+        """One row's answer; ``False`` when the pass ends here."""
+        if answer.answered:
+            self._judge(endpoint_answered=True)
+            self._last_answered = generation_id
+            self.writes.append(_answered_write(attempt_id, past_bound, answer))
+            return True
+        if answer.kind == "refused":
+            self._judge(endpoint_answered=False)
+            self.writes.append(EnrichmentWrite(attempt_id, None))
+            self.stop = f"the generation endpoint refused the sweep ({answer.detail})"
+            return False
+        if self._suspect is not None:
+            first = self._suspect[3]
+            self._judge(endpoint_answered=False)
+            self.writes.append(EnrichmentWrite(attempt_id, None))
+            self.stop = f"the generation endpoint failed twice in a row ({first}; {answer.detail})"
+            return False
+        self._suspect = (attempt_id, generation_id, past_bound, answer.detail)
+        return True
+
+    def control(self) -> str | None:
+        """
+        The id to fetch again to judge a failure no row followed, or ``None``:
+        only when a stamp hangs on it — the row is past the bound — and the
+        pass has an answered id to ask.
+        """
+        if self._suspect is None or not self._suspect[2]:
+            return None
+        return self._last_answered
+
+    def close(self, answer: _Answer | None = None) -> None:
+        """Judge a failure still waiting, by the control's ``answer`` or, with none, as unproven."""
+        if self._suspect is None:
+            return
+        first = self._suspect[3]
+        answered = answer is not None and answer.answered
+        self._judge(endpoint_answered=answered)
+        if answer is not None and not answered and self.stop is None:
+            self.stop = f"the generation endpoint failed twice in a row ({first}; {answer.detail})"
+
+    def _judge(self, *, endpoint_answered: bool) -> None:
+        """
+        The waiting failure's write: ``UNREACHABLE`` when the endpoint answered
+        the fetch after it and the row is past the bound, else a deferral.
+        """
+        if self._suspect is None:
+            return
+        attempt_id, generation_id, past_bound, detail = self._suspect
+        self._suspect = None
+        if endpoint_answered:
+            logger.warning(
+                "Enrichment sweep: %s failed (%s) while the endpoint answered the next "
+                "fetch; %s.", generation_id, detail,
+                "stamped UNREACHABLE" if past_bound else "the row stays pending",
+            )
+        outcome = EnrichmentOutcome.UNREACHABLE if endpoint_answered and past_bound else None
+        self.writes.append(EnrichmentWrite(attempt_id, outcome))
 
 
 def _api_key() -> str:
@@ -248,15 +344,37 @@ def _finish(report: SweepReport) -> SweepReport:
     return report
 
 
-def _after_pass(rows: list, writes: list, landed: int, report: SweepReport, stop: str | None) -> bool:
+def _tally(writes: list[EnrichmentWrite], set_aside: frozenset, report: SweepReport) -> None:
+    """Count a committed pass's writes, a set-aside one as the deferral it became."""
+    for write in writes:
+        if write.attempt_id in set_aside:
+            report.set_aside += 1
+            report.deferred += 1
+            logger.warning(
+                "Enrichment sweep: the database refused the %s write for attempt %s; "
+                "it was deferred instead.",
+                "deferral" if write.outcome is None else write.outcome.value, write.attempt_id,
+            )
+        elif write.outcome is None:
+            report.deferred += 1
+        elif write.outcome is EnrichmentOutcome.FOUND:
+            report.found += 1
+        elif write.outcome is EnrichmentOutcome.ABSENT:
+            report.absent += 1
+        else:
+            report.unreachable += 1
+
+
+def _after_pass(rows: list, done: _Pass, landed: EnrichmentLanded, report: SweepReport) -> bool:
     """Count the pass and say whether another may follow."""
     report.passes += 1
-    report.written += landed
-    if writes and landed == 0:
+    report.written += landed.written
+    if done.writes and landed.written == 0:
         report.stopped = "a pass's writes did not land and were rolled back"
         return False
-    if stop is not None:
-        report.stopped = stop
+    _tally(done.writes, landed.set_aside, report)
+    if done.stop is not None:
+        report.stopped = done.stop
         return False
     return len(rows) >= PASS_LIMIT
 
@@ -265,6 +383,24 @@ def _resolve_key(api_key: str | None) -> str | None:
     """The key to use, or ``None`` when there is none — then the sweep is skipped."""
     key = _api_key() if api_key is None else api_key
     return key or None
+
+
+def _fetch_sync(client: httpx.Client, key: str, generation_id: str) -> _Answer:
+    try:
+        response = client.get(GENERATION_URL, params={"id": generation_id}, headers=_headers(key))
+    except httpx.RequestError as exc:
+        return _read(None, exc)
+    return _read(response, None)
+
+
+async def _fetch_async(client: httpx.AsyncClient, key: str, generation_id: str) -> _Answer:
+    try:
+        response = await client.get(
+            GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
+        )
+    except httpx.RequestError as exc:
+        return _read(None, exc)
+    return _read(response, None)
 
 
 def sweep_sync(
@@ -292,24 +428,20 @@ def sweep_sync(
             rows = log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
-            writes, stop = [], None
+            this = _Pass()
             for attempt_id, generation_id, past_bound in rows:
-                response = error = None
-                try:
-                    response = client.get(
-                        GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
-                    )
-                except httpx.RequestError as exc:
-                    error = exc
                 report.fetched += 1
-                write, stop = _decide(
-                    attempt_id, generation_id, past_bound, _read(response, error), report
-                )
-                writes.append(write)
-                if stop is not None:
+                answer = _fetch_sync(client, key, generation_id)
+                if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
-            landed = log.enrich_attempts(writes)
-            if not _after_pass(rows, writes, landed, report, stop):
+            control = this.control()
+            if control is None:
+                this.close()
+            else:
+                report.fetched += 1
+                this.close(_fetch_sync(client, key, control))
+            landed = log.enrich_attempts(this.writes)
+            if not _after_pass(rows, this, landed, report):
                 break
     finally:
         if owned:
@@ -338,24 +470,20 @@ async def sweep_async(
             rows = await log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
-            writes, stop = [], None
+            this = _Pass()
             for attempt_id, generation_id, past_bound in rows:
-                response = error = None
-                try:
-                    response = await client.get(
-                        GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
-                    )
-                except httpx.RequestError as exc:
-                    error = exc
                 report.fetched += 1
-                write, stop = _decide(
-                    attempt_id, generation_id, past_bound, _read(response, error), report
-                )
-                writes.append(write)
-                if stop is not None:
+                answer = await _fetch_async(client, key, generation_id)
+                if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
-            landed = await log.enrich_attempts(writes)
-            if not _after_pass(rows, writes, landed, report, stop):
+            control = this.control()
+            if control is None:
+                this.close()
+            else:
+                report.fetched += 1
+                this.close(await _fetch_async(client, key, control))
+            landed = await log.enrich_attempts(this.writes)
+            if not _after_pass(rows, this, landed, report):
                 break
     finally:
         if owned:

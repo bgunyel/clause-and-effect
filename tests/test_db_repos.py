@@ -528,8 +528,24 @@ def test_the_pending_set_implies_the_partial_index_predicate():
         "(llm_attempt.last_enrich_attempt_at IS NULL OR "
         "llm_attempt.last_enrich_attempt_at < now() - interval '60 seconds')"
     ) in compiled
-    assert "ORDER BY llm_attempt.started_at" in compiled
     assert "LIMIT" in compiled
+
+
+def test_the_pending_set_is_ordered_least_recently_looked_at_first():
+    """
+    #436's review round 2, C1: ordered oldest first alone, a row with a lasting
+    condition of its own came first in every pass and could end every pass, for
+    good. Least recently looked at first puts every row a pass writes behind
+    every row looked at before it. ``NULLS FIRST`` is spelled because Postgres
+    sorts nulls last ascending, which would put every never-looked row behind
+    every looked one; ``started_at`` breaks ties, oldest first.
+    """
+    compiled = sql(statements.pending_enrichment("openrouter", limit=10))
+
+    assert (
+        "ORDER BY llm_attempt.last_enrich_attempt_at ASC NULLS FIRST, "
+        "llm_attempt.started_at \n LIMIT"
+    ) in compiled
 
 
 def test_the_pending_set_carries_the_give_up_verdict_with_the_bound_inline():
@@ -655,8 +671,10 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
     assert resolve(enabled_log.enrich_attempts(
         [statements.EnrichmentWrite(ATTEMPT_ID, None)]
-    )) == 0
-    assert LEDGER.failed == 6
+    )) == statements.EnrichmentLanded(0)
+    # Seven, not six: a sweep pass whose transaction fails is tried once more
+    # before it is given up, and both attempts are counted.
+    assert LEDGER.failed == 7
 
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
@@ -702,21 +720,50 @@ def test_a_single_row_write_asks_for_autocommit(enabled_log, recorded_connection
     assert "execute" in recorded_connection
 
 
+class _FakeSavepoint:
+    """
+    ``conn.begin_nested()``: a savepoint, released if its block exits cleanly
+    and rolled back to otherwise, the exception going on — SQLAlchemy's
+    contract, recorded rather than performed.
+    """
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def __enter__(self):
+        self.calls.append("savepoint")
+        return self
+
+    def __exit__(self, exc_type, *rest):
+        self.calls.append("release" if exc_type is None else "rollback to savepoint")
+        return False
+
+    async def __aenter__(self):
+        return self.__enter__()
+
+    async def __aexit__(self, *exc_info):
+        return self.__exit__(*exc_info)
+
+
 class _FakeTransaction:
     """
     ``engine.begin()``: one transaction around every statement, committed only
     if the block exits cleanly, rolled back otherwise — SQLAlchemy's contract,
-    recorded rather than performed. ``fail_at`` makes that execute raise.
+    recorded rather than performed. ``fail_at`` holds the executes, counted
+    from 1 across every transaction the test opens, that raise.
     """
 
-    def __init__(self, calls: list, fail_at: int | None):
+    def __init__(self, calls: list, fail_at: set[int]):
         self.calls = calls
         self.fail_at = fail_at
         self.executed = 0
 
+    def begin_nested(self):
+        return _FakeSavepoint(self.calls)
+
     def execute(self, statement):
         self.executed += 1
-        if self.executed == self.fail_at:
+        if self.executed in self.fail_at:
             self.calls.append("execute raised")
             raise OSError("server closed the connection unexpectedly")
         self.calls.append(str(statement.compile(dialect=postgresql.dialect())).split(" WHERE ")[0])
@@ -742,10 +789,10 @@ class _FakeAsyncTransaction(_FakeTransaction):
         return self.__exit__(*exc_info)
 
 
-def transaction(enabled_log, monkeypatch, *, fail_at=None) -> list:
+def transaction(enabled_log, monkeypatch, *, fail_at=()) -> list:
     calls: list = []
     is_async = isinstance(enabled_log, AsyncCallLog)
-    tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(calls, fail_at)
+    tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(calls, set(fail_at))
     engine = SimpleNamespace(begin=lambda: tx)
     monkeypatch.setattr(
         engine_module, "get_async_engine" if is_async else "get_sync_engine", lambda: engine
@@ -785,38 +832,112 @@ def test_a_sweep_pass_is_one_transaction_committed_whole(enabled_log, monkeypatc
     """
     calls = transaction(enabled_log, monkeypatch)
 
-    assert resolve(enabled_log.enrich_attempts(PASS)) == 3
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
 
     assert calls == ["begin", STAMP, DEFER, STAMP, "commit"]
     assert LEDGER.written == 3
 
 
-def test_a_mid_pass_failure_rolls_back_the_whole_pass(enabled_log, monkeypatch):
+def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
+    enabled_log, monkeypatch
+):
     """
     A pass that half-lands leaves rows stamped whose siblings' findings were
     lost, and trap 4 makes a stamp permanent. So a failure at the second write
-    rolls back the first, nothing is counted as written, and the pass reports
-    0 — which the sweep reads as *stop, run it again*.
+    rolls back the first. The pass is then tried once more, each write in a
+    savepoint, and here the failure does not recur: the whole pass commits,
+    nothing set aside, and both attempts are in the ledger.
     """
-    calls = transaction(enabled_log, monkeypatch, fail_at=2)
+    calls = transaction(enabled_log, monkeypatch, fail_at={2})
 
-    assert resolve(enabled_log.enrich_attempts(PASS)) == 0
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
 
-    assert calls == ["begin", STAMP, "execute raised", "rollback"]
-    assert "commit" not in calls
-    assert LEDGER.written == 0
+    assert calls == [
+        "begin", STAMP, "execute raised", "rollback",
+        "begin",
+        "savepoint", STAMP, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit",
+    ]
+    assert LEDGER.written == 3
     assert LEDGER.failures == {"OSError": 1}
 
 
-def test_a_malformed_write_costs_the_pass_and_not_the_caller(enabled_log, monkeypatch):
-    """The builders raise on a misstated outcome; inside the transaction, counted."""
+def test_a_row_whose_write_the_database_refuses_is_set_aside_as_a_deferral(
+    enabled_log, monkeypatch
+):
+    """
+    #436's review round 2, F4: one row the database cannot take — a record
+    holding ``\\u0000`` is the known shape — used to roll back every pass it
+    was in, for good, since it stayed pending and oldest. Now its write is
+    rolled back to its savepoint and replaced by a deferral, which binds only
+    the row's id, and the rest of the pass commits in the same transaction.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={1, 2})
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(
+        3, frozenset({ATTEMPT_ID})
+    )
+
+    assert calls == [
+        "begin", "execute raised", "rollback",
+        "begin",
+        "savepoint", "execute raised", "rollback to savepoint",
+        "savepoint", DEFER, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit",
+    ]
+    assert LEDGER.written == 3
+    assert LEDGER.failures == {"OSError": 2}
+
+
+@pytest.mark.parametrize(
+    "fail_at",
+    [{1, 2, 3}, {2, 4}],
+    ids=["the-deferral-in-place-of-a-stamp", "a-deferral-of-the-pass"],
+)
+def test_a_refused_deferral_is_the_database_and_loses_the_pass(
+    enabled_log, monkeypatch, fail_at
+):
+    """
+    A deferral binds nothing but the row's id, so when the database refuses
+    one the fault is not the row's — a dropped connection, a database down —
+    and nothing is set aside: the second transaction rolls back too and the
+    pass reports 0, which the sweep reads as *stop, run it again*.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at=fail_at)
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(0)
+
+    assert calls[-1] == "rollback"
+    assert "commit" not in calls
+    assert LEDGER.written == 0
+
+
+def test_a_malformed_write_costs_its_row_and_not_the_pass(enabled_log, monkeypatch):
+    """
+    The builders raise on a misstated outcome, inside the transaction, so it is
+    counted; on the second try it is rolled back to its savepoint and set aside
+    like any refused write — the row deferred, the rest committed.
+    """
     calls = transaction(enabled_log, monkeypatch)
     bad = statements.EnrichmentWrite(ATTEMPT_ID, EnrichmentOutcome.FOUND)
 
-    assert resolve(enabled_log.enrich_attempts([PASS[1], bad])) == 0
+    assert resolve(enabled_log.enrich_attempts([PASS[1], bad])) == statements.EnrichmentLanded(
+        2, frozenset({ATTEMPT_ID})
+    )
 
-    assert calls == ["begin", DEFER, "rollback"]
-    assert LEDGER.failures == {"ValueError": 1}
+    assert calls == [
+        "begin", DEFER, "rollback",
+        "begin",
+        "savepoint", DEFER, "release",
+        "savepoint", "rollback to savepoint",
+        "savepoint", DEFER, "release",
+        "commit",
+    ]
+    assert LEDGER.failures == {"ValueError": 2}
 
 
 # --------------------------------------------------------------------------

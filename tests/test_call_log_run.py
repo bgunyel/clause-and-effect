@@ -784,7 +784,10 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
 def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
     enabled, events, monkeypatch, caplog, flavour
 ):
-    """``finish_run`` and the sweep are on the normal path; a defect there is logged, and the report and dispose still run."""
+    """
+    ``finish_run`` is on the normal path; a defect there is logged, and the
+    sweep, the report and dispose still run.
+    """
     def broken(*args, **kwargs):
         raise RuntimeError("finish defect")
 
@@ -793,9 +796,38 @@ def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
     with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
-    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: finishing the run failed (RuntimeError: finish defect).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    The sweep has its own guard and its own label (#436's review round 2, C5):
+    before, it shared the finish's, so a sweep defect was reported as *finishing
+    the run* failing, on a run whose finish had landed.
+    """
+    async def broken_async():
+        raise RuntimeError("sweep defect")
+
+    def broken_sync():
+        raise RuntimeError("sweep defect")
+
+    monkeypatch.setattr(seam, "_sweep_async", broken_async)
+    monkeypatch.setattr(seam, "_sweep_sync", broken_sync)
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+
+    assert events == [
+        "setup_logging", "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
+    ]
+    assert [r.getMessage() for r in seam_records(caplog)] == [
+        "Call log: the enrichment sweep failed (RuntimeError: sweep defect).",
     ]
 
 

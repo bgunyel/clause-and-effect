@@ -246,6 +246,18 @@ class EnrichmentWrite:
     generation_record: dict | None = None
 
 
+@dataclass(frozen=True)
+class EnrichmentLanded:
+    """
+    What one pass's writes became: how many were committed — all of them, or
+    0 — and the rows **set aside**, whose own write the database refused and
+    which were committed as a deferral instead (``enrich_attempts``).
+    """
+
+    written: int
+    set_aside: frozenset[uuid.UUID] = frozenset()
+
+
 def enrichment_write(write: EnrichmentWrite) -> Update:
     """The statement for one :class:`EnrichmentWrite`: a deferral or a stamp."""
     if write.outcome is None:
@@ -393,9 +405,22 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     to pending rows, is unaffected by how often a pending row may be re-asked.
     A partial index is used whenever the query's ``WHERE`` implies the index's,
     which is why the weaker relation still does the work. This table only
-    grows, since nothing is ever deleted (decision 19). Ordered oldest first so
-    a sweep that hits its limit makes progress through the backlog rather than
-    re-reading the same newest rows.
+    grows, since nothing is ever deleted (decision 19).
+
+    **Ordered least recently looked at first** — never-looked rows ahead of
+    all others, then by ``last_enrich_attempt_at``, then oldest first — so a
+    sweep that hits its limit makes progress through the backlog rather than
+    re-reading the same rows. Until #436's review round 2 it was oldest first
+    alone, and then a row with a persistent condition of its own — a refusal
+    about that generation, a timeout, a record the database refuses — came
+    first in every pass and ended every pass, for good: a head-of-line block,
+    one row stopping the sweep. Now every write a pass lands, a deferral
+    included, moves the row behind every row looked at before it, so one row's
+    condition costs one fetch per sweep and never anyone else's turn. A row
+    whose own write the database refuses lands a deferral in its place
+    (``enrich_attempts`` sets it aside), so the order reaches that row too.
+    ``NULLS FIRST`` is spelled, because Postgres sorts nulls last ascending and
+    would put never-looked rows behind every looked one.
 
     **The floor is spelled with ``text()``, and this is not the ``text()`` the
     departure-4 rule forbids.** That rule exists because ``onupdate`` is a
@@ -423,6 +448,6 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
                 attempt.last_enrich_attempt_at < func.now() - text("interval '60 seconds'"),
             )
         )
-        .order_by(attempt.started_at)
+        .order_by(attempt.last_enrich_attempt_at.asc().nulls_first(), attempt.started_at)
         .limit(limit)
     )

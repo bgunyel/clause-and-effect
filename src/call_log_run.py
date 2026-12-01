@@ -381,9 +381,14 @@ async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
                     from src.db.repos import AsyncCallLog
 
                     await AsyncCallLog().finish_run(**fields)
-                await _sweep_async()
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
+            # Its own guard and its own label: a sweep that raises is not the
+            # run failing to finish, and a finish that raised still sweeps.
+            try:
+                await _sweep_async()
+            except Exception as exc:  # noqa: BLE001
+                _failed("the enrichment sweep", exc)
     finally:
         try:
             if outermost and _ENABLED:
@@ -419,9 +424,12 @@ def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
                     from src.db.repos import SyncCallLog
 
                     SyncCallLog().finish_run(**fields)
-                _sweep_sync()
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
+            try:
+                _sweep_sync()
+            except Exception as exc:  # noqa: BLE001
+                _failed("the enrichment sweep", exc)
     finally:
         try:
             if outermost and _ENABLED:
