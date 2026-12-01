@@ -492,17 +492,72 @@ def test_unconstrained_routing_reports_its_spread_with_no_k_to_hold_it_to():
     )
 
 
+def test_a_call_that_sent_no_provider_object_is_organic_routing():
+    """
+    The recorder writes ``requested_provider`` from ``model_args["provider"]``,
+    and nothing else puts a ``provider`` object on the request, so SQL NULL is a
+    call that sent none: organic routing, a known regime (#439, decision 1).
+    The trade: it did not send ``require_parameters``, and it pools with calls
+    that did (#473).
+    """
+    rows = [(RUN_A, False, "m", None, "injected", "Baidu", 3)]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert variance.groups == {
+        (RUN_A, "m", None): reads.VarianceGroup(
+            served_providers=("Baidu",),
+            n_attempts=3,
+            k=None,
+            within_k=None,
+            subset_of_only=None,
+        )
+    }
+    assert variance.n_unknown_regime == 0
+
+
+def test_an_empty_only_is_an_unknown_regime_until_openrouter_is_observed():
+    """
+    What OpenRouter does with ``only: []`` has not been observed, so the read
+    refuses to classify it rather than report a pin of zero providers that
+    nothing violated (``k=0``). The trade: an observed probe could relax this
+    to organic routing or to a refusal; none is filed (#439, decision 2).
+    """
+    rows = [(RUN_A, False, "m", {"only": []}, "injected", "Baidu", 2)]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert variance.groups == {}
+    assert variance.n_unknown_regime == 2
+
+
+def test_a_headerless_null_request_falls_through_to_headerless():
+    """
+    The first-ground test below says a null request would fall through to
+    *headerless*; this row makes that a driven claim (#471 round 5, M14).
+    """
+    rows = [(RUN_A, False, "m", None, "absent", None, 4)]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert (variance.n_unknown_regime, variance.n_headerless) == (0, 4)
+    assert variance.groups == {}
+
+
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     """
     Four grounds, in order: no call to reach the model through, unknown regime,
     headerless, no served provider. Each excluded row also meets every later
     ground, so moving any ground ahead of an earlier one misfiles a row. One
     attempt is read, and the other 2 + 4 + 8 + 16 + 32 are all accounted for.
+
+    The unknown-regime row is a request that is not an object. A null one
+    would be organic routing and fall through to *headerless* (#439).
     """
     rows = [
         (RUN_A, False, "m", PIN_AB, "injected", "Baidu", 1),
         (RUN_A, True, None, None, "absent", None, 2),
-        (RUN_A, False, "m", None, "absent", None, 4),
+        (RUN_A, False, "m", "Baidu", "absent", None, 4),
         (RUN_A, False, "m", PIN_AB, "absent", None, 8),
         (RUN_A, False, "m", PIN_AB, "caller_other", "Baidu", 16),
         (RUN_A, False, "m", PIN_AB, "injected", None, 32),
@@ -674,13 +729,16 @@ def test_every_attempt_without_a_readable_chain_is_counted_once_under_its_first_
     ground ahead of an earlier one misfiles a row. *No chain* and *unreadable
     chain* cannot overlap, so each earlier ground has one row of each. Counts
     are distinct powers of two, and read plus excluded is all 8191 attempts.
+
+    The unknown-regime rows carry a request that is not an object. A null one
+    would be organic routing and fall through to *unswept* (#439).
     """
     unreadable = "Parasail:429 -> Venice:200"
     rows = [
         (True, None, None, True, None, 1),
         (True, None, None, True, unreadable, 2),
-        (False, "other", None, True, None, 4),
-        (False, "other", None, True, unreadable, 8),
+        (False, "other", "Venice", True, None, 4),
+        (False, "other", "Venice", True, unreadable, 8),
         (False, "other", ORGANIC, True, None, 16),
         (False, "other", ORGANIC, True, unreadable, 32),
         (False, "other", ORGANIC, False, None, 64),
@@ -721,6 +779,51 @@ def test_a_boolean_status_is_an_unreadable_chain_and_not_a_try_that_served():
 
     assert read.groups == {}
     assert read.n_unreadable_chain == 1
+
+
+def test_a_chain_of_a_call_that_sent_no_provider_object_is_read_as_organic():
+    """
+    SQL NULL is a call that sent no ``provider`` object: organic (#439). The
+    trade: it did not send ``require_parameters``, and it pools with calls that
+    did (#473).
+    """
+    rows = [(False, "m", None, False, [entry("Parasail", 429), entry("Venice", 429)], 3)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={"m": [{"Venice"}]})
+
+    assert read.groups == {
+        ("m", None, ("Venice",)): reads.RefusalCount(
+            n_covering=3, n_joint_refusal=3, n_not_covering=0
+        )
+    }
+    assert read.n_unknown_regime == 0
+    assert read.n_read == 3
+
+
+def test_an_unswept_null_request_falls_through_to_unswept():
+    """
+    The first-ground test above says a null request would fall through to
+    *unswept*; this row makes that a driven claim (#471 round 5, M15).
+    """
+    rows = [(False, MINIMAX, None, True, None, 2)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
+
+    assert (read.n_unknown_regime, read.n_unswept) == (0, 2)
+    assert read.groups == {}
+
+
+def test_a_chain_under_an_empty_only_is_an_unknown_regime_until_observed():
+    """
+    What OpenRouter does with ``only: []`` is not observed, so the chain is
+    not classified. A probe could relax this; none is filed (#439).
+    """
+    rows = [(False, MINIMAX, {"only": []}, False, [entry("Venice", 429)], 1)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
+
+    assert read.groups == {}
+    assert read.n_unknown_regime == 1
 
 
 def test_a_chain_under_an_unreadable_only_is_an_unknown_regime():
