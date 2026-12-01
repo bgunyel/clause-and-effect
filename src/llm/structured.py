@@ -53,14 +53,20 @@ def _warn_outside_the_seam() -> None:
     Warn, once per process, when a model is built with the call log enabled and
     no entry-point seam open (#12, #433).
 
-    **Here, and not in** :func:`~src.llm.call.llm_call`: four probe call sites
-    reach this function without reaching the wrapper, and ``get_llm`` beneath it
-    is ``ai_common``'s and not ours to edit. **It is not total.** Four sites call
-    ``get_llm`` directly and reach neither this nor the wrapper —
-    ``generator.py`` (the whole sync product path), ``src/main_dev.py``,
+    **Here, and not in** :func:`~src.llm.call.llm_call`: the probes under
+    ``scripts/`` that build here call ``ainvoke`` themselves and never reach the
+    wrapper — ``git grep "build_structured_llm(" scripts/`` lists them; no
+    count is given, because the last one written here was wrong by two (#450
+    review round 2) — and ``get_llm`` beneath this is ``ai_common``'s and not
+    ours to edit. **It is not total.** Four sites call ``get_llm`` directly and
+    reach neither this nor the wrapper — ``generator.py`` (the whole sync
+    product path), ``src/main_dev.py``,
     ``src/scripts/gdpr_test_data_generation.py`` and
-    ``scripts/probe_three_shape_pool.py`` — so a process that drives only those
-    is never warned. #12 recorded that blind spot; for entry points the static
+    ``scripts/probe_three_shape_pool.py`` — so a process that builds its models
+    only there is never warned. ``main_dev.py`` (which drives ``generator.py``)
+    and ``gdpr_test_data_generation.py`` are such processes;
+    ``probe_three_shape_pool`` is not, because it also builds through here and
+    is warned on that path. #12 recorded that blind spot; for entry points the static
     net closes it, and for anything else nothing does. It asks :func:`src.call_log_run.entered` — the seam's own
     flag, not the installer's, because a hand-rolled install would satisfy
     ``installed()`` while skipping the run's finish and its report.

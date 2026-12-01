@@ -115,8 +115,8 @@ class AsyncCallLog:
         run_id: uuid.UUID,
         finished_at: datetime,
         *,
-        seam_matched: int,
-        seam_unmatched: int,
+        seam_matched: int | None,
+        seam_unmatched: int | None,
     ) -> bool:
         return await self._write(
             partial(
@@ -390,8 +390,8 @@ class SyncCallLog:
         run_id: uuid.UUID,
         finished_at: datetime,
         *,
-        seam_matched: int,
-        seam_unmatched: int,
+        seam_matched: int | None,
+        seam_unmatched: int | None,
     ) -> bool:
         return self._write(
             partial(

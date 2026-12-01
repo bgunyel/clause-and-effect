@@ -297,6 +297,22 @@ def test_finishing_a_run_writes_the_seam_counters_beside_finished_at():
     }
 
 
+def test_a_run_whose_counters_were_never_taken_writes_them_as_null():
+    """
+    ``None`` is the seam saying the socket patch never went on (#450 review
+    round 2, G4). It binds as null, never as 0: a 0 is a count, and nobody took
+    one.
+    """
+    compiled = statements.finish_run(
+        RUN_ID, WHEN, seam_matched=None, seam_unmatched=None
+    ).compile(dialect=postgresql.dialect())
+
+    assert {k: compiled.params[k] for k in ("finished_at", "seam_matched", "seam_unmatched")} == {
+        "finished_at": WHEN, "seam_matched": None, "seam_unmatched": None,
+    }
+    assert "seam_matched=%(seam_matched)s::INTEGER" in str(compiled)
+
+
 def test_enriching_an_attempt_carries_updated_at():
     compiled = sql(statements.enrich_attempt(ATTEMPT_ID, enriched_at=WHEN))
 

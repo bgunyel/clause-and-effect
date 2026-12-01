@@ -581,16 +581,28 @@ log, not the condition.
 
 **Built in `src/call_log_run.py`** (#433, decided on #12): `async with
 call_log_run()` in an entry point that runs `asyncio.run`, `with
-call_log_run_sync()` in one that does not. It owns the run boundary — opening
-as well as closing — the patch install, the exit sweep's hook and the exit
-report. It sits beside `logging_setup.py` because logging is its only output
+call_log_run_sync()` in one that does not. It owns the run's lifecycle — a
+fresh run at entry, the finish at a normal exit — the patch install, the exit
+sweep's hook and the exit report. It does **not** open the run *row*: that is
+still written at the run's first write, a call row or an attempt row, so a
+process that writes nothing leaves no row. So `llm_run.started_at` is when the
+first row was built, not when the seam was entered, and
+`finished_at - started_at` runs from the first model write to the normal exit;
+whatever `main()` did before it — loading data, the warm-up — is outside it.
+Stamping it at entry instead was considered and not done (#450 review round
+2): it would give the column two meanings, one on each side of the change. It sits beside `logging_setup.py` because logging is its only output
 channel, and every heavy import in it is deferred, so importing it costs the
 standard library.
 
 - **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
   `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
   starts fresh; then the warm-up; then `socket_patch.install()` **if
-  `is_enabled()`**. The install is never gated on the warm-up's result, which
+  `is_enabled()`**, unless the entry point passed `capture_attempts=False`
+  because its own wrapper of `send` measures the wire: the patch would sit
+  inside that wrapper, writing the metadata header and awaiting the attempt
+  row there (`src/call_log_run.py`'s module docstring has the measurement). An
+  opt-out cannot take off a patch an earlier lifecycle in the same process
+  installed, and warns instead. The install is never gated on the warm-up's result, which
   is false for *enabled but unreachable* too, so one transient failure at
   process start cannot leave a whole run uncaptured. With the log disabled the
   seam installs nothing and logs exactly one INFO line of its own, *Call log
@@ -602,12 +614,15 @@ standard library.
   (`src/logging_setup.py`; open question 1 of #450).
 - **Normal exit.** `finish_run` if, and only if, the run row was written. It
   stamps `finished_at` and writes `llm_run.seam_matched` and `seam_unmatched`
-  from the socket's counters on `RUN`. Then the sweep hook, a no-op until
-  #436.
+  from the socket's counters on `RUN` — or null for both when the patch never
+  went on, because nobody counted and a 0 would say somebody had (#450 review
+  round 2). Then the sweep hook, a no-op until #436.
 - **`finally`.** Two INFO lines, `LEDGER.report()` and the seam counters' —
   *Call log seam: N requests matched, M passed through, K attempt rows
   written.*, with *J matched requests have no attempt row.* appended when K is
-  below N — then dispose. Each step is guarded, so a failing report costs the
+  below N; when the patch never went on, *Call log seam: the socket patch was
+  not installed, so no request was counted and no attempt row written.* in
+  place of zeros — then dispose. Each step is guarded, so a failing report costs the
   report and not the dispose. The unattributed-case line is #435's to add.
 - **An exceptional exit is not finished.** The body's exception, `SystemExit`
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
@@ -1124,10 +1139,11 @@ a long-lived server is not a script invocation.
 | `entry_point` | caller, e.g. `probe_a2_stability.py` |
 | `commit_sha` | `chunk_store.git_state` |
 | `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
-| `started_at`, `finished_at` | caller |
+| `started_at` | the first row's build: the first call or attempt row of the run, not the seam's entry (§*The entry-point seam*) |
+| `finished_at` | the entry-point seam, at a normal exit |
 | `hostname` | for when runs come from more than one machine |
-| `seam_matched` | the socket, to be written at `finish_run` by the seam — requests the patch matched over the whole process ([#15](https://github.com/bgunyel/clause-and-effect/issues/15)); null, like `finished_at`, on a run that did not finish |
-| `seam_unmatched` | the socket, to be written at `finish_run` by the seam — requests the patch saw and passed through uncaptured |
+| `seam_matched` | the socket, written at `finish_run` by the seam — requests the patch matched over the whole process ([#15](https://github.com/bgunyel/clause-and-effect/issues/15)); null, like `finished_at`, on a run that did not finish, and null on a finished run whose patch never went on (opted out, or the install failed), where a 0 would be a count nobody took |
+| `seam_unmatched` | the socket, written at `finish_run` by the seam — requests the patch saw and passed through uncaptured; null where `seam_matched` is |
 | `created_at`, `updated_at` | **departure 4** — row lifecycle, on every table |
 
 Created lazily by the first call or attempt row that needs it (`ON CONFLICT DO

@@ -234,6 +234,8 @@ class LlmRun(Base):
     # `["<git unavailable>"]` reads as dirty, which is what git_state intends.
     git_dirty_paths: Mapped[list[str]] = mapped_column(_jsonb(), nullable=False)
 
+    # When the run's first row was built — its first call or attempt row — not
+    # when the entry-point seam was entered (design doc, §The entry-point seam).
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
@@ -246,7 +248,9 @@ class LlmRun(Base):
     # What the socket patch saw over the whole process (#15), written by the
     # entry-point seam at `finish_run` beside `finished_at` (#433) — so null,
     # like it, on a run that did not finish normally, and on every row written
-    # before the seam existed.
+    # before the seam existed. Null too on a finished run whose seam never
+    # installed the patch (an entry point that measures the wire, or a failed
+    # install): no count was taken, and a 0 would claim one was.
     # `seam_matched` is what the patch *saw* against `COUNT(llm_attempt)`'s
     # what *landed*: `calls > 0, matched = 0` is blind,
     # `matched > 0, attempts = 0` is storage loss, `calls = 0` is no traffic.

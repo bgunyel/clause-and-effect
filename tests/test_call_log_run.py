@@ -262,7 +262,9 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
     inside a probe's own wrapper of ``send``, writing the metadata header and
     awaiting a row inside its timer. So ``send`` is left as it was — by
     identity — and everything else still happens: warm-up, ``finish_run`` for a
-    run whose call rows opened it, the sweep, the report, dispose.
+    run whose call rows opened it, the sweep, the report, dispose. The seam
+    counters go to ``finish_run`` as ``None`` and the report says the socket
+    was off: nobody counted, so a 0 would be a count nobody took (round 2, G4).
     """
     def body():
         events.append("body")
@@ -279,13 +281,111 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
     assert httpx.Client.send is ORIGINAL_SYNC_SEND
     assert events == [
         "setup_logging", "warm_up", "body",
-        ("finish_run", RUN_ID, 0, 0), "sweep", *DISPOSE[flavour],
+        ("finish_run", RUN_ID, None, None), "sweep", *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: this entry point measures the wire, so the socket patch is left "
         "off and no llm_attempt row is written.",
         "Call log: nothing was written (no writes were attempted).",
-        "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
+        "Call log seam: the socket patch was not installed, so no request was "
+        "counted and no attempt row written.",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failed_install_writes_null_counters_and_says_the_socket_was_off(
+    enabled, events, caplog, monkeypatch, flavour
+):
+    """
+    The reachable half of G4 (#450 review round 2): the default
+    ``capture_attempts`` and an install that raises. The run's call rows still
+    open and finish it, with null counters, and the failure is logged.
+    """
+    def broken_install():
+        raise RuntimeError("no patch today")
+
+    monkeypatch.setattr(socket_patch, "install", broken_install)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert ("finish_run", RUN_ID, None, None) in events
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("WARNING", "Call log: installing the socket patch failed (RuntimeError: no patch today)."),
+        ("INFO", "Call log: nothing was written (no writes were attempted)."),
+        ("INFO", "Call log seam: the socket patch was not installed, so no request was "
+                 "counted and no attempt row written."),
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failed_install_over_a_patch_left_on_still_writes_the_counters(
+    enabled, events, monkeypatch, flavour
+):
+    """
+    Counted is a fact about the patch, not about this lifecycle's install: one
+    an earlier lifecycle left on is still counting, so a failed reinstall
+    writes the counters it took rather than nulls, and not the earlier run's.
+    """
+    run_seam(flavour, lambda: a_run_that_wrote(matched=4, unmatched=0, written=4))
+
+    def broken_install():
+        raise RuntimeError("no patch today")
+
+    monkeypatch.setattr(socket_patch, "install", broken_install)
+    events.clear()
+    run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=1, written=1))
+
+    assert ("finish_run", RUN_ID, 1, 1) in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failed_install_after_a_counting_run_is_not_read_as_counting(
+    enabled, events, monkeypatch, flavour
+):
+    """
+    The converse: the earlier lifecycle counted, the patch is gone, and this
+    one's install fails. Nothing is counting now, so the counters are null —
+    whatever the earlier lifecycle's state said.
+    """
+    run_seam(flavour, lambda: a_run_that_wrote(matched=4, unmatched=0, written=4))
+    monkeypatch.setattr(httpx.AsyncClient, "send", ORIGINAL_ASYNC_SEND)
+    monkeypatch.setattr(httpx.Client, "send", ORIGINAL_SYNC_SEND)
+
+    def broken_install():
+        raise RuntimeError("no patch today")
+
+    monkeypatch.setattr(socket_patch, "install", broken_install)
+    events.clear()
+    run_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert ("finish_run", RUN_ID, None, None) in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_opting_out_after_an_earlier_install_says_the_patch_stays_on(
+    enabled, events, caplog, flavour
+):
+    """
+    The installer never uninstalls, so an opt-out cannot take off a patch an
+    earlier lifecycle in this process put on. The seam says so rather than
+    claiming the patch is off, and writes the counters, which were taken.
+    """
+    socket_patch.install()
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        run_seam(
+            flavour, lambda: a_run_that_wrote(matched=2, unmatched=1, written=2),
+            capture_attempts=False,
+        )
+
+    assert ("finish_run", RUN_ID, 2, 1) in events
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("WARNING", "Call log: this entry point measures the wire, but an earlier seam "
+                    "in this process installed the socket patch, which cannot be taken "
+                    "off; it stays on and attempt rows are written."),
+        ("INFO", "Call log: 2 of 2 writes landed."),
+        ("INFO", "Call log seam: 2 requests matched, 1 passed through, 2 attempt rows written."),
     ]
 
 

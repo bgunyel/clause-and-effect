@@ -157,8 +157,8 @@ def finish_run(
     run_id: uuid.UUID,
     finished_at: datetime,
     *,
-    seam_matched: int,
-    seam_unmatched: int,
+    seam_matched: int | None,
+    seam_unmatched: int | None,
 ) -> Update:
     """
     Stamp a run as finished, with what the socket saw over the whole process.
@@ -168,8 +168,12 @@ def finish_run(
     query for. The seam counters (#15) are written here and nowhere else, so
     they are null exactly where ``finished_at`` is. Keyword-only and required,
     because two integers side by side are the easiest pair to swap, and a
-    default of 0 would write a real zero for a count nobody passed. The one
-    production caller is the entry-point seam, :mod:`src.call_log_run` (#433).
+    default of 0 would write a real zero for a count nobody passed. ``None`` is
+    the caller saying no count was taken — the socket patch was never installed
+    in this run, because the entry point measures the wire or the install
+    failed — and it is written as null, never as 0 (#450 review round 2). The
+    one production caller is the entry-point seam, :mod:`src.call_log_run`
+    (#433).
     """
     return (
         update(LlmRun.__table__)

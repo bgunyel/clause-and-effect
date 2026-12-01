@@ -26,10 +26,13 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   through from other loggers is the paragraph's first point, not this one.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
-  sweep hook, a no-op until the enrichment sweep (#436) fills it.
+  sweep hook, a no-op until the enrichment sweep (#436) fills it. The counters
+  are null when the patch never went on — opted out, or the install failed —
+  because then nobody counted, and a 0 would say somebody had.
 - **``finally``.** The ledger's line and the seam counters' line — requests
   matched, passed through, attempt rows written, and how many matched requests
-  have no row — then dispose. Not on a disabled log, where nothing can have been
+  have no row, or, when the patch never went on, one line saying the socket was
+  off in place of zeros — then dispose. Not on a disabled log, where nothing can have been
   attempted: every writer gates on ``is_enabled()``.
 
 **``finish_run`` is the normal path's and never the ``finally``'s.** A run with
@@ -92,7 +95,9 @@ sleep 0.5 s (#450, review round 1): the header on the wire, ``True`` against
 entry point that measures the wire passes ``capture_attempts=False``: the seam
 does everything else — the run, the report, dispose — and leaves the patch off,
 saying so in one INFO line. A nested seam's argument is ignored, as the rest of a
-nested seam is. Every entry point that patches ``send`` passes the argument
+nested seam is. It cannot take off a patch an earlier lifecycle in the same
+process installed — the installer never uninstalls — so in that case it warns
+that the patch stays on, and the counters are written because they were taken. Every entry point that patches ``send`` passes the argument
 explicitly, either way, so the order is a decision and not an inheritance;
 ``tests/test_call_log_run_adoption.py`` holds that, and pins which two say
 ``False``.
@@ -123,6 +128,15 @@ from typing import AsyncIterator, Iterator
 logger = logging.getLogger(__name__)
 
 DISABLED_LINE = "Call log disabled (no DB_URL, or a test run) — capture not installed."
+SOCKET_OFF_LINE = (
+    "Call log seam: the socket patch was not installed, so no request was "
+    "counted and no attempt row written."
+)
+ALREADY_ON_LINE = (
+    "Call log: this entry point measures the wire, but an earlier seam in this "
+    "process installed the socket patch, which cannot be taken off; it stays on "
+    "and attempt rows are written."
+)
 WIRE_LINE = (
     "Call log: this entry point measures the wire, so the socket patch is left off "
     "and no llm_attempt row is written."
@@ -131,6 +145,7 @@ WIRE_LINE = (
 _DEPTH = 0
 _VERDICT = False
 _ENABLED = False
+_COUNTING = False
 
 
 def entered() -> bool:
@@ -199,28 +214,58 @@ def _open_run() -> bool:
 def _install(enabled: bool, capture_attempts: bool) -> None:
     """
     Install the socket patch on an enabled log, unless the entry point measures
-    the wire; otherwise say why it is off.
+    the wire; otherwise say why it is off. Then record whether the patch is on,
+    because only then are the seam counters being taken: a run whose patch never
+    went on writes them as null and reports the socket as off, never as zeros.
+
+    **Whether it is on, not whether this call put it there**, and asked after
+    the ``try``, so a failed install is answered too: an earlier lifecycle in
+    the process may have left the patch on, and then the counters are taken
+    whatever this one did. ``_COUNTING`` is read only on an enabled log, and on
+    that path this is the one place that assigns it, every time — which is why
+    ``_open_run`` does not lower it: a reset nothing can read is a line no test
+    can tell from its absence.
     """
+    global _COUNTING
     if not enabled:
         logger.info(DISABLED_LINE)
-        return
-    if not capture_attempts:
-        logger.info(WIRE_LINE)
         return
     try:
         from src.db.capture import socket_patch
 
-        socket_patch.install()
+        if capture_attempts:
+            socket_patch.install()
+        elif socket_patch.installed():
+            logger.warning(ALREADY_ON_LINE)
+        else:
+            logger.info(WIRE_LINE)
     except Exception as exc:  # noqa: BLE001 — the log never raises into a run
         _failed("installing the socket patch", exc)
+    _COUNTING = _patch_on()
+
+
+def _patch_on() -> bool:
+    """
+    Whether the socket patch is on. ``False`` if even asking fails, which can
+    only follow an install that failed the same way and was logged just above.
+    """
+    try:
+        from src.db.capture import socket_patch
+
+        return socket_patch.installed()
+    except Exception:  # noqa: BLE001 — the log never raises into a run
+        return False
 
 
 def _report() -> None:
-    """The ledger's line and the seam counters' line, at INFO."""
+    """
+    The ledger's line and the seam counters' line, at INFO — or, when the patch
+    never went on, the line saying so in place of counters nobody took.
+    """
     from src.db.repos.ledger import LEDGER
 
     logger.info(LEDGER.report())
-    logger.info(seam_counters_line())
+    logger.info(seam_counters_line() if _COUNTING else SOCKET_OFF_LINE)
 
 
 def _failed(what: str, exc: Exception) -> None:
@@ -231,7 +276,10 @@ def _failed(what: str, exc: Exception) -> None:
 
 
 def _finish_fields() -> dict | None:
-    """``finish_run``'s arguments, or ``None`` when no run row was written."""
+    """
+    ``finish_run``'s arguments, or ``None`` when no run row was written. The
+    seam counters are ``None`` — written as null — when the patch never went on.
+    """
     from src.db.capture.context import RUN
 
     if not RUN.written:
@@ -239,8 +287,8 @@ def _finish_fields() -> dict | None:
     return {
         "run_id": RUN.row().run_id,
         "finished_at": datetime.now(timezone.utc),
-        "seam_matched": RUN.seam_matched,
-        "seam_unmatched": RUN.seam_unmatched,
+        "seam_matched": RUN.seam_matched if _COUNTING else None,
+        "seam_unmatched": RUN.seam_unmatched if _COUNTING else None,
     }
 
 
