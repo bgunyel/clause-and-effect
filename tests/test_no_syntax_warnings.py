@@ -1,14 +1,16 @@
 """
 Every tracked Python file compiles with ``SyntaxWarning`` as an error.
 
-**Why a test and not a review item.** On #454 review round 2 a fix put a shell
+**Why a test and not a review item.** On #454 a review-round-1 fix put a shell
 regex, ``"^\\s*(from|import) ai_common"``, into a module docstring that was not
-a raw string. Python 3.12 compiles that with ``SyntaxWarning: invalid escape
+a raw string, and review round 2 found it. Python 3.12 compiles that with ``SyntaxWarning: invalid escape
 sequence '\\s'``, a later Python makes it a ``SyntaxError``, and the suite stayed
 green: the warning count went from 1 to 7 and nothing reads that count. The
 class is any backslash in a non-raw literal, and a docstring that quotes a
 command is where one lands — so the whole tree is checked, not the file it was
-found in. All 116 tracked files were clean when this was written.
+found in. The whole tree was clean when this was written;
+``test_there_are_python_files_to_check`` holds the floor, so no count is
+written here to go stale.
 
 Compiled, never imported: the check costs no import time and runs no module
 code. Files are found by ``git ls-files``, as
@@ -24,10 +26,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _tracked_python_files():
     listed = subprocess.run(
-        ["git", "ls-files", "--", "*.py"],
+        ["git", "ls-files", "-z", "--", "*.py"],
         cwd=REPO_ROOT, capture_output=True, text=True, check=True,
     )
-    return listed.stdout.split()
+    # NUL-separated, so a tracked path with a space in it is one path.
+    return [path for path in listed.stdout.split("\0") if path]
 
 
 def test_there_are_python_files_to_check():

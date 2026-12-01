@@ -515,9 +515,9 @@ def test_a_run_that_failed_to_write_is_retried_on_the_next_call(monkeypatch, fak
 # --------------------------------------------------------------------------
 #
 # Every test below runs once against `llm_call` and once against
-# `llm_call_sync` (#434). `llm_call_sync`'s docstring says everything
-# `llm_call`'s says holds for it word for word, and the only way to keep a
-# claim of that shape true is to make the two answer one set of tests: written
+# `llm_call_sync` (#434). `llm_call_sync`'s docstring claims each of
+# `llm_call`'s properties for itself, and the only way to keep claims of that
+# shape true is to make the two answer one set of tests: written
 # as two suites, the sync one had drifted to a subset of the async one's
 # properties within its first commit (#454 review round 1 — the case and the
 # no-payload guard were pinned on one side only). A property added here is

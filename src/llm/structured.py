@@ -4,8 +4,8 @@ Building the structured-output model a call runs on.
 The only module on the judge's path or the generator's that reaches
 ``ai_common``'s model layer — ``get_llm``, the import that costs langchain →
 transformers → torch. Not ``ai_common`` as a whole: the judge imports
-``llm_config.py``, which loads ``ai_common.enums`` (0.24s by that module's own
-measure, and no torch). Nor is it the repository's only route to ``get_llm``:
+``llm_config.py``, which loads ``ai_common.enums`` (0.14–0.18s and 146
+modules over five runs on 2026-12-01, and no torch). Nor is it the repository's only route to ``get_llm``:
 ``compliance_agent.py`` and some scripts import ``ai_common`` themselves —
 ``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
 every importer. Keeping it alone here
@@ -30,7 +30,8 @@ either way.
 
 **The channel constants are imported at module scope and that is a change.**
 While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
-because that module imports ``ai_common.enums`` — 0.24s and 195 modules — to
+because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
+measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
 now cost nothing to name where they are used.
 """

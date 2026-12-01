@@ -17,7 +17,21 @@ own vocabulary — ``stage``-worded messages, ``JudgeResponseError``,
 
 **The wrapper is behaviour-identical when the log is off.** Nothing above it can
 tell it is here: a failed call is written and then re-raised unchanged, and with
-no ``DB_URL`` not a single line of the storage layer is imported.
+no ``DB_URL`` nothing is built and nothing is written — no run row, so no git,
+and no engine, connection or row.
+
+**What the log being off does not avoid is the storage layer's import.** The
+gate the wrappers ask, :func:`src.db.engine.is_enabled`, lives in a module that
+imports SQLAlchemy, so the first call of either wrapper loads it whether the log
+is on or off: 249 modules, ``sqlalchemy`` and ``src.db.*`` among them, measured
+2026-12-01 with ``DB_URL`` empty (#454 review round 3, which found this sentence
+saying the opposite). *Importing* this module loads none of it, which is all the
+deferral below buys. Moving the imports behind the gate would buy nothing in a
+real process: every entry point enters :func:`src.call_log_run.call_log_run`,
+whose enter imports the same engine before any call is made — 250 modules on
+the same measure — so the storage layer is already loaded when the first call
+reads the gate. It would buy something only for a process that calls a wrapper
+without entering the seam, which is a test or a bypass.
 """
 from __future__ import annotations
 
@@ -525,10 +539,15 @@ def llm_call_sync(
     **The body is** :func:`llm_call`'s **with the** ``await`` **taken out, and
     nothing else differs** — ``runnable.invoke`` for ``ainvoke``,
     :func:`~src.db.capture.recorder.record_call_sync` for ``record_call``.
-    Everything that function's docstring says holds here word for word: the
-    timer stops before the write, a failed call is written and then re-raised
-    unchanged, the four statuses are told apart the same way, and with no
-    ``DB_URL`` nothing of the storage layer is imported. So does the row: it is
+    Its properties are named here rather than claimed by reference, because a
+    claim of the form "everything that docstring says holds here" inherits
+    whatever is wrong with the source, and one such sentence did (#454 review
+    round 3). The timer stops before the write. A failed call is written and
+    then re-raised unchanged. The statuses are told apart by the same test,
+    ``isinstance(exc, TimeoutError)`` — which no timeout httpx or openai raises
+    passes, so ``TIMEOUT`` is unreachable on both paths until #383 is fixed.
+    With the log off nothing is built or written, though the storage layer is
+    still imported (module docstring). So does the row: it is
     built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
     fresh tally is a real ``seam_matched = 0`` before the socket counts into
     it, and the deadline and timeout columns are written as that function
