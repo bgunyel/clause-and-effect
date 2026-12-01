@@ -198,9 +198,10 @@ class MetadataHeader(Enum):
 class EnrichmentOutcome(Enum):
     """
     What a **stamping** sweep pass saw (#23). Null exactly when ``enriched_at``
-    is null — an invariant the repository must enforce at the only point rows
-    enter, and **does not yet**: ``statements.enrich_attempt`` stamps
-    ``enriched_at`` without it, and the sweep step adds the outcome.
+    is null — an invariant the repository enforces at the only point rows
+    enter: ``statements.enrich_attempt`` is the one statement that writes
+    ``enriched_at``, and it requires an outcome and writes it beside the stamp
+    (#436). The deferring statement writes neither.
 
     ``ABSENT`` is a 404 past the age bound; ``UNREACHABLE`` is a 5xx, a timeout
     or a transport failure past it. Never ``ABSENT`` for a row the sweep did not
@@ -543,7 +544,7 @@ class LlmAttempt(Base):
     # partial index is built on.
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # `EnrichmentOutcome.value` — never `sqlalchemy.Enum` (decision 12). Null
-    # exactly when `enriched_at` is null; not yet enforced (see the enum).
+    # exactly when `enriched_at` is null, kept by the statements (see the enum).
     enrichment_outcome: Mapped[str | None] = mapped_column(String)
     # How many passes looked at this row, stamping or deferring. In **no**
     # predicate: the record that a row was looked at N times, which cannot be

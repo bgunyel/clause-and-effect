@@ -820,3 +820,37 @@ def test_a_seam_whose_entry_raises_does_not_act_on_the_last_run(
 
     assert events == ["setup_logging"]
     assert not seam.entered()
+
+
+# --------------------------------------------------------------------------
+# The exit hook reaches the enrichment sweep (#436)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatch, flavour):
+    """
+    The hook, unreplaced: the async seam sweeps through ``AsyncCallLog`` and an
+    awaited sweep, the sync one through ``SyncCallLog``. One pass at exit,
+    because an exit is not where a backlog is cleared; the standalone command
+    is. That the hook runs on a normal exit only is the lifecycle tests' above.
+    """
+    from src.db import sweep
+
+    calls = []
+
+    async def sweep_async(log, *, passes):
+        calls.append((type(log).__name__, passes))
+
+    def sweep_sync(log, *, passes):
+        calls.append((type(log).__name__, passes))
+
+    monkeypatch.setattr(sweep, "sweep_async", sweep_async)
+    monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+
+    if flavour == "async":
+        asyncio.run(seam._sweep_async())
+    else:
+        seam._sweep_sync()
+
+    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1)]

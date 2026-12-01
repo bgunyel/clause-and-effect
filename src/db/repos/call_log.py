@@ -137,9 +137,10 @@ class AsyncCallLog:
 
     async def pending_enrichment(
         self, llm_server: str, *, limit: int
-    ) -> list[tuple[uuid.UUID, str]]:
+    ) -> list[tuple[uuid.UUID, str, bool]]:
         """
-        The sweep's working set. Returns an empty list on failure, like a write.
+        The sweep's working set: ``(attempt_id, generation_id, past_bound)``.
+        Returns an empty list on failure, like a write.
 
         An empty list is also the correct answer when there is nothing pending,
         and the two are not distinguished — a sweep that cannot reach the
@@ -158,32 +159,38 @@ class AsyncCallLog:
             )
             return []
 
-    async def enrich_attempts(self, updates: list[dict[str, Any]]) -> int:
+    async def enrich_attempts(self, writes: Sequence[statements.EnrichmentWrite]) -> int:
         """
-        Write a sweep's findings **in one transaction**, and return how many.
+        Write one sweep pass **in one transaction**, and return how many writes
+        landed: all of them, or 0.
 
-        The one place a transaction earns its extra round trips: this is the
-        only multi-row write in the log, and a sweep that half-lands leaves rows
-        stamped ``enriched_at`` whose findings were rolled back — which trap 4
-        makes permanent, since a stamped row is never swept again.
+        The one place a transaction earns its extra round trips, and the one
+        place the repositories leave ``AUTOCOMMIT`` (#23): this is the only
+        multi-row write in the log, and a pass that half-lands leaves rows
+        stamped ``enriched_at`` whose siblings' findings were rolled back —
+        which trap 4 makes permanent, since a stamped row is never swept again.
 
-        Each mapping is the keyword set of
-        :func:`~src.db.repos.statements.enrich_attempt`.
+        Each write is a stamp or a deferral
+        (:func:`~src.db.repos.statements.enrichment_write`), **built inside the
+        transaction**, so a write the builder refuses rolls back the pass and
+        is counted, for :meth:`_write`'s reason. The count is of writes
+        executed, not rows changed: a write to a row another sweep stamped
+        first matches nothing, on purpose (``statements._unstamped``).
         """
-        if not engine_module.is_enabled() or not updates:
+        if not engine_module.is_enabled() or not writes:
             return 0
         try:
             async with engine_module.get_async_engine().begin() as conn:
-                for fields in updates:
-                    await conn.execute(statements.enrich_attempt(**fields))
+                for write in writes:
+                    await conn.execute(statements.enrichment_write(write))
         except Exception as exc:
             LEDGER.record_failed(
                 exc, what="enrichment sweep", where=engine_module.safe_target()
             )
             return 0
-        for _ in updates:
+        for _ in writes:
             LEDGER.record_written()
-        return len(updates)
+        return len(writes)
 
     # --- the descriptive acceptance reads (#429) ---------------------------
     # Each is a statement builder and a shaping function from `reads`, joined
@@ -412,7 +419,7 @@ class SyncCallLog:
 
     def pending_enrichment(
         self, llm_server: str, *, limit: int
-    ) -> list[tuple[uuid.UUID, str]]:
+    ) -> list[tuple[uuid.UUID, str, bool]]:
         if not engine_module.is_enabled():
             return []
         try:
@@ -425,21 +432,22 @@ class SyncCallLog:
             )
             return []
 
-    def enrich_attempts(self, updates: list[dict[str, Any]]) -> int:
-        if not engine_module.is_enabled() or not updates:
+    def enrich_attempts(self, writes: Sequence[statements.EnrichmentWrite]) -> int:
+        """See :meth:`AsyncCallLog.enrich_attempts`: one transaction, all or 0."""
+        if not engine_module.is_enabled() or not writes:
             return 0
         try:
             with engine_module.get_sync_engine().begin() as conn:
-                for fields in updates:
-                    conn.execute(statements.enrich_attempt(**fields))
+                for write in writes:
+                    conn.execute(statements.enrichment_write(write))
         except Exception as exc:
             LEDGER.record_failed(
                 exc, what="enrichment sweep", where=engine_module.safe_target()
             )
             return 0
-        for _ in updates:
+        for _ in writes:
             LEDGER.record_written()
-        return len(updates)
+        return len(writes)
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
 

@@ -26,7 +26,11 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   through from other loggers is the paragraph's first point, not this one.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
-  sweep hook, a no-op until the enrichment sweep (#436) fills it. The counters
+  enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
+  working set, so any process's pending rows and not only this run's. After
+  ``finish_run`` and not before, so a Ctrl-C during the sweep still leaves a
+  finished run; its fetches pass through the socket, so the report's *passed
+  through* counts them and the stamped ``seam_unmatched`` does not. The counters
   are null when the patch never went on — opted out, or the install failed —
   because then nobody counted, and a 0 would say somebody had.
 - **``finally``.** The ledger's line and the seam counters' line — requests
@@ -325,11 +329,23 @@ def _report_and_dispose_sync() -> None:
 
 
 async def _sweep_async() -> None:
-    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+    """
+    The exit sweep (#436): ``EXIT_PASSES`` passes of :mod:`src.db.sweep`
+    through the judge path's repository. Imported here, so importing the seam
+    loads neither ``httpx`` nor SQLAlchemy.
+    """
+    from src.db import sweep
+    from src.db.repos import AsyncCallLog
+
+    await sweep.sweep_async(AsyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 def _sweep_sync() -> None:
-    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+    """The exit sweep, through the product path's repository. See :func:`_sweep_async`."""
+    from src.db import sweep
+    from src.db.repos import SyncCallLog
+
+    sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 @asynccontextmanager
