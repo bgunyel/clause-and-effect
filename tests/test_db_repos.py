@@ -672,9 +672,10 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert resolve(enabled_log.enrich_attempts(
         [statements.EnrichmentWrite(ATTEMPT_ID, None)]
     )) == statements.EnrichmentLanded(0)
-    # Seven, not six: a sweep pass whose transaction fails is tried once more
-    # before it is given up, and both attempts are counted.
-    assert LEDGER.failed == 7
+    # Six, one each: a sweep pass whose transaction fails is tried once more
+    # before it is given up, and only the retry's failure is counted — the
+    # first is logged, since whether anything was lost is the retry's to say.
+    assert LEDGER.failed == 6
 
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
@@ -846,7 +847,10 @@ def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
     lost, and trap 4 makes a stamp permanent. So a failure at the second write
     rolls back the first. The pass is then tried once more, each write in a
     savepoint, and here the failure does not recur: the whole pass commits,
-    nothing set aside, and both attempts are in the ledger.
+    nothing set aside. **Nothing was lost, so the ledger counts no failure**
+    (#436's review round 3, C9): the first transaction's failure is a warning.
+    Counted, a pass the retry committed whole read *failed* in the exit report
+    and failed the standalone command.
     """
     calls = transaction(enabled_log, monkeypatch, fail_at={2})
 
@@ -860,8 +864,20 @@ def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
         "savepoint", STAMP, "release",
         "commit",
     ]
-    assert LEDGER.written == 3
-    assert LEDGER.failures == {"OSError": 1}
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (3, 3, 0)
+
+
+def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
+    """Not counted, and not silent either."""
+    transaction(enabled_log, monkeypatch, fail_at={2})
+
+    with caplog.at_level(logging.WARNING, logger="src.db.repos.call_log"):
+        resolve(enabled_log.enrich_attempts(PASS))
+
+    assert caplog.messages == [
+        "Enrichment sweep: a pass's transaction failed (OSError: server closed the "
+        "connection unexpectedly); trying it once more, a savepoint per write."
+    ]
 
 
 def test_a_row_whose_write_the_database_refuses_is_set_aside_as_a_deferral(
@@ -889,8 +905,11 @@ def test_a_row_whose_write_the_database_refuses_is_set_aside_as_a_deferral(
         "savepoint", STAMP, "release",
         "commit",
     ]
-    assert LEDGER.written == 3
-    assert LEDGER.failures == {"OSError": 2}
+    # The set-aside row is two statements, its refused stamp and the deferral
+    # that replaced it, so ``written + failed == attempted`` holds: the
+    # refusal is counted once, after the pass committed.
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (4, 3, 1)
+    assert LEDGER.failures == {"OSError": 1}
 
 
 @pytest.mark.parametrize(
@@ -913,7 +932,9 @@ def test_a_refused_deferral_is_the_database_and_loses_the_pass(
 
     assert calls[-1] == "rollback"
     assert "commit" not in calls
-    assert LEDGER.written == 0
+    # One failure, the lost pass: a set-aside refusal is counted only once its
+    # pass commits, and the first transaction's failure is not counted at all.
+    assert (LEDGER.written, LEDGER.failed) == (0, 1)
 
 
 def test_a_malformed_write_costs_its_row_and_not_the_pass(enabled_log, monkeypatch):
@@ -937,7 +958,7 @@ def test_a_malformed_write_costs_its_row_and_not_the_pass(enabled_log, monkeypat
         "savepoint", DEFER, "release",
         "commit",
     ]
-    assert LEDGER.failures == {"ValueError": 2}
+    assert LEDGER.failures == {"ValueError": 1}
 
 
 # --------------------------------------------------------------------------

@@ -310,7 +310,86 @@ def test_an_outage_stamps_nothing_and_ends_the_pass_at_the_second_failure(flavou
     assert endpoint.asked == ["gen-0", "gen-1"]
     assert log.written == [[EnrichmentWrite(OLD_404, None), EnrichmentWrite(OLD_FOUND, None)]]
     assert (report.unreachable, report.deferred) == (0, 2)
-    assert report.stopped == f"the generation endpoint failed twice in a row ({detail}; {detail})"
+    assert report.stopped == (
+        "the generation endpoint failed twice in a row, with nothing answered in the "
+        f"pass to tell its fault from the rows' ({detail}; {detail})"
+    )
+
+
+def test_an_outage_after_answered_rows_is_told_by_the_control_and_stamps_nothing(flavour):
+    """
+    The endpoint answered the first row and then failed everything: the two
+    failures in a row get a control fetch of the answered id, which fails too,
+    so the fault is the endpoint's — both rows deferred, the pass over.
+    """
+    endpoint = Endpoint({
+        "gen-ok": [(200, RECORD), (503, b"")], "gen-1": (502, b""), "gen-2": (502, b""),
+        "gen-3": (200, RECORD),
+    })
+    rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", True),
+            (ROW_4, "gen-3", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-1", "gen-2", "gen-ok"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, None), (YOUNG_404, None),
+    ]
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of an id it had answered "
+        "(502; 502; then 503)"
+    )
+
+
+def test_two_failures_in_a_row_the_control_answers_are_both_the_rows_own(flavour):
+    """
+    F8 (#436's review round 3): before, the second failure ended the pass
+    unjudged, so two rows failing for good side by side were deferred together
+    for ever. Now the answered id is asked again; it answers, so both failures
+    were their rows' own, the past-bound one is stamped, and the pass goes on.
+    """
+    endpoint = Endpoint({
+        "gen-ok": (404, {}), "gen-1": (400, {}), "gen-2": (502, b""), "gen-3": (200, RECORD),
+    })
+    rows = [(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", False),
+            (ROW_4, "gen-3", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == ["gen-ok", "gen-1", "gen-2", "gen-ok", "gen-3"]
+    assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
+        (OLD_FOUND, None), (OLD_404, EnrichmentOutcome.UNREACHABLE), (YOUNG_404, None),
+        (ROW_4, EnrichmentOutcome.FOUND),
+    ]
+    assert report.stopped is None
+
+
+@pytest.mark.parametrize(
+    "rows, asked",
+    [
+        ([(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True), (YOUNG_404, "gen-2", True)],
+         ["gen-ok", "gen-1", "gen-2", "gen-ok"]),
+        ([(OLD_FOUND, "gen-ok", False), (OLD_404, "gen-1", True)],
+         ["gen-ok", "gen-1", "gen-ok"]),
+    ],
+    ids=["after-two-failures", "at-the-end-of-the-pass"],
+)
+def test_a_refused_control_is_named_a_refusal_not_an_outage(flavour, rows, asked):
+    """
+    Round 3, R2-2: a control the endpoint refused was reported as *failed twice
+    in a row*, a rate limit named as an outage. It is the refusal's wording,
+    as when a row is refused, and the failures it would have judged are
+    deferred.
+    """
+    endpoint = Endpoint({
+        "gen-ok": [(200, RECORD), (429, {})], "gen-1": (502, b""), "gen-2": (502, b""),
+    })
+
+    log, report = run_sweep(flavour, [rows], endpoint)
+
+    assert endpoint.asked == asked
+    assert all(w.outcome is None for w in log.written[0][1:])
+    assert report.stopped == "the generation endpoint refused the sweep (429)"
 
 
 def test_a_failure_no_row_followed_is_judged_by_one_control_fetch(flavour):
@@ -345,7 +424,10 @@ def test_a_control_fetch_that_fails_is_the_endpoint_and_ends_the_sweep(flavour):
     assert [(w.attempt_id, w.outcome) for w in log.written[0]] == [
         (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, None),
     ]
-    assert report.stopped == "the generation endpoint failed twice in a row (502; 503)"
+    assert report.stopped == (
+        "the generation endpoint failed a control fetch of an id it had answered "
+        "(502; then 503)"
+    )
 
 
 @pytest.mark.parametrize(
@@ -387,8 +469,8 @@ def test_a_failure_judged_the_rows_is_said(flavour, caplog):
         run_sweep(flavour, [rows], endpoint)
 
     assert caplog.messages == [
-        "Enrichment sweep: gen-bad failed (403) while the endpoint answered the next "
-        "fetch; stamped UNREACHABLE."
+        "Enrichment sweep: gen-bad failed (403) while the endpoint answered a fetch "
+        "after it; stamped UNREACHABLE."
     ]
 
 
@@ -717,12 +799,12 @@ def test_a_row_the_database_refuses_holds_up_no_other_row():
     assert [r.set_aside for r in reports] == [1] * 5
 
 
-def test_two_rows_failing_side_by_side_hold_up_the_rest_for_one_sweep():
+def test_two_rows_failing_side_by_side_with_nothing_answered_wait_one_sweep():
     """
-    Two failures in a row read as the endpoint failing, so the pass ends on
-    them — the cost of the control (module docstring). The order is what
-    bounds it: they were looked at, so the next sweep asks every never-looked
-    row first.
+    Two failures with no answered id in the pass cannot be told from an
+    outage, so the pass ends on them unjudged. The order is what bounds it:
+    they were looked at, so the next sweep asks every never-looked row first,
+    and then has an answered id to judge them by.
     """
     rows = [(OLD_404, "gen-bad-1", False), (OLD_FOUND, "gen-bad-2", False),
             (YOUNG_404, "gen-a", False), (ROW_4, "gen-b", False)]
@@ -733,17 +815,69 @@ def test_two_rows_failing_side_by_side_hold_up_the_rest_for_one_sweep():
     store = ClockedStore(rows)
 
     first = store.sweep(endpoint)
-    assert first.stopped == "the generation endpoint failed twice in a row (400; 400)"
+    assert first.stopped == (
+        "the generation endpoint failed twice in a row, with nothing answered in the "
+        "pass to tell its fault from the rows' (400; 400)"
+    )
     assert store.outcomes()[YOUNG_404] is None
 
-    store.sweep(endpoint)
+    second = store.sweep(endpoint)
     assert endpoint.asked == [
         "gen-bad-1", "gen-bad-2",
-        "gen-a", "gen-b", "gen-bad-1", "gen-bad-2",
+        "gen-a", "gen-b", "gen-bad-1", "gen-bad-2", "gen-b",
     ]
     assert (store.outcomes()[YOUNG_404], store.outcomes()[ROW_4]) == (
         EnrichmentOutcome.FOUND, EnrichmentOutcome.FOUND,
     )
+    assert second.stopped is None
+
+
+@pytest.mark.parametrize("failure", ["400", "502", "timeout", "a-list"])
+def test_two_past_bound_rows_failing_for_good_side_by_side_are_stamped(failure):
+    """
+    F8 as the review measured it: two past-bound rows failing at every look,
+    two records behind them, one pass a sweep. Before round 3: six sweeps, six
+    looks each, never stamped, every pass ended on them. Now the first sweep
+    ends on them unjudged and the second, with the records answered first,
+    stamps both; a third has nothing left to ask.
+    """
+    answer, _ = FAILURES[failure]
+    rows = [(OLD_404, "gen-bad-1", True), (OLD_FOUND, "gen-bad-2", True),
+            (YOUNG_404, "gen-a", False), (ROW_4, "gen-b", False)]
+    endpoint = Endpoint({
+        "gen-bad-1": answer, "gen-bad-2": answer, "gen-a": (200, RECORD), "gen-b": (200, RECORD),
+    })
+    store = ClockedStore(rows)
+
+    reports = [store.sweep(endpoint, passes=1) for _ in range(3)]
+
+    assert store.outcomes() == {
+        OLD_404: EnrichmentOutcome.UNREACHABLE,
+        OLD_FOUND: EnrichmentOutcome.UNREACHABLE,
+        YOUNG_404: EnrichmentOutcome.FOUND,
+        ROW_4: EnrichmentOutcome.FOUND,
+    }
+    assert [r.fetched for r in reports] == [2, 5, 0]
+    assert reports[1].stopped is None
+
+
+def test_a_block_of_failing_rows_is_judged_in_one_pass():
+    """
+    The realistic shape of F8: a block of past-bound rows failing for good —
+    every row written under a since-rotated key — behind one row the endpoint
+    answers. Each pair costs a control fetch, and the whole block is stamped
+    in the one pass an exit runs.
+    """
+    block = [(uuid.UUID(int=i), f"gen-bad-{i}", True) for i in range(6)]
+    rows = [(OLD_FOUND, "gen-ok", False)] + block
+    endpoint = Endpoint({"gen-ok": (404, {}), **{g: (403, {}) for _, g, _ in block}})
+    store = ClockedStore(rows)
+
+    report = store.sweep(endpoint, passes=1)
+
+    assert [store.outcomes()[a] for a, _, _ in block] == [EnrichmentOutcome.UNREACHABLE] * 6
+    assert endpoint.asked.count("gen-ok") == 4
+    assert (report.fetched, report.unreachable, report.stopped) == (10, 6, None)
 
 
 # --------------------------------------------------------------------------
@@ -822,13 +956,15 @@ def command(monkeypatch):
     from src.scripts import enrichment_sweep
 
     calls = []
-    state = {"stopped": None, "log_failed": False}
+    state = {"stopped": None, "log_failed": False, "set_aside": 0}
 
     def sweep_sync(log, *, passes):
         calls.append((type(log).__name__, passes))
         if state["log_failed"]:
             LEDGER.record_failed(OSError("could not connect"), what="t", where="t")
-        return sweep.SweepReport(stopped=state["stopped"])
+        for _ in range(state["set_aside"]):
+            LEDGER.record_failed(ValueError("JSONB refused it"), what="t", where="t")
+        return sweep.SweepReport(stopped=state["stopped"], set_aside=state["set_aside"])
 
     monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
     LEDGER.reset()
@@ -871,6 +1007,30 @@ def test_a_sweep_the_call_log_failed_under_exits_1(command, caplog):
         assert module.main([]) == 1
 
     assert "the call log counted 1 failure(s) during the sweep" in caplog.text
+    assert "that it does not account for" in caplog.text
+
+
+def test_a_set_aside_row_does_not_fail_the_command(command):
+    """
+    Round 3, C9: a set-aside row is refused again on every run, so counting it
+    made the exit code 1 on every run, one an operator learns to ignore. Its
+    ledger failure is the sweep's own report's, and is subtracted.
+    """
+    module, _, state = command
+    state["set_aside"] = 2
+
+    assert module.main([]) == 0
+
+
+def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, caplog):
+    module, _, state = command
+    state["set_aside"] = 2
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main([]) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
 
 
 def test_a_failure_before_the_sweep_is_not_the_sweeps(command):

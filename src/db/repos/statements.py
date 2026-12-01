@@ -415,8 +415,10 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     about that generation, a timeout, a record the database refuses — came
     first in every pass and ended every pass, for good: a head-of-line block,
     one row stopping the sweep. Now every write a pass lands, a deferral
-    included, moves the row behind every row looked at before it, so one row's
-    condition costs one fetch per sweep and never anyone else's turn. A row
+    included, moves the row behind every row looked at before it, so a row's
+    own condition is met after the rows that were waiting longer, and holds
+    them up for one sweep at most — the first, when the row has not been
+    looked at yet; ``src.db.sweep`` says what still ends a pass. A row
     whose own write the database refuses lands a deferral in its place
     (``enrich_attempts`` sets it aside), so the order reaches that row too.
     ``NULLS FIRST`` is spelled, because Postgres sorts nulls last ascending and

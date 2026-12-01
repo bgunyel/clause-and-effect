@@ -206,8 +206,8 @@ class EnrichmentOutcome(Enum):
     ``ABSENT`` is a 404 past the age bound. ``UNREACHABLE`` is a failure past
     it — a status other than 200, 404, 401, 402 and 429, a 200 that is not a
     record, a timeout or a transport failure — that was the row's and not the
-    endpoint's: the endpoint answered the fetch after it (``src.db.sweep``,
-    #436's review round 2). Never ``ABSENT`` for a row the sweep did not reach
+    endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
+    #436's review rounds 2 and 3). Never ``ABSENT`` for a row the sweep did not reach
     — that would assert the endpoint answered when it did not.
     """
 

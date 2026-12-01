@@ -16,18 +16,33 @@ only (#463), and stamps stay correct either way.
 does, and the seam's own exit hook then runs one more pass after this one.
 That pass is the same sweep and is not suppressed: after a run that emptied
 the working set it reads an empty set and fetches nothing, and after one that
-hit ``--passes`` it is one pass more of the same work.
+hit ``--passes`` it is one pass more of the same work. After one that
+**stopped** — a refusal, an endpoint that failed its control, a pass that did
+not land — it most likely starts straight back into the same condition, on
+rows the floor has not held back, and stops the same way: after one refused
+fetch, or at most three failed ones, at a timeout each, writing nothing wrongly,
+since a stop defers and never stamps. Its line is the exit's last sweep line,
+so read the command's own line above it for why the command stopped.
 
 Exit code 0 when the sweep ran to the end of its working set or its passes,
 1 when the call log is not connected, when the sweep stopped early — no key, an
-endpoint that refused or failed twice in a row, or a pass that rolled back —
-which the last log line names, or when the call log counted a failure during
-the sweep. That last is the one a report cannot show: the repository answers a
-working set it could not read with ``[]``, the same answer as *nothing
-pending*, so a sweep over an unreadable log ends with nothing stopped. The
-ledger counted it, and the seam's exit report prints the ledger's line (#436's
-review round 2, F6). A row whose write the database refused and was set aside
-is such a failure too.
+endpoint that refused or failed its control, or a pass that did not land —
+which the sweep's line names, or when the call log counted a failure during
+the sweep that the sweep does not account for. That last is the one a report
+cannot show: the repository answers a working set it could not read with
+``[]``, the same answer as *nothing pending*, so a sweep over an unreadable log
+ends with nothing stopped. The ledger counted it, and the seam's exit report
+prints the ledger's line (#436's review round 2, F6).
+
+**A set-aside row does not fail the command** (review round 3, C9). The
+ledger counts its refused write, as it must count every write that did not
+land, and the sweep reports it — a warning naming the row, and *N set aside*
+on its line — so those failures are accounted for and subtracted. The trade,
+taken knowingly: such a row is refused again on every run (design §*Known
+gaps*), so counting it would make the exit code 1 on every run for as long as
+it exists, an exit code an operator learns to ignore, and then a real failure
+reads the same. The cost is that a **new** set-aside row exits 0 too; it is
+named on that run's line and in its warning, and nowhere in the exit code.
 """
 from __future__ import annotations
 
@@ -65,10 +80,11 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
 
     failed_before = LEDGER.failed
     report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
-    if LEDGER.failed > failed_before:
+    unaccounted = LEDGER.failed - failed_before - report.set_aside
+    if unaccounted > 0:
         logger.warning(
-            "Enrichment sweep: the call log counted %d failure(s) during the sweep; "
-            "see its line in the exit report.", LEDGER.failed - failed_before,
+            "Enrichment sweep: the call log counted %d failure(s) during the sweep "
+            "that it does not account for; see its line in the exit report.", unaccounted,
         )
         return 1
     return 0 if report.stopped is None else 1

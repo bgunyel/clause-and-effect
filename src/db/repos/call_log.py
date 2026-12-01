@@ -102,17 +102,42 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 def _sweep_failed(exc: Exception) -> None:
-    """One refusal during a sweep pass, counted and, first of its kind, said."""
+    """A write of a sweep pass that did not land, counted and, first of its kind, said."""
     LEDGER.record_failed(exc, what="enrichment sweep", where=engine_module.safe_target())
 
 
+def _first_try_failed(exc: Exception) -> None:
+    """
+    A pass's first transaction failed and is about to be tried again. Said,
+    and **not counted**: the ledger counts writes that did not land, and
+    whether these did is the retry's to settle (#436's review round 3, C9).
+    Counted here, a pass the retry committed whole read *failed* in the exit
+    report and failed the standalone command, with nothing lost.
+    """
+    from src.db.engine import redact
+
+    logger.warning(
+        "Enrichment sweep: a pass's transaction failed (%s: %s); trying it once more, "
+        "a savepoint per write.", type(exc).__name__, redact(exc),
+    )
+
+
 def _landed(
-    writes: Sequence[statements.EnrichmentWrite], set_aside: Collection[uuid.UUID] = ()
+    writes: Sequence[statements.EnrichmentWrite],
+    refused: Mapping[uuid.UUID, Exception] | None = None,
 ) -> statements.EnrichmentLanded:
-    """A committed pass: every write counted written, a set-aside one as its deferral."""
+    """
+    A committed pass, counted only now that it committed: each write that
+    landed as written, and each set-aside row as the refused write it was —
+    a failure — and the deferral that replaced it — written. Two statements,
+    so two in ``attempted``, and ``written + failed == attempted`` holds.
+    """
+    refused = refused or {}
+    for exc in refused.values():
+        _sweep_failed(exc)
     for _ in writes:
         LEDGER.record_written()
-    return statements.EnrichmentLanded(len(writes), frozenset(set_aside))
+    return statements.EnrichmentLanded(len(writes), frozenset(refused))
 
 
 class AsyncCallLog:
@@ -207,7 +232,11 @@ class AsyncCallLog:
         database refuses even that, the fault is not the row's — a dropped
         connection, a database down — and the pass is lost: ``written`` 0, which
         the sweep reads as *stop*. The savepoints cost two round trips a write,
-        paid only after a failure. Each refusal is counted in the ledger.
+        paid only after a failure. A set-aside row's refusal is counted in the
+        ledger once its pass has committed, and a retry that loses the pass is
+        one failure; the first transaction's failure is logged and not
+        counted, because the retry decides whether anything was lost (#436's
+        review round 3, C9).
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
@@ -216,11 +245,11 @@ class AsyncCallLog:
                 for write in writes:
                     await conn.execute(statements.enrichment_write(write))
         except Exception as exc:
-            _sweep_failed(exc)
+            _first_try_failed(exc)
         else:
             return _landed(writes)
 
-        set_aside: set[uuid.UUID] = set()
+        refused: dict[uuid.UUID, Exception] = {}
         try:
             async with engine_module.get_async_engine().begin() as conn:
                 for write in writes:
@@ -230,14 +259,13 @@ class AsyncCallLog:
                     except Exception as exc:
                         if write.outcome is None:
                             raise
-                        _sweep_failed(exc)
                         async with conn.begin_nested():
                             await conn.execute(statements.defer_enrichment(write.attempt_id))
-                        set_aside.add(write.attempt_id)
+                        refused[write.attempt_id] = exc
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
-        return _landed(writes, set_aside)
+        return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429) ---------------------------
     # Each is a statement builder and a shaping function from `reads`, joined
@@ -493,11 +521,11 @@ class SyncCallLog:
                 for write in writes:
                     conn.execute(statements.enrichment_write(write))
         except Exception as exc:
-            _sweep_failed(exc)
+            _first_try_failed(exc)
         else:
             return _landed(writes)
 
-        set_aside: set[uuid.UUID] = set()
+        refused: dict[uuid.UUID, Exception] = {}
         try:
             with engine_module.get_sync_engine().begin() as conn:
                 for write in writes:
@@ -507,14 +535,13 @@ class SyncCallLog:
                     except Exception as exc:
                         if write.outcome is None:
                             raise
-                        _sweep_failed(exc)
                         with conn.begin_nested():
                             conn.execute(statements.defer_enrichment(write.attempt_id))
-                        set_aside.add(write.attempt_id)
+                        refused[write.attempt_id] = exc
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
-        return _landed(writes, set_aside)
+        return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
 

@@ -1800,7 +1800,7 @@ no-op. What each answer becomes:
 | 200, a record | `FOUND` | `FOUND` | goes on |
 | 404 | deferred | `ABSENT` | goes on |
 | refused — 401, 402, 429 | deferred | deferred | **ends** |
-| failed — any other status (a 5xx, a 400, a 403), a 200 that is not a record, or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered the next fetch, else deferred | goes on; **ends** at a second failure in a row |
+| failed — any other status (a 5xx, a 400, a 403), a 200 that is not a record, or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
 
 - **`FOUND`**, at any age, writes `routing_chain` (`provider_responses[]`
   verbatim), `latency` and `generation_record` (the whole body). A promoted
@@ -1826,10 +1826,18 @@ no-op. What each answer becomes:
 - **A failure is judged by the fetch after it**, because one fetch cannot say
   whether it is the row's or the endpoint's. Answered — a record or a 404 —
   the failure was the row's, and past the bound it is stamped `UNREACHABLE`.
-  A second failure in a row says it is the endpoint's: both rows are deferred
-  and the pass ends, so an exit during an outage waits out two timeouts and
-  not a hundred. A failure with no row after it gets one control fetch, of the
-  id the pass last saw answered, only when it is past the bound. Before round
+  After a second failure in a row the pass asks again for the id it last saw
+  answered: answered, both failures were their rows' own; failed, the fault
+  is the endpoint's, both rows are deferred and the pass ends, so an exit
+  during an outage waits out three timeouts at most and not a hundred. With
+  no answered id yet in the pass, two failures end it unjudged, and the order
+  puts them behind every never-looked row for the next. A failure with no row
+  after it gets one control fetch too, only when it is past the bound. Until
+  review round 3 (F8) the second failure ended the pass with no control, so
+  two rows failing for good side by side — or a block of them, as a rotated
+  key would leave — kept one look time, stayed adjacent in every later order,
+  and were never stamped: measured live by the review, six sweeps, both rows
+  49 h old, six looks each, no outcome. Before round
   2 a 5xx past the bound was stamped on sight and the pass went on, so one
   outage stamped every past-bound row of a pass `UNREACHABLE` — five of five,
   as the review measured it — and *no answer* ended the pass but stamped its
@@ -1842,7 +1850,8 @@ no-op. What each answer becomes:
   give-up bound (next paragraph). It is bounded to rows already 24 h old and
   failing at the very fetch that looks at them. The other side of it: a
   failure alone in its pass is never stamped, and is asked again once a
-  sweep, behind every other row. A *200 that is not a record* is a failure
+  sweep, behind every other row, until a pass that also holds an answered row
+  judges it. A *200 that is not a record* is a failure
   like the rest; until round 2 it had its own row and was deferred for ever.
 
 **One transaction per pass, all or nothing** — the one place the repositories
@@ -1889,10 +1898,12 @@ default — can fetch the same pending rows. A pass writes its looks in one
 transaction *after* all of its fetches, so a second process that selects while
 the first is still fetching sees the same rows; the review measured it, three
 rows fetched by both of two overlapping sweeps (#436's review round 2, F3; this
-paragraph said the floor closed it until then). What stays correct is the
-stamps: `enrich_attempt` and `defer_enrichment` match only an unstamped row,
-so the second stamp of a row is a no-op and the row keeps the first pass's
-outcome. What is spent is a duplicate fetch, and a deferral counted twice in
+paragraph said the floor closed it until then). What stays **consistent** is
+the stamps: `enrich_attempt` and `defer_enrichment` match only an unstamped
+row, so the second stamp of a row is a no-op and the row keeps the first
+committed pass's outcome. Consistent, not necessarily right: the first commit
+wins whatever it says, so a transient `UNREACHABLE` from one sweep beats a
+`FOUND` an overlapping sweep fetched (review round 3; #463). What is spent is a duplicate fetch, and a deferral counted twice in
 `enrich_attempts` — two looks that both happened. Claiming rows at selection
 is not built. `FOR UPDATE SKIP LOCKED` would hold a transaction open across up
 to a hundred HTTP fetches, so it was rejected. Writing the look before the fetch
@@ -2385,7 +2396,8 @@ match, and no number was spent.
   predicate. It does not show what the planner picks once the table holds rows
   and statistics. Nor does it bound the `Sort`: the index is keyed on
   `llm_server` alone, so every pending row for that server is read and sorted
-  on `started_at` before the `LIMIT` applies, and a backlog makes each sweep
+  — on `last_enrich_attempt_at NULLS FIRST, started_at` since #436's review
+  round 2 — before the `LIMIT` applies, and a backlog makes each sweep
   pass cost its size. That wants re-reading once the socket has written a
   working set. The sweep (#436) was built without changing it: re-read on a
   throwaway Postgres 17 at the sweep's query, the plan is the same shape, and
@@ -2416,7 +2428,11 @@ match, and no number was spent.
 - **A row whose write the database refuses is never enriched.** It no longer
   blocks the sweep — the write is set aside as a deferral (§*The enrichment
   sweep*) — but nothing about the row changes, so it is fetched once a sweep,
-  refused once a sweep, and never stamped. The one known shape is a record
+  refused once a sweep, and never stamped. Its refusal is a ledger failure on
+  every run, by the rule that every write that did not land is counted, and
+  the standalone command subtracts it from the failures that fail its exit
+  code, because a code that is 1 on every run is one an operator learns to
+  ignore (review round 3, C9). The one known shape is a record
   holding a `\u0000`, which JSONB refuses; none has been seen live. The
   set-aside path was run once on a throwaway Postgres 17 (footer), not on the
   live instance.
@@ -2554,7 +2570,12 @@ floor. A pass holding a record with a `\u0000` committed its other two writes
 and set that row aside as a deferral, on psycopg and on asyncpg alike. A sweep
 whose oldest row drew a 400 at every look found the three rows behind it in
 one pass. `EXPLAIN` still read the partial index, now sorted on
-`last_enrich_attempt_at NULLS FIRST, started_at`. The record's contents and the
+`last_enrich_attempt_at NULLS FIRST, started_at`. Review round 3 changed the
+control and the ledger's count of a retried pass: 23 more mutations, each
+caught. On a throwaway Postgres 17.4, two past-bound rows failing side by side
+at every look, 400 and 502 alike, were stamped `UNREACHABLE` in the second of
+six sweeps, and a pass whose first transaction raised and whose retry
+committed left the ledger at 3 written and 0 failed. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*).
 
