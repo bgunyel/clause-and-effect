@@ -892,8 +892,13 @@ def test_importing_a_judge_stage_does_not_load_torch():
     probe = (
         "import sys\n"
         "import src.eval.sufficiency.stage_a\n"
+        "import src.eval.sufficiency.stage_a1\n"
+        "import src.eval.sufficiency.stage_a2\n"
+        "import src.eval.sufficiency.stage_a_twocall\n"
         "import src.eval.sufficiency.stage_b\n"
         "import src.eval.sufficiency.stage_c\n"
+        # The driver, which since #435 imports `with_case` beside the stages.
+        "import src.eval.sufficiency.judge\n"
         # The socket patch (#432) is imported by the entry-point seam (#433) on
         # every enabled run; its storage imports are deferred into the
         # functions that write.

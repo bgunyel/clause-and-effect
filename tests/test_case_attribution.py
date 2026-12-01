@@ -544,6 +544,11 @@ _STAGE = (
      "async def main():\n"
      "    await tc('q', 'a', {})\n",
      [("scripts/probe.py:3", False)]),
+    ("from src.eval.sufficiency.stage_x import tag_claims\n"
+     "from src.db.capture.context import with_case as wc\n"
+     "async def main():\n"
+     "    await wc('c', tag_claims('q', 'a', {}))\n",
+     [("scripts/probe.py:4", True)]),
     ("from src.eval.sufficiency import stage_x\n"
      "from src.db.capture import context\n"
      "async def main():\n"

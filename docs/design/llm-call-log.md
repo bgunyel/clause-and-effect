@@ -405,8 +405,8 @@ exactly *a case was judged without being named*. The first such call of a
 stage logs a WARNING; the rest are counted in `UNATTRIBUTED`, a register beside
 the contextvar, and the entry-point seam prints its line at exit. It is not a
 widened `WriteLedger`: the ledger says whether the rows landed, this says
-whether they say what they claim. Keying on stage collapses sites — six call
-`tag_claims` — which is accepted, because the static test names the site.
+whether they say what they claim. Keying on stage collapses sites — seven in
+scope call `tag_claims` — which is accepted, because the static test names the site.
 
 ### One wrapper, at every call site
 
@@ -861,7 +861,7 @@ are recorded, from two different sources, because neither layer can see the
 other's.
 
 **The outer deadline is declared, because the wrapper cannot see it.**
-`probe_a2_panel.run_cell` puts `wait_for` around `tag_claims`, two frames above
+`probe_a2_panel.run_cell` puts `wait_for` around `tag_claims`, frames above
 `llm_call()`, and asyncio offers no public way to read a task's enclosing
 timeout. So the caller that imposes the deadline declares it, through a context
 manager beside `call_context` in `src/db/capture/context.py`,

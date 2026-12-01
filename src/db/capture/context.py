@@ -50,12 +50,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _T = TypeVar("_T")
 
-# The namespace of a case id that is not a golden case (#21): a probe's
-# hand-written input is `synthetic:<name>`. Golden ids mint as
-# `gdpr_art{n}_case{i}` (`src/eval/dataset.py`), so a column holding both stays
-# self-describing, and "resolves in the golden set" is a property of the string.
-SYNTHETIC_PREFIX = "synthetic:"
-
 
 class CallTally:
     """
@@ -223,8 +217,9 @@ async def with_case(case_id: str, coro: Awaitable[_T]) -> _T:
     a single clause.
 
     A golden case is named by its ``case_id``; an input that is not one is
-    named ``synthetic:<name>`` (:data:`SYNTHETIC_PREFIX`), so whether an id
-    resolves in the golden set is decidable from the string.
+    named ``synthetic:<name>`` (#21). Golden ids mint as ``gdpr_art{n}_case{i}``
+    (``src/eval/dataset.py``), so whether an id resolves in the golden set is
+    decidable from the string.
     """
     with case_context(case_id):
         return await coro
@@ -251,7 +246,7 @@ class UnattributedCases:
     **First of a stage is the caller's to warn about; the rest are counted.**
     :meth:`record` says which, so the warning volume is bounded by the number
     of stages however many sites forgot. Keying on stage collapses sites —
-    six call sites call ``tag_claims`` — which is accepted: the static test
+    seven call sites in scope call ``tag_claims`` — which is accepted: the static test
     names the site, and this only has to make the forgetting loud.
 
     Locked for the reason :class:`RunRegistry`'s counters are: a few integer
@@ -309,9 +304,9 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
     Declare the outer deadline every model call underneath this runs under.
 
     **The wrapper cannot see an outer deadline, so the caller says it** (#385).
-    ``probe_a2_panel`` cuts each cell off with an ``asyncio.wait_for`` two
-    frames above :func:`~src.llm.call.llm_call`; nothing the wrapper can read
-    says so, and a call that deadline cut short would otherwise be a
+    ``probe_a2_panel`` cuts each cell off with an ``asyncio.wait_for`` several
+    frames above :func:`~src.llm.call.llm_call`, around ``with_case``, the
+    stage and ``stage_call``; nothing the wrapper can read says so, and a call that deadline cut short would otherwise be a
     ``TRANSPORT_PROBLEM`` with no bound beside it. Enter this around the
     ``wait_for`` with the same number, and the call rows carry it.
 

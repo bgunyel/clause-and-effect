@@ -136,7 +136,8 @@ async def stage_call(
     sentinel to mean exactly *a case was judged without being named*. The first
     such call of a stage warns; the rest are counted in
     :data:`~src.db.capture.context.UNATTRIBUTED`, whose line the entry-point
-    seam prints at exit. This is the backstop: the static test in
+    seam prints at exit when the log is enabled — with it off no row is
+    written, so there is nothing to misattribute, and only the warning shows. This is the backstop: the static test in
     ``tests/test_case_attribution.py`` is what names the site.
     """
     if current_case() is None and UNATTRIBUTED.record(stage):

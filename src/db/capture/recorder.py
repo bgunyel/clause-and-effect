@@ -32,7 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from src.db.capture import response as response_reader
-from src.db.capture.context import RUN, UNDECLARED, CallContext, Deadline
+from src.db.capture.context import RUN, CallContext, Deadline
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
 
@@ -177,7 +177,7 @@ def record_call_sync(row: LlmCall) -> bool:
 
 
 def new_call_context(
-    stage: str | None, case_id: str | None, deadline: Deadline = UNDECLARED
+    stage: str | None, case_id: str | None, deadline: Deadline
 ) -> CallContext:
     """
     The context for a call that is about to be made.
@@ -189,7 +189,9 @@ def new_call_context(
     attempts can never be joined to it.
 
     The case and the deadline are what the wrapper read off their contextvars
-    as the call began, and are fixed on the context from then on.
+    as the call began, and are fixed on the context from then on. The deadline
+    has no default: a caller that forgot it would write *undeclared* without
+    having asked, which is the one state that must only ever mean nobody said.
     """
     return CallContext(
         run_id=RUN.row().run_id,

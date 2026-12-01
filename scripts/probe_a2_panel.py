@@ -169,8 +169,8 @@ async def run_cell(case, model_params: Dict) -> Cell:
     """
     started = time.perf_counter()
     try:
-        # Declared with the same number the `wait_for` imposes, because the
-        # wrapper two frames down cannot see it (#385): the call row records the
+        # Declared with the same number the `wait_for` imposes, because
+        # `llm_call`, frames down, cannot see it (#385): the call row records the
         # bound a TIMEOUT cell was cut off at, and a row under no declaration
         # reads as *undeclared*, never as *no deadline*.
         with deadline_in_force(CALL_TIMEOUT_SECONDS):
