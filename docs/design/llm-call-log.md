@@ -2078,15 +2078,15 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   what keeps a provider that ignores `response_format` out, and organic pools
   it with requests that did. No row should be null, since every config has
   sent the object since before the recorder's first row (derived from git
-  history, not counted); #473 owns whether organic should split on it. Anything else is
-  another routing, counted and never pooled. That includes a config pin and
-  an `only` of one provider that allows fallbacks. An empty `only` is not
-  another routing but an unknown regime, alongside a request that cannot be
-  read, because what OpenRouter does with `only: []` has not been observed; an
-  observed probe could relax that (#439). The pin read counts an unknown
-  regime family-wide, so one such call makes every pin read of its family
-  inadmissible. A null is the recorder's only where
-  the attempt reached a call row: an attempt whose call row never landed reads
+  history, not counted); #473 owns whether organic should split on it.
+  Anything else is another routing, counted and never pooled. That includes a
+  config pin and an `only` of one provider that allows fallbacks. An empty
+  `only` is not another routing but an unknown regime, alongside a request
+  that cannot be read, because what OpenRouter does with `only: []` has not
+  been observed; an observed probe could relax that (#439). The pin read
+  counts an unknown regime family-wide, so one such call makes every pin read
+  of its family inadmissible. A null is the recorder's only where the attempt
+  reached a call row: an attempt whose call row never landed reads
   null from the join. Provider variance, joint refusal and the difficulty read
   count it as unattributed before they read `requested_provider` (#471
   round 1); the pin read and the positive control never see it, because their

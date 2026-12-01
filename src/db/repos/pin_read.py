@@ -769,7 +769,8 @@ class Admissibility:
     - ``regime_uniform``: no attempt that touches the cell in scope was under
       the other regime or another routing.
     - ``no_unknown_regime``: no attempt of the ``(model, channel)`` in scope has
-      a routing request that cannot be read.
+      a routing request ``reads._only_of`` cannot read, an empty ``only``
+      among them. A null request is organic and is not one (#439).
     - ``bypass_clean``: no attempt in the scope's runs was written outside a
       wrapper. Every bypass blocks; naming its cause is the caller's.
     - ``n_declared``: the cell reached exactly its declared n, and under a pin
@@ -1127,9 +1128,10 @@ def shape_pin_read(
         if a.served_provider == d.provider or pinned == d.provider:
             return True
         if kind is _Routing.OTHER:
-            # Only a dict with a non-empty list ``only`` is OTHER: a null
-            # request is ORGANIC and an empty ``only`` UNKNOWN (#439).
-            return d.provider in a.requested_provider.get("only", [])
+            # ``only`` through the one reader, as every read here takes it
+            # (#471 round 4, G6). OTHER means ``_only_of`` returned a
+            # non-empty tuple of names, so this is plain membership.
+            return d.provider in _only_of(a.requested_provider)
         return False
 
     n_unknown_regime = sum(kind is _Routing.UNKNOWN for _, kind, _ in family)

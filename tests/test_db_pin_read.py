@@ -372,6 +372,35 @@ def test_a_pass_is_declined_when_only_the_regime_is_not_uniform():
     assert result.label == "member; pass declined: regime_uniform"
 
 
+def test_a_config_pin_naming_the_cell_touches_it_though_another_provider_served_it():
+    """
+    The branch of ``touches_cell`` that reads ``only`` was driven by no test
+    (#476, M11). A config pin of two providers names Venice, and Parasail
+    served it: neither the served nor a pinned provider is the cell's, so only
+    the membership test in ``only`` can place it in the cell's scope.
+    """
+    config_pin = {"only": [PARASAIL, VENICE]}
+    rows = cell() + [attempt(requested_provider=config_pin, served_provider=PARASAIL, case_id=CASES[0])]
+
+    result = read(rows)
+
+    assert result.admissibility == holding_all_but("regime_uniform")
+    assert result.n_other_regime == 1
+    assert result.passed is False
+
+
+def test_a_config_pin_not_naming_the_cell_does_not_touch_it():
+    """The other side of the same branch: a pin Venice is not in leaves the pass standing."""
+    config_pin = {"only": [PARASAIL, "Baidu"]}
+    rows = cell() + [attempt(requested_provider=config_pin, served_provider=PARASAIL, case_id=CASES[0])]
+
+    result = read(rows)
+
+    assert result.admissibility == ALL_HOLD
+    assert result.n_other_regime == 0
+    assert result.passed is True
+
+
 def test_a_pass_is_declined_when_only_an_unknown_regime_is_present():
     """
     A request whose ``only`` is a string. A null request would not do: it is a
