@@ -2499,7 +2499,7 @@ per the priority order above.
   | module | holds |
   |---|---|
   | `channels.py` | `FUNCTION_CALLING`, `JSON_SCHEMA`, `TOOL_CALL_AUTO` — moved out of `llm_config.py`, which now imports them |
-  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the judge's only `ai_common` touchpoint |
+  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the judge's only route to `ai_common`'s model layer (`get_llm`); `llm_config.py` loads its enums |
   | `call.py` | `llm_call`, `require_payload`, `LlmResponse`, `CallRecord`, `LlmResponseError`, `sum_costs` |
 
   `src/eval/sufficiency/llm.py` is now 158 lines against 695, holding only what
