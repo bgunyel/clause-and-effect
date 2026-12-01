@@ -581,7 +581,10 @@ def test_an_exit_sweep_whose_working_set_could_not_be_read_has_a_line(
 def test_an_exit_sweep_that_only_read_an_empty_working_set_has_no_line(
     enabled, events, monkeypatch, caplog, flavour
 ):
-    """Every exit reads the working set; one that ran and found nothing is no news."""
+    """
+    The sweep reads its working set whenever it runs, so a read that ran and
+    found nothing is no news, and prints no line.
+    """
     def sweep_reads():
         LEDGER.record_read()
 

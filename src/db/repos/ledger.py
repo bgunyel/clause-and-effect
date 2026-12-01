@@ -1,5 +1,5 @@
 """
-The count of writes that did not happen, and of reads that did not run.
+The count of writes that landed and did not, and of reads that ran and did not.
 
 Design §Failure policy has two rules in deliberate tension. **A logging failure
 must never fail a judged call** — the judgement is the valuable output and the
@@ -112,8 +112,13 @@ class WriteLedger:
         Count a read that did not run, and say so as a read, once per failure
         kind — the kinds kept apart from the writes', so a read's first
         ``OSError`` is said even after a write's. Otherwise as
-        :meth:`record_failed`; a read binds no generation record, so its
-        message is redacted and not withheld.
+        :meth:`record_failed`, and its message is redacted, not withheld. The
+        sweep withholds because its writes bind a generation record, and with
+        it ``workspace_id``; no read binds one. A read does bind values — run
+        ids, generation ids, candidate sets — and a driver's message can quote
+        them. Whether any of those may reach a log is the question #464 asks of
+        every write but the sweep's, and its likely fix, ``hide_parameters`` on
+        the engine, would answer it for the reads as well.
         """
         kind = type(exc).__name__
         with self._lock:

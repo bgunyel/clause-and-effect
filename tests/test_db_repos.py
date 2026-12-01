@@ -1276,8 +1276,8 @@ def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeyp
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
     # Said in full (#478's review round 1, F2's sweep). The second read's
     # OSError is the first's kind, so it is a debug line, and only at debug
-    # does its name show: pinned at WARNING alone, either read could be called
-    # the other and nothing would go red.
+    # does its name show: pinned at WARNING alone, newest_pending could be
+    # given any name and nothing would go red.
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.WARNING,
          "Call log read failed (pending enrichment) at "

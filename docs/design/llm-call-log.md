@@ -1454,9 +1454,9 @@ permaslug is hoisted to a sibling key **only when it is constant across the
 entries**; when it is not, the entries keep their own `model` key and the sibling
 is absent. A reader tells the two apart by whether the sibling is there, so the
 anomaly is carried in the data. It is not an `assert` — nothing in the call log
-raises — and not a `WriteLedger` counter, which counts writes that did not land
-and reads that did not run (#440), each a failure of the log, and would acquire a
-second meaning with an opposite remedy. The socket names the model and the
+raises — and not a `WriteLedger` counter, which counts the writes that landed
+and did not and the reads that ran and did not (#440), how the log itself fared,
+and would acquire a second meaning with an opposite remedy. The socket names the model and the
 distinct spellings in a `logger.warning` (`socket_patch.pool_of`, #432). Measured cost of the degraded form:
 **1,998 bytes against 988**.
 

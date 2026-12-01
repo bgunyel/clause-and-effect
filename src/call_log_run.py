@@ -313,10 +313,10 @@ def _report() -> None:
     **Or when its working-set read failed** (#440). That failure was counted as
     a write, so it reached this line; counted as a read it must still reach
     it, or a sweep that could not read the database would leave no line at
-    all. A read that ran is no news — every exit whose sweep reaches the
-    database makes one, which is every enabled normal exit with an
-    ``OPENROUTER_API_KEY`` (``sweep_sync`` returns before reading without one,
-    and an exit by exception does not sweep) — so it
+    all. A read that ran is no news — the sweep reads its working set on
+    every normal exit of an enabled outermost seam that has an
+    ``OPENROUTER_API_KEY`` (``sweep_sync`` and ``sweep_async`` return before
+    reading without one, and an exit by exception does not sweep) — so it
     alone prints nothing, as before. The line carries the sweep's reads as
     well as its writes, so the label names the sweep and not its writes.
     """
