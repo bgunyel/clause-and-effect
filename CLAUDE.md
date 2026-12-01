@@ -96,7 +96,8 @@ the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
 writes `llm_attempt`. **`src/call_log_run.py`** is the entry-point seam —
 `async with call_log_run()` / `with call_log_run_sync()` — which installs that
-patch when the log is enabled, finishes the run and logs the exit report.
+patch when the log is enabled — unless the entry point measures the wire and
+passes `capture_attempts=False` — finishes the run and logs the exit report.
 Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
 and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
 call `sys.exit` after the block, not inside it. See

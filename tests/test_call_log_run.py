@@ -196,15 +196,15 @@ def a_run_that_wrote(matched: int, unmatched: int, written: int) -> None:
         LEDGER.record_written()
 
 
-def run_seam(flavour: str, body=lambda: None):
+def run_seam(flavour: str, body=lambda: None, **kwargs):
     """Enter the seam of one flavour around ``body`` and return its verdict."""
     if flavour == "sync":
-        with seam.call_log_run_sync() as verdict:
+        with seam.call_log_run_sync(**kwargs) as verdict:
             body()
         return verdict
 
     async def main():
-        async with seam.call_log_run() as verdict:
+        async with seam.call_log_run(**kwargs) as verdict:
             body()
         return verdict
 
@@ -251,6 +251,53 @@ def test_the_report_states_matched_requests_that_have_no_row(enabled, caplog, fl
         "Call log seam: 5 requests matched, 0 passed through, 2 attempt rows written. "
         "3 matched requests have no attempt row."
     )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_patch(
+    enabled, events, caplog, flavour
+):
+    """
+    ``capture_attempts=False`` (#450 review round 1, G1): the patch would sit
+    inside a probe's own wrapper of ``send``, writing the metadata header and
+    awaiting a row inside its timer. So ``send`` is left as it was — by
+    identity — and everything else still happens: warm-up, ``finish_run`` for a
+    run whose call rows opened it, the sweep, the report, dispose.
+    """
+    def body():
+        events.append("body")
+        assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+        assert httpx.Client.send is ORIGINAL_SYNC_SEND
+        assert seam.entered()
+        a_run_that_wrote(matched=0, unmatched=0, written=0)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        verdict = run_seam(flavour, body, capture_attempts=False)
+
+    assert verdict is True
+    assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+    assert httpx.Client.send is ORIGINAL_SYNC_SEND
+    assert events == [
+        "setup_logging", "warm_up", "body",
+        ("finish_run", RUN_ID, 0, 0), "sweep", *DISPOSE[flavour],
+    ]
+    assert [r.getMessage() for r in seam_records(caplog)] == [
+        "Call log: this entry point measures the wire, so the socket patch is left "
+        "off and no llm_attempt row is written.",
+        "Call log: nothing was written (no writes were attempted).",
+        "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_opting_out_on_a_disabled_log_still_says_one_line(events, caplog, flavour):
+    """The disabled line wins: with no log there is no patch to leave off."""
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        run_seam(flavour, capture_attempts=False)
+
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
+    ]
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])

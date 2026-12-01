@@ -7,17 +7,23 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
 
 - **Enter.** :func:`~src.logging_setup.setup_logging` first, because logging is
   the seam's only output channel and an unconfigured root logger drops INFO.
-  Then, only when the depth goes from 0 to 1, ``reset_run()`` and
+  That configures the *process*, not the seam: root at INFO on stdout, so on an
+  entry point that configured no logging of its own — 19 of the 26 before this
+  seam — every library's INFO records reach stdout too, ``httpx``'s line per
+  request among them, beside whatever the entry point prints. Whether the
+  seam should do this is open (#450, open question 1). Then, only when the depth goes from 0 to 1, ``reset_run()`` and
   ``reset_ledger()`` — on entry and not on exit, so a second lifecycle in one
   process starts fresh and a test can still read the first one's ledger after
   the block. Then the warm-up. Then the socket patch is installed **if
-  ``is_enabled()``** — never on the warm-up's result, which is ``False`` both
+  ``is_enabled()``**, unless the entry point passed ``capture_attempts=False``
+  (below) — never on the warm-up's result, which is ``False`` both
   for *disabled* and for *enabled but unreachable*, and only the first
   justifies leaving the patch out: one transient failure at process start
   would otherwise disable attempt capture for the whole run while the ledger
   recovered and said nothing. When the log is disabled the seam installs
-  nothing and logs one INFO line saying so, and that is all it logs: HTTP is
-  the caller's, unmodified.
+  nothing and logs one INFO line saying so, and that is all the seam itself
+  logs: HTTP is the caller's, unmodified. What the logging it configured lets
+  through from other loggers is the paragraph's first point, not this one.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   sweep hook, a no-op until the enrichment sweep (#436) fills it.
@@ -72,10 +78,34 @@ the seam in production — the seam wraps ``main()`` — and the one place a pro
 runs code after the block is the test suite, where ``is_enabled()`` is false and
 the patch writes nothing. The asymmetry is considered, not overlooked.
 
-**The seam's patch is the innermost wrapper of ``send``, by construction**: it is
-installed before ``main()``'s body runs, and the probes that patch ``httpx`` for
-themselves do so inside it. If that ever inverted, a probe's fault injector would
-sit inside the recorder and the log would record fabricated failures as real.
+**The seam's patch is the innermost wrapper of ``send``, which is right for a
+probe that injects and wrong for a probe that measures.** It is installed before
+``main()`` runs, so a probe that patches ``httpx`` for itself wraps *outside* it.
+For a fault injector that is the order wanted: inside the recorder, the log would
+record fabricated failures as real (``probe_retry_visibility``). For a probe whose
+question is the wire it is the wrong one, because the patch has two side effects
+on what such a probe reads: it writes ``X-OpenRouter-Metadata`` into the request,
+and it awaits the attempt row's write before returning. Measured on
+``probe_header_ab``'s baseline arm with the log forced on and the write stubbed to
+sleep 0.5 s (#450, review round 1): the header on the wire, ``True`` against
+``False`` with no patch, and 0.554 s of "wire latency" against 0.000 s. So an
+entry point that measures the wire passes ``capture_attempts=False``: the seam
+does everything else — the run, the report, dispose — and leaves the patch off,
+saying so in one INFO line. A nested seam's argument is ignored, as the rest of a
+nested seam is. Every entry point that patches ``send`` passes the argument
+explicitly, either way, so the order is a decision and not an inheritance;
+``tests/test_call_log_run_adoption.py`` holds that, and pins which two say
+``False``.
+
+**What is left in, stated rather than fixed.** An entry point's own whole-call
+timer — ``probe_a2_panel``'s and ``probe_reasoning_channel``'s per-cell seconds,
+``probe_panel_roster``'s, ``probe_wire_params``' — now includes one attempt-row
+write per request when the log is enabled, as the first two already included the
+call row's through :func:`~src.llm.call.llm_call`. Those columns are
+informational, every cell pays the same write, and opting them out would turn
+the attempt log off for most paid probe runs, which is what it exists to record.
+How long a write takes against the pooler has not been measured: no seamed run
+with ``DB_URL`` set has been made.
 
 **Import cost: stdlib only.** The engine (SQLAlchemy), the repositories, the
 capture context and the socket patch (``httpx``) are imported inside the
@@ -93,6 +123,10 @@ from typing import AsyncIterator, Iterator
 logger = logging.getLogger(__name__)
 
 DISABLED_LINE = "Call log disabled (no DB_URL, or a test run) — capture not installed."
+WIRE_LINE = (
+    "Call log: this entry point measures the wire, so the socket patch is left off "
+    "and no llm_attempt row is written."
+)
 
 _DEPTH = 0
 _VERDICT = False
@@ -162,10 +196,16 @@ def _open_run() -> bool:
     return _ENABLED
 
 
-def _install(enabled: bool) -> None:
-    """Install the socket patch on an enabled log; otherwise say it is off."""
+def _install(enabled: bool, capture_attempts: bool) -> None:
+    """
+    Install the socket patch on an enabled log, unless the entry point measures
+    the wire; otherwise say why it is off.
+    """
     if not enabled:
         logger.info(DISABLED_LINE)
+        return
+    if not capture_attempts:
+        logger.info(WIRE_LINE)
         return
     try:
         from src.db.capture import socket_patch
@@ -231,9 +271,12 @@ def _sweep_sync() -> None:
 
 
 @asynccontextmanager
-async def call_log_run() -> AsyncIterator[bool]:
+async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
     """
     The seam for an ``asyncio.run`` entry point. Yields the warm-up verdict.
+
+    ``capture_attempts=False`` leaves the socket patch off, for an entry point
+    whose own wrapper of ``send`` measures the wire (module docstring).
 
     ``True`` means the log connected. ``False`` collapses two states — *disabled*
     and *enabled but unreachable* — into the one a caller deciding whether to
@@ -248,7 +291,7 @@ async def call_log_run() -> AsyncIterator[bool]:
 
             enabled = _open_run()
             _VERDICT = await engine_module.warm_up_async()
-            _install(enabled)
+            _install(enabled, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # Only a normal exit reaches here; an exception in the body was
@@ -278,7 +321,7 @@ async def call_log_run() -> AsyncIterator[bool]:
 
 
 @contextmanager
-def call_log_run_sync() -> Iterator[bool]:
+def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
     """The seam for a synchronous entry point. See :func:`call_log_run`."""
     global _DEPTH, _VERDICT
     outermost = _enter()
@@ -288,7 +331,7 @@ def call_log_run_sync() -> Iterator[bool]:
 
             enabled = _open_run()
             _VERDICT = engine_module.warm_up_sync()
-            _install(enabled)
+            _install(enabled, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # See `call_log_run`: a normal exit only, and guarded.

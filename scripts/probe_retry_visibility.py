@@ -495,8 +495,12 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
-    async with call_log_run():
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop. The
+    socket patch stays on and inside this probe's fault injector, on purpose:
+    the module docstring says why.
+    """
+    async with call_log_run(capture_attempts=True):
         await main()
 
 

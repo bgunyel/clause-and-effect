@@ -28,8 +28,16 @@ diagnostic sidecar, and it was on stdout when it was `print`; moving it would
 silently change what a redirect captures. Every entry point but one takes it,
 through the call-log seam (:mod:`src.call_log_run`, #433), which calls this on
 entry because logging is the only channel its exit report has;
-`migrations/env.py` calls it directly. Some entry points still `print` their report and log only
-the seam's lines; they are not evidence either way about the default.
+`migrations/env.py` calls it directly.
+
+**So the seam configures logging for entry points that never asked for it.** 19
+of the 26 configured none before #433 and `print` their report. For them the
+seam's call puts the root logger at INFO on stdout, and every library's INFO
+records land beside the printed report — `httpx`'s line per request among them,
+measured, with the log disabled as much as enabled — so a redirect of such a
+report collects them too. Whether the seam should configure logging at all is
+open (#450, open question 1). Those entry points are not evidence either way
+about the stdout default.
 
 **The default holds only while the logger carries the report.** `score_retrieval`
 is the one caller whose product is *not* the log, and the reason `stream` is a

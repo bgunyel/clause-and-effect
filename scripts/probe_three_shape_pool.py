@@ -858,8 +858,13 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
-    async with call_log_run():
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, with
+    the seam's socket patch left off. This probe's own wrapper of ``send`` times
+    the wire (``wire_seconds``), and the patch would sit inside that timer and
+    await a database write there (``src/call_log_run.py`` has the measurement).
+    """
+    async with call_log_run(capture_attempts=False):
         await main()
 
 

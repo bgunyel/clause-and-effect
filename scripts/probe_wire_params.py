@@ -320,8 +320,14 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
-    async with call_log_run():
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop. The
+    socket patch stays on: this probe's wrapper of ``send`` records the request
+    body, which the patch does not change. Its per-call ``seconds`` is a
+    whole-call timer and includes the attempt row's write when the log is
+    enabled; that column is informational (``src/call_log_run.py``).
+    """
+    async with call_log_run(capture_attempts=True):
         await main()
 
 

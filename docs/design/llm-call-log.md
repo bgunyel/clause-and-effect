@@ -593,9 +593,13 @@ standard library.
   `is_enabled()`**. The install is never gated on the warm-up's result, which
   is false for *enabled but unreachable* too, so one transient failure at
   process start cannot leave a whole run uncaptured. With the log disabled the
-  seam installs nothing and logs exactly one INFO line, *Call log disabled (no
-  DB_URL, or a test run) — capture not installed.*, and nothing else: HTTP is
-  left as the caller made it.
+  seam installs nothing and logs exactly one INFO line of its own, *Call log
+  disabled (no DB_URL, or a test run) — capture not installed.*, and HTTP is
+  left as the caller made it. The logging it configured on entry is the
+  process's, though: root at INFO on stdout, so on an entry point that
+  configured none of its own and `print`s its report, library INFO records —
+  `httpx`'s line per request — land beside that report, enabled or not
+  (`src/logging_setup.py`; open question 1 of #450).
 - **Normal exit.** `finish_run` if, and only if, the run row was written. It
   stamps `finished_at` and writes `llm_run.seam_matched` and `seam_unmatched`
   from the socket's counters on `RUN`. Then the sweep hook, a no-op until
