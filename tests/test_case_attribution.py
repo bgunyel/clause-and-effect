@@ -634,10 +634,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   module level, in a class, a nested function or a lambda — of either is a
 #   violation. A library function with no caller (`stage_a_twocall.decompose`)
 #   reaches undeclared and is no violation until something calls it.
-# - **Clause 6, `without_deadline` only at a root.** In a function some other
-#   function uses, it would overwrite the bound of any caller that runs it
-#   under `with_deadline`, so it appears only where nothing in the tree calls
-#   from above.
+# - **Clause 6, `without_deadline` only at a root.** In a function anything
+#   else uses, it would overwrite the bound of any caller that runs it under
+#   `with_deadline`, so it appears only at module level or in a function
+#   nothing in the tree calls or names — another function, or module-level
+#   code — except as `asyncio.run(f(...))`, which starts the process.
 #
 # A use in a nested function, a lambda or a class is a root; a coroutine built
 # outside a wrapper and passed in by name is not read as inside it; a sync
@@ -1099,14 +1100,33 @@ def _undeclared_roots(sources: list[_Source], entries: set[str]) -> list[str]:
     return found
 
 
+def _started_by_asyncio_run(s: _Source, use: ast.AST) -> bool:
+    """Whether a use is ``f`` in ``asyncio.run(f(...))``: the process's own start, not a caller."""
+    call = s.parent.get(use)
+    if not (isinstance(call, ast.Call) and call.func is use):
+        return False
+    outer = s.parent.get(call)
+    return (
+        isinstance(outer, ast.Call) and bool(outer.args) and outer.args[0] is call
+        and _object_at(s.qualify(outer.func) or "") is asyncio.run
+    )
+
+
 def _none_below_a_root(sources: list[_Source]) -> list[str]:
-    """Clause 6: ``without_deadline`` in a function that something else calls or names."""
+    """
+    Clause 6: ``without_deadline`` in a function that something else calls or
+    names — another function, or module-level code other than the
+    ``asyncio.run(f(...))`` that starts the process (#435 review round 4: a
+    module-level ``asyncio.run(with_deadline(120, cell()))`` ran a ``cell``
+    holding ``without_deadline`` under a 120 s bound, and its rows read
+    *declared, no bound*).
+    """
     functions = {name for s in sources for name in s.functions()}
-    used_from_a_function = {
+    used_from_above = {
         s.qualify(use)
         for s in sources
         for use in s.uses(functions)
-        if s.scope_of(use) is not None
+        if s.scope_of(use) is not None or not _started_by_asyncio_run(s, use)
     }
     found = []
     for s in _governed(sources):
@@ -1118,7 +1138,7 @@ def _none_below_a_root(sources: list[_Source]) -> list[str]:
             if scope is None:
                 continue
             name = module_level.get(id(scope))
-            if name is None or name in used_from_a_function:
+            if name is None or name in used_from_above:
                 found.append(f"{s.path}:{call.lineno}")
     return found
 
@@ -1545,6 +1565,28 @@ def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, exp
      "    await with_deadline(T, cell())\n",
      ["scripts/probe.py:6"]),
     (_MAIN + "asyncio.run(without_deadline(main()))\n", []),
+    # R4-1 of #435 review round 4: called from module level, under a bound.
+    ("async def cell():\n"
+     "    await without_deadline(with_case('c', tag_claims('q', 'a', {})))\n"
+     "asyncio.run(with_deadline(T, cell()))\n",
+     ["scripts/probe.py:6"]),
+    # The first argument of a call that is not asyncio.run is not the start.
+    ("async def cell():\n"
+     "    await without_deadline(with_case('c', tag_claims('q', 'a', {})))\n"
+     "asyncio.get_event_loop().run_until_complete(cell())\n",
+     ["scripts/probe.py:6"]),
+    # Named at module level is used from above too.
+    ("async def cell():\n"
+     "    await without_deadline(with_case('c', tag_claims('q', 'a', {})))\n"
+     "HANDLERS = [cell]\n",
+     ["scripts/probe.py:6"]),
+    # The process's own start, under the usual guard and with options.
+    (_MAIN +
+     "async def _run():\n"
+     "    await without_deadline(main())\n"
+     "if __name__ == '__main__':\n"
+     "    asyncio.run(_run(), debug=True)\n",
+     []),
 ])
 def test_clause_6_declares_none_only_at_a_root(body, expected):
     assert _none_below_a_root(_deadline_sources(body)) == expected

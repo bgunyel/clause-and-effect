@@ -882,7 +882,7 @@ are recorded, from two different sources, because neither layer can see the
 other's.
 
 **The outer deadline is declared, because the wrapper cannot see it.**
-`probe_a2_panel.run_cell` puts `wait_for` around `tag_claims`, frames above
+`probe_a2_panel.run_cell` bounds `tag_claims` with a deadline, frames above
 `llm_call()`, and asyncio offers no public way to read a task's enclosing
 timeout. So the caller that imposes the deadline declares it, through a context
 manager beside `call_context` in `src/db/capture/context.py`,
@@ -1024,8 +1024,10 @@ net:
   through nothing but calls that only create a coroutine: a module-level
   `async def`, `with_case`, or the wrappers. Anything else on the way may run
   code at once, outside the declaration.
-- **Clause 6.** `without_deadline` appears only in a function that nothing in
-  the tree calls.
+- **Clause 6.** `without_deadline` appears only at module level, or in a
+  function that nothing in the tree calls or names, from another function or
+  from module-level code, except the `asyncio.run(f(...))` that starts the
+  process.
 
 At run time `stage_call` counts every judge call in `UNDECLARED_DEADLINES`,
 and each undeclared one by stage. It logs the first undeclared call of each

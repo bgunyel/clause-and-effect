@@ -64,19 +64,32 @@ that coroutine is awaited.
 
 ## Consequences
 
+- **`without_deadline` is held to a root**: module level, or a function that
+  nothing in the tree calls or names except the `asyncio.run(f(...))` that
+  starts the process.
 - **The static net's coverage clause asks one structural question.** Does a
   stage call reach a wrapper's coroutine argument through nothing but calls
   that only create a coroutine: a module-level `async def`, `with_case`, or
   the wrappers? Anything else on that path may run code at once, outside the
   declaration. `without_deadline(ensure_future(main()))` schedules a Task in
   the caller's context before the wrapper's coroutine starts.
+- **The wrappers raise, against CLAUDE.md's "nothing in the call log
+  raises", and the trade is taken knowingly.** That rule is about logging
+  failures, which must never fail a judged call. A wrong argument to a
+  wrapper is not one: it is the caller's mistake, found at the call on the
+  first run and before a model call is paid for, as #385 asked of a bad
+  bound. Swallowing it would leave the rows misattributed or misdeclared,
+  and nothing else would notice. CLAUDE.md's rule carries the qualifier.
 - **All three wrappers are plain functions that refuse at the call.**
   `with_case` is one of them. They refuse a Task, which copied its context
   when it was created, outside the declaration. A refusal raised only on
   await would become a list element under `gather(...,
   return_exceptions=True)`.
-- **One residual is accepted.** A coroutine run under a wrapper that awaits a
-  Task created outside that wrapper. The Task copied the context it was
+- **One residual is accepted, in two shapes.** A coroutine run under a
+  wrapper that awaits a Task created outside that wrapper. Or an `async def`
+  helper on the path that stores its argument instead of awaiting it, so
+  that the coroutine runs after the wrapper has finished (#460); its rows
+  read *undeclared*, which the runtime register reports. The Task copied the context it was
   created in, and no clause follows a Task from its creation to its await. A
   coroutine already handed to `create_task` is still a coroutine, so the
   wrappers cannot tell it apart either.

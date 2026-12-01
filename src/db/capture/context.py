@@ -530,14 +530,15 @@ def without_deadline(coro: Coroutine[object, object, _T]) -> Coroutine[object, o
 
     **Only at a root.** In a function that some caller runs under
     :func:`with_deadline`, it would overwrite that caller's bound; the static
-    test refuses it anywhere a function in the tree calls from.
+    test refuses it in any function that anything in the tree calls or
+    names — another function, or module-level code — except the
+    ``asyncio.run(f(...))`` that starts the process.
 
     Raises:
         TypeError: at the call, when ``coro`` is not a coroutine. A Task copied
             its context when it was created, outside this declaration.
     """
     if not inspect.iscoroutine(coro):
-        _close_unstarted(coro)
         raise TypeError(
             f"without_deadline(...) needs a coroutine, got {type(coro).__name__}: "
             f"a Task copied its context when it was created, outside this declaration."

@@ -282,7 +282,8 @@ def test_the_report_states_judge_calls_that_named_no_case(enabled, caplog, flavo
 def test_the_report_states_judge_calls_that_declared_no_outer_deadline(enabled, caplog, flavour):
     """
     The deadline's register (#435 review round 1), the report's last line: a
-    forgotten ``deadline_in_force`` is stated in the run's own output, by stage.
+    forgotten deadline declaration — a judge call under no ``with_deadline``
+    or ``without_deadline`` — is stated in the run's own output, by stage.
     """
     def body():
         for stage in ("B", "A2", "B"):

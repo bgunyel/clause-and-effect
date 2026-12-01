@@ -164,7 +164,11 @@ configure nothing; only entry-point scripts call `setup_logging()`. Not
 
 **Nothing in the call log raises.** A logging failure must never fail a judged
 call and must never be silent: repositories catch, return a bool, and count
-themselves in `LEDGER`.
+themselves in `LEDGER`. A caller's misuse is not a logging failure: the
+wrappers in `src/db/capture/context.py` (`with_case`, `with_deadline`,
+`without_deadline`) raise at the call on a wrong argument, on purpose, so the
+mistake is found on the first run and before a model call is paid for (#385,
+ADR 0007).
 
 **Null means the provider did not report it, and null is never zero.** Cost is
 `Numeric` and is bound as `Decimal(str(value))`, never `Decimal(float)`.
