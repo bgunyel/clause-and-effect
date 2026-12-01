@@ -97,7 +97,9 @@ class WriteLedger:
             self.failed += 1
             first_of_kind = kind not in self.failures
             self.failures[kind] = self.failures.get(kind, 0) + 1
-        _say_failed("write", exc, kind, first_of_kind, what, where, withhold_message)
+        _say_failed(
+            "write", exc, kind, first_of_kind, what, where, withhold_message=withhold_message
+        )
 
     def record_read(self) -> None:
         """Count a read that ran: it returned its result, empty or not."""
@@ -119,7 +121,7 @@ class WriteLedger:
             self.reads_failed += 1
             first_of_kind = kind not in self.read_failures
             self.read_failures[kind] = self.read_failures.get(kind, 0) + 1
-        _say_failed("read", exc, kind, first_of_kind, what, where, False)
+        _say_failed("read", exc, kind, first_of_kind, what, where, withhold_message=False)
 
     def reset(self) -> None:
         """
@@ -217,7 +219,7 @@ def _clause(done: int, attempted: int, verb: str, failed: int, failures: dict[st
 
 def _say_failed(
     kind_of_act: str, exc: Exception, kind: str, first_of_kind: bool,
-    what: str, where: str, withhold_message: bool,
+    what: str, where: str, *, withhold_message: bool,
 ) -> None:
     """
     The first failure of a kind as a warning, the rest at debug, naming the

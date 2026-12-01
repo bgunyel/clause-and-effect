@@ -165,8 +165,8 @@ _VERDICT = False
 _ENABLED = False
 _COUNTING = False
 # The ledger as it stood when the exit sweep began, or None when no sweep ran:
-# the run's line is printed from it, and the sweep's writes on a line of their
-# own (#436's review round 5, C9).
+# the run's line is printed from it, and the sweep's writes and reads on a line
+# of their own (#436's review round 5, C9; #440).
 _BEFORE_SWEEP = None
 _PASSED_BEFORE_SWEEP: int | None = None
 SWEEP_LEDGER_LABEL = "Call log, the exit sweep"
@@ -302,8 +302,9 @@ def _report() -> None:
     landed and these whether they say what they claim; a reader of one must
     not take it as covering the other.
 
-    **The ledger's line is the run's own writes**, set against its row count
-    (design §*Known gaps*). The exit sweep writes through the same ledger, so
+    **The ledger's line is the run's own writes and reads**; its writes are
+    what to set against the run's row count (design §*Known gaps*), and its
+    reads have no row to be set against (#440). The exit sweep writes through the same ledger, so
     its writes — any process's pending rows, a set-aside row's refusal on every
     exit — are printed apart, on a line labelled as the sweep's and only when
     it attempted any (#436's review round 5, C9). Until then a run that wrote
