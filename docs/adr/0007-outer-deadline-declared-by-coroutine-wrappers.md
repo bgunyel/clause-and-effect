@@ -21,8 +21,11 @@ it is awaited, or where a Task wrapping it starts. A coroutine built inside a
 block and run after it runs under whatever was declared outside, and a static
 check of the block cannot see that it left.
 
-Review of #457 (#435) took three rounds to accept this, and each round found
-another spelling of the same escape:
+Review of #457 (#435) found three spellings of the same escape, one in each
+of its first three rounds, before the wrappers replaced the blocks (a fourth
+round held the root to the `asyncio.run(f(...))` that starts the process, and
+a fifth found that a nested wrapper loosened an outer bound; see
+*Consequences*):
 
 1. **Round 1: a bound declared as a block around a `wait_for` of the same
    expression**, with a static clause pairing the two. Round 2 measured
@@ -49,11 +52,14 @@ that coroutine is awaited.
 ## What was rejected, and why
 
 - **Declaring `None` at each call site** rather than at the root (round 1's
-  suggestion). In a reusable function such as `judge.probe_case`, a site-level
-  *none* overwrites the bound of any caller that runs the function under a
-  deadline, and the rows would then read *no deadline* for calls a deadline
-  cut short. *None* is only true where nothing above can impose a deadline,
-  which is the root. A static clause holds `without_deadline` to roots.
+  suggestion). When it was rejected, a site-level *none* in a reusable
+  function such as `judge.probe_case` would have overwritten the bound of any
+  caller that ran the function under a deadline. The rows would then have
+  read *no deadline* for calls a deadline cut short. Since round 5 the
+  runtime keeps the tighter bound, so that would no longer misrecord. The
+  root is still the one place where *none* is a true statement about the
+  whole process, though, and the one place it is needed for *undeclared* to
+  mean *forgotten*. A static clause holds `without_deadline` to roots.
 - **A stricter lexical rule**: "the deadline call is the operand of an `await`
   in the block", or "refuse a coroutine bound to a name" (round 2's
   suggestions). Each narrows the shapes a block admits, and none covers a Task
@@ -64,6 +70,12 @@ that coroutine is awaited.
 
 ## Consequences
 
+- **A declaration never loosens a bound already in force.** Nested, the
+  tighter declared bound is recorded, because that is the one that cuts the
+  call off: `with_deadline(120, ...)` inside `with_deadline(30, ...)` records
+  30, and `without_deadline` inside a bound records the bound. That holds in
+  `deadline_in_force`, under both wrappers, so it does not rest on the static
+  clause below.
 - **`without_deadline` is held to a root**: module level, or a function that
   nothing in the tree calls or names except the `asyncio.run(f(...))` that
   starts the process.

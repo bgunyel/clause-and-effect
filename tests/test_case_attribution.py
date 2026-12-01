@@ -402,6 +402,105 @@ def test_without_deadline_refuses_a_task_at_the_call(rows):
 
 
 # --------------------------------------------------------------------------
+# Nested declarations: never looser than the bound already in force
+# --------------------------------------------------------------------------
+
+
+def _deadline_of(rows):
+    return [(r.call_metadata["prompt"], r.outer_deadline_declared, r.outer_deadline_seconds)
+            for r in rows]
+
+
+@pytest.mark.parametrize("outer, inner, recorded", [
+    (30, 120, 30.0),
+    (120, 30, 30.0),
+    (60, 60, 60.0),
+])
+def test_a_nested_bound_records_the_tighter_of_the_two(rows, outer, inner, recorded):
+    """
+    R5-1 of #435 review round 5: the call is cut off by whichever bound fires
+    first, so the row records the tighter one, in either nesting order.
+    """
+    asyncio.run(with_deadline(outer, with_deadline(inner, _one("nested"))))
+
+    assert _deadline_of(rows) == [("nested", True, recorded)]
+
+
+def test_a_bound_survives_a_cell_that_declares_its_own_looser_one(rows):
+    """The review's probe: ``without_deadline(with_deadline(30, cell()))``, ``cell`` declaring 120."""
+    async def cell():
+        return await with_deadline(120, _one("leaf"))
+
+    asyncio.run(without_deadline(with_deadline(30, cell())))
+
+    assert _deadline_of(rows) == [("leaf", True, 30.0)]
+
+
+def test_no_deadline_inside_a_bound_records_the_bound(rows):
+    """``without_deadline`` below a bound cannot claim *no deadline*; and the root's *none* stands alone."""
+    async def main():
+        await with_deadline(90, without_deadline(_one("none inside a bound")))
+        await without_deadline(_one("none at the root"))
+
+    asyncio.run(main())
+
+    assert _deadline_of(rows) == [
+        ("none inside a bound", True, 90.0),
+        ("none at the root", True, None),
+    ]
+
+
+def test_the_tighter_bound_is_undone_with_its_declaration(rows):
+    with deadline_in_force(30):
+        with deadline_in_force(120):
+            _call("sync")
+        with deadline_in_force(None):
+            _call("sync")
+    with deadline_in_force(120):
+        _call("sync")
+
+    assert [(r.outer_deadline_declared, r.outer_deadline_seconds) for r in rows] == [
+        (True, 30.0), (True, 30.0), (True, 120.0),
+    ]
+
+
+# --------------------------------------------------------------------------
+# with_case refuses a case id that names no case
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case_id", ["", None, 5, SimpleNamespace(case_id="gdpr_art5_case1")])
+def test_with_case_refuses_a_case_id_that_is_not_a_non_empty_str(case_id):
+    """
+    R5-2 of #435 review round 5. ``""`` passes ``stage_call``'s ``is None``
+    test while naming no case; ``None`` reads as the product path's; and a
+    ``TestCase`` passed for its ``case_id`` reaches the row write, which fails
+    and loses the call row. Refused at the call, with the coroutine closed.
+    """
+    async def stage():
+        raise AssertionError("ran")
+
+    coro = stage()
+
+    with pytest.raises(TypeError, match="needs a non-empty str case id"):
+        with_case(case_id, coro)
+
+    assert coro.cr_frame is None
+
+
+def test_with_case_closes_both_arguments_when_they_are_swapped():
+    async def stage():
+        raise AssertionError("ran")
+
+    coro = stage()
+
+    with pytest.raises(TypeError):
+        with_case(coro, "gdpr_art5_case1")
+
+    assert coro.cr_frame is None
+
+
+# --------------------------------------------------------------------------
 # The two forgotten-context registers
 # --------------------------------------------------------------------------
 
@@ -634,11 +733,15 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   module level, in a class, a nested function or a lambda — of either is a
 #   violation. A library function with no caller (`stage_a_twocall.decompose`)
 #   reaches undeclared and is no violation until something calls it.
-# - **Clause 6, `without_deadline` only at a root.** In a function anything
-#   else uses, it would overwrite the bound of any caller that runs it under
-#   `with_deadline`, so it appears only at module level or in a function
-#   nothing in the tree calls or names — another function, or module-level
-#   code — except as `asyncio.run(f(...))`, which starts the process.
+# - **Clause 6, `without_deadline` only at a root**: at module level, or in a
+#   function nothing in the tree calls or names — another function, or
+#   module-level code — except as `asyncio.run(f(...))`, which starts the
+#   process. *No deadline* is a statement about the whole process, true only
+#   where nothing above can impose one. Since round 5 the runtime no longer
+#   lets a nested declaration loosen a bound (`deadline_in_force` keeps the
+#   tighter), so a `without_deadline` below a bound records the bound. This
+#   clause is now what names the site, as clause 2 does beside the case
+#   register, and the runtime is the guarantee.
 #
 # A use in a nested function, a lambda or a class is a root; a coroutine built
 # outside a wrapper and passed in by name is not read as inside it; a sync
@@ -1558,7 +1661,7 @@ def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, exp
      "    await without_deadline(main())\n"
      "asyncio.run(_run())\n",
      []),
-    # Below a root it would overwrite the bound of a caller that imposes one.
+    # Below a root, inside a caller's bound: a claim of no deadline where there is one.
     ("async def cell():\n"
      "    await without_deadline(with_case('c', tag_claims('q', 'a', {})))\n"
      "async def main():\n"

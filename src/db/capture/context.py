@@ -234,6 +234,13 @@ def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> Coroutine[ob
     a list element while the Task it refused ran on unattributed.
 
     Raises:
+        TypeError: at the call, when ``case_id`` is not a non-empty ``str``
+            (#435 review round 5). ``""`` would be counted as attributed by
+            ``stage_call``'s ``is None`` test while naming no case; ``None``
+            would read as the product path's case; and a ``TestCase`` passed
+            for its ``case_id`` reaches the row write, which fails and loses
+            the call row. ``coro`` is closed with the refusal, and so is
+            ``case_id`` when the two were passed the wrong way round.
         TypeError: at the call, when ``coro`` is not a coroutine — a Task or
             Future, say. One of those copied its context when it was
             scheduled, before this set the case, so its calls would write a
@@ -247,6 +254,13 @@ def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> Coroutine[ob
     :data:`UNATTRIBUTED` counts — and awaiting this wrap later raises
     ``RuntimeError``, since the coroutine is then already running.
     """
+    if not isinstance(case_id, str) or not case_id:
+        _close_unstarted(coro)
+        _close_unstarted(case_id)  # the two arguments swapped
+        raise TypeError(
+            f"with_case({case_id!r}, ...) needs a non-empty str case id: a golden "
+            f"case's case_id, or synthetic:<name> for an input that is not one."
+        )
     if not inspect.iscoroutine(coro):
         raise TypeError(
             f"with_case({case_id!r}, ...) needs a coroutine, got "
@@ -435,6 +449,17 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
     90 s declaration records 90. What was left when it started is not what
     anybody chose, and comparing cells by it would compare scheduling.
 
+    **A declaration never loosens a bound already in force** (#435 review
+    round 5). Nested under an outer bound, the call is cut off by whichever
+    fires first, so the row records the tighter of the two declared bounds:
+    ``with_deadline(120, ...)`` inside ``with_deadline(30, ...)`` records 30,
+    not 120, and ``None`` inside a bound records the bound. Both are still
+    *declared* bounds, not a remaining budget. Before, the inner declaration
+    replaced the outer one, and a call a 30 s deadline stopped was written as
+    bounded at 120 — #385's misrecording, in a row the register counts as
+    declared and so never reports. Held here rather than in each wrapper, so
+    both wrappers, and anything else built on this, keep it.
+
     A contextvar, so a declaration reaches every call that runs inside it,
     and every Task created inside it, since a Task copies the context.
 
@@ -446,10 +471,11 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
             *no bound* is spelled ``None`` and a second spelling of it would be
             a state the columns lack.
     """
-    if seconds is None:
-        deadline = Deadline(declared=True, seconds=None)
-    else:
-        deadline = Deadline(declared=True, seconds=_bound(seconds, "deadline_in_force"))
+    bound = None if seconds is None else _bound(seconds, "deadline_in_force")
+    outer = _current_deadline.get()
+    if outer.seconds is not None and (bound is None or outer.seconds < bound):
+        bound = outer.seconds
+    deadline = Deadline(declared=True, seconds=bound)
     token = _current_deadline.set(deadline)
     try:
         yield
@@ -528,10 +554,12 @@ def without_deadline(coro: Coroutine[object, object, _T]) -> Coroutine[object, o
     it — ``pending = main()``, ``return main()``, ``coros.append(main())`` —
     ran undeclared under a static check that had read the block.
 
-    **Only at a root.** In a function that some caller runs under
-    :func:`with_deadline`, it would overwrite that caller's bound; the static
-    test refuses it in any function that anything in the tree calls or
-    names — another function, or module-level code — except the
+    **Only at a root.** *No deadline* is a statement about the whole process.
+    Below a root, inside a caller's :func:`with_deadline`, it would be false.
+    The runtime keeps the caller's tighter bound regardless
+    (:func:`deadline_in_force`), and the static test names the site: it
+    refuses this in any function that anything in the tree calls or names —
+    another function, or module-level code — except the
     ``asyncio.run(f(...))`` that starts the process.
 
     Raises:

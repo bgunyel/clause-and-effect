@@ -995,13 +995,16 @@ spellings measured green against them, is ADR 0007.
   declaration is true and costs nothing, and the rule that holds it then needs
   no reachability question.
 - **Never `without_deadline` below the root.** In a reusable function such as
-  `judge.probe_case`, it would overwrite the bound of any caller that ran it
-  under `with_deadline`.
+  `judge.probe_case`, it would claim *no deadline* inside a caller's bound.
+- **A declaration never loosens a bound already in force.** Nested, the row
+  records the tighter declared bound, the one that cuts the call off:
+  `with_deadline(120, ...)` inside `with_deadline(30, ...)` records 30, and
+  `without_deadline` inside a bound records the bound.
 
 All three wrappers — these two and `with_case` — are plain functions that
 refuse at the call. `with_deadline` refuses a bound that is not a positive
-finite real number (`None` included), and all three refuse anything that is
-not a coroutine. On a refusal, the coroutine passed in is closed, and so is
+finite real number (`None` included), `with_case` a case id that is not a
+non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
 every unstarted coroutine it holds as an argument, so nothing is reported as
 never awaited.
 
