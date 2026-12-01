@@ -1,13 +1,14 @@
 # The LLM call log
 
 > **Status: the logical-call half is built and wired; the attempt half's socket
-> is built and installed by nothing yet.** As of 2026-11-30:
+> is built and installed by the entry-point seam, which every entry point
+> enters.** As of 2026-12-01:
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport` and installed by no entry point yet |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; no seamed run has yet been observed live (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | `llm_call_sync()`, the seam that installs the socket patch from an entry point, a production caller of the repositories' `finish_run` (only tests call it; the seam is to extend it to write `llm_run.seam_*` from the counters the socket keeps on `RUN`), the enrichment sweep — so `llm_attempt` is never written, because nothing calls `socket_patch.install()`, the product path is not logged, every `llm_run` row keeps `finished_at` null and reads as a run that did not finish, and `SUM(llm_attempt.cost)` has no rows to sum |
+> | **Not built** | `llm_call_sync()`, so the product path writes no `llm_call` row (an OpenRouter request it makes is written as an attempt with a null `call_id`); case attribution and the deadline declaration (#435); the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -515,8 +516,9 @@ Five things contain that:
 1. It is installed only by an explicit call, `socket_patch.install()`, never on
    import, and at most once: the installer looks for its own mark on the method
    it would wrap, so two installs leave one wrapping. The one caller is to be
-   the entry-point seam ([#433](https://github.com/bgunyel/clause-and-effect/issues/433));
-   until it exists nothing installs it. It never uninstalls.
+   the entry-point seam ([#433](https://github.com/bgunyel/clause-and-effect/issues/433),
+   §*The entry-point seam*), and only when the log is enabled. It never
+   uninstalls.
 2. **It selects on exact host and path, and passes everything else on
    unchanged.** The table has one row, `openrouter.ai` +
    `/api/v1/chat/completions`, with the host matched by `url.host` equality and
@@ -561,8 +563,8 @@ Five things contain that:
    `engine.is_enabled()`, the gate `llm_call()` asks, and when it is false the
    request goes to the original `send` exactly as the caller made it: nothing
    counted, no header added, no row, and no run built, since building one runs
-   git. The seam should install the patch only when the log is enabled, too;
-   this gate does not depend on it.
+   git. The seam installs the patch only when the log is enabled, too; this
+   gate does not depend on it.
 
 The socket's writers open the run before their first row, as the recorder does
 before its first call row. A process whose every request bypasses the wrapper
@@ -574,6 +576,77 @@ The header condition is recorded per row — `llm_call.seam_matched`,
 from those columns, never from a date. Judged runs before the socket shipped
 have no attempt rows and are headerless by construction; that date bounds the
 log, not the condition.
+
+### The entry-point seam
+
+**Built in `src/call_log_run.py`** (#433, decided on #12): `async with
+call_log_run()` in an entry point that runs `asyncio.run`, `with
+call_log_run_sync()` in one that does not. It owns the run boundary — opening
+as well as closing — the patch install, the exit sweep's hook and the exit
+report. It sits beside `logging_setup.py` because logging is its only output
+channel, and every heavy import in it is deferred, so importing it costs the
+standard library.
+
+- **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
+  `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
+  starts fresh; then the warm-up; then `socket_patch.install()` **if
+  `is_enabled()`**. The install is never gated on the warm-up's result, which
+  is false for *enabled but unreachable* too, so one transient failure at
+  process start cannot leave a whole run uncaptured. With the log disabled the
+  seam installs nothing and logs exactly one INFO line, *Call log disabled (no
+  DB_URL, or a test run) — capture not installed.*, and nothing else: HTTP is
+  left as the caller made it.
+- **Normal exit.** `finish_run` if, and only if, the run row was written. It
+  stamps `finished_at` and writes `llm_run.seam_matched` and `seam_unmatched`
+  from the socket's counters on `RUN`. Then the sweep hook, a no-op until
+  #436.
+- **`finally`.** Two INFO lines, `LEDGER.report()` and the seam counters' —
+  *Call log seam: N requests matched, M passed through, K attempt rows
+  written.*, with *J matched requests have no attempt row.* appended when K is
+  below N — then dispose. Each step is guarded, so a failing report costs the
+  report and not the dispose. The unattributed-case line is #435's to add.
+- **An exceptional exit is not finished.** The body's exception, `SystemExit`
+  and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
+  reports and disposes, and is re-raised. So an entry point calls `sys.exit`
+  after the block, and the `sys.exit(main())` entry points were rewritten to
+  do so.
+- **Re-entry** is a depth counter. A nested seam warns and does nothing else;
+  the outer one owns the run.
+- **The async seam disposes both engines** — the socket builds the sync one
+  for a sync client inside an async run — and the sync seam only its own.
+- **It never uninstalls the patch**, and disposes the engines: after the
+  outermost block the patch is live with no engine. Nothing runs model calls
+  after the seam in production; the test suite does, under `is_enabled()`
+  false, where the patch writes nothing.
+
+**The seam's patch is the innermost wrapper of `send`.** It is installed
+before `main()`'s body, and the probes that patch `httpx` themselves —
+`probe_wire_params`, `probe_retry_visibility`, `probe_header_ab`,
+`probe_three_shape_pool` — do so inside it. So `probe_retry_visibility`'s
+attempt rows record the true upstream status under the 500s its report shows;
+its docstring says so.
+
+**Adoption is universal, and checked twice.** Every tracked file under
+`src/` and `scripts/` with a `__main__` block enters the seam — 26 at
+2026-12-01, 17 async and 9 sync, not the 22 #12 counted, because four entry
+points were added since — with no predicate and no exemption
+list, since the seam costs a third of a second where it is unnecessary.
+`tests/test_call_log_run_adoption.py` enumerates them with `git ls-files` and
+`ast`, derives the flavour from whether the file calls `asyncio.run`, and
+fails on any that does not enter the right one. At run time
+`build_structured_llm` warns once per process when the log is enabled and
+`entered()` is false — the seam's own flag, not the installer's.
+`.github/scripts/check_hooks_ci.py` has a `__main__` and is outside that scope:
+it is CI tooling for the hook suite and imports nothing from `src/`.
+
+**Two consequences of universal adoption.** Every entry point now configures
+logging, so a probe that used to `print` alone also shows `httpx`'s INFO
+request lines and the seam's two report lines on stdout. And
+`score_retrieval`, whose logger must be on stderr, calls `setup_logging`
+before entering the seam, because the first call's stream is the one that
+stays. `src/main_dev.py`'s bare `llm.invoke` smoke call bypasses `llm_call()`
+and writes an attempt with a null `call_id`: expected, and the way a bypass
+reports itself.
 
 ### When `send` raises, and the deadline it raised under
 
@@ -1009,8 +1082,9 @@ achievable: an unreachable database must cause skipped writes, not a stalled run
 attempted, written and failed, plus a count per exception type. It is per
 process rather than per run, because that is what a process can honestly claim:
 `llm_run` is a database row, and a run whose writes all failed has no row to
-attach a count to. `LEDGER.report()` is the one line an entry point logs at the
-end, and a run that attempted nothing says so rather than reporting *0 of 0*,
+attach a count to. `LEDGER.report()` is the first of the two lines the
+entry-point seam logs at the end of every enabled run (§*The entry-point seam*,
+#433), and a run that attempted nothing says so rather than reporting *0 of 0*,
 which reads as success to someone skimming.
 
 **Departure 5 — the first failure of each kind is logged, not every failure.**
@@ -1949,33 +2023,22 @@ match, and no number was spent.
 
 ## Known gaps
 
-- **Only the logical-call half captures.** The async `llm_call()` wrapper and
-  the capture contexts (`src/db/capture/`) are built and wired at all five
-  judge stages. With the schema live since 2026-11-30 (#431), a judged run with
-  `DB_URL` set should write an `llm_run` row and an `llm_call` row per logical
-  call. That is **reasoned** from the code (`src/llm/call.py` →
-  `recorder.record_call`), not observed live: a wrapper-built `llm_call` row has
-  landed at head only on the throwaway Postgres 17 (#428), and the live
+- **No seamed run has been observed live.** Every entry point now enters the
+  seam (§*The entry-point seam*, #433), so a run with `DB_URL` set should
+  install the socket, write an `llm_run` row, `llm_call` rows from the five
+  judge stages and `llm_attempt` rows from every OpenRouter completion, stamp
+  `finished_at` and `llm_run.seam_*` on a normal exit, and log the ledger's and
+  the seam counters' lines. That is **reasoned** from the code and tested over
+  fakes and `httpx.MockTransport`, not observed: a wrapper-built `llm_call` row
+  has landed at head only on the throwaway Postgres 17 (#428), the live
   repository writes were observed on 2026-08-26 at the first revision's column
-  set. A refusal only the live instance makes would be counted in `LEDGER`, not
-  raised, and no entry point reports that count yet (#447), so the first judged
-  run with `DB_URL` set is the observation, and its rows want counting. The
-  socket patch is built (#432) and tested only over `httpx.MockTransport`
-  replaying the committed bodies; it has never seen live OpenRouter traffic.
-  `llm_call_sync()`, the seam that installs the patch from an entry point, a
-  production caller of the repositories' `finish_run` (the seam is to extend
-  `finish_run` to write `llm_run.seam_*` from `RUN`'s counters), and the
-  enrichment sweep are unbuilt. So `llm_attempt` is never written, the product
-  path is not logged, and each `llm_call` row carries `seam_matched = 0` and
-  `request_timeouts = []` because no installed socket reached its tally. And `AsyncCallLog.finish_run` and `SyncCallLog.finish_run`
-  (`src/db/repos/call_log.py`, over `statements.finish_run`) have no production
-  caller: nothing in `src/` outside `src/db/repos/` calls them, only
-  `tests/test_db_repos.py` does. So every `llm_run` row a judged run writes
-  keeps `finished_at` null, which the map (§*Schema*, `llm_run`) and
-  `statements.finish_run`'s docstring give the meaning *a run that did not
-  finish*: until a production caller exists, no read can tell a completed run
-  from a crashed one. Until these exist, this document is still
-  partly a specification.
+  set, and the socket has never seen live OpenRouter traffic. The first seamed
+  run with `DB_URL` set is the observation, and its exit report, set against a
+  row count, is what to read. `llm_call_sync()` (#434) and the enrichment sweep
+  (#436) are unbuilt, so the product path writes attempts and no call rows,
+  and no attempt row is enriched. Rows written before the seam existed keep
+  `finished_at` and `llm_run.seam_*` null, and read as runs that did not
+  finish.
 - **The repository layer is unexercised under concurrency.** Every latency
   figure here is single-threaded, and eight panelists contending for a pool of
   five have not been measured. The `enrich_attempts` transaction in particular
@@ -2011,9 +2074,7 @@ match, and no number was spent.
   §*The enrichment sweep* holds of no statement built today; the sweep step adds
   the outcome and the deferring builder together. It no longer writes
   `native_finish_reason` or `generation_time`, which are phase 1 and would
-  otherwise be erased by every stamp. `llm_run.seam_matched` and
-  `seam_unmatched` are likewise null on every row until the seam extends
-  `finish_run` and production code calls it (the first bullet above).
+  otherwise be erased by every stamp.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -2102,8 +2163,11 @@ that added it (#432), by `tests/test_db_socket.py`, which replays the committed
 OpenRouter bodies, and none against live OpenRouter. It was mutation-swept in
 review on #432's pull request, and the mutants that survived there are filed
 as [#449](https://github.com/bgunyel/clause-and-effect/issues/449) rather than
-fixed. Every statement about its seam, `llm_call_sync()`, a production
-caller of the repositories' `finish_run` and the enrichment sweep is still a
+fixed. The entry-point seam's statements were checked against the code at the
+commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
+the repository and engine boundary, and by the static
+`tests/test_call_log_run_adoption.py`; no seamed run has been observed live.
+Every statement about `llm_call_sync()` and the enrichment sweep is still a
 specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than

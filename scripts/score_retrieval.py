@@ -60,6 +60,7 @@ from src.eval.retrieval import (
     score_article_level,
     score_chunk_level,
 )
+from src.call_log_run import call_log_run_sync
 from src.logging_setup import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -73,17 +74,6 @@ def main() -> None:
     args = ap.parse_args()
     if args.top_k < 1:
         ap.error("--top-k must be at least 1")
-
-    # stderr, not the stdout default: the report on stdout is this script's
-    # product, and a redirect of it must not collect the progress counter.
-    #
-    # First call wins — `setup_logging` is idempotent in its stream too, so this
-    # only holds while nothing configures logging ahead of it. Nothing on this
-    # import graph does: the other callers are scripts and `migrations/env.py`,
-    # none of which this imports. An import-time caller added under `src/` would
-    # take the stdout default and put the progress counter back in the report,
-    # silently, which is the failure this line exists to prevent.
-    setup_logging(stream=sys.stderr)
 
     settings = get_settings()
     cases = load_tier1()
@@ -148,4 +138,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # stderr, not the stdout default: the report on stdout is this script's
+    # product, and a redirect of it must not collect the progress counter.
+    #
+    # First call wins — `setup_logging` is idempotent in its stream too — so
+    # this is called *before* the call-log seam, which calls `setup_logging()`
+    # with the stdout default on entry. Inside the seam it would be a no-op, and
+    # the seam's own report lines and the progress counter would land in the
+    # report, silently, which is the failure this line exists to prevent. The
+    # same holds for any import-time caller added under `src/`.
+    setup_logging(stream=sys.stderr)
+    with call_log_run_sync():
+        main()

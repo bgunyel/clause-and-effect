@@ -47,6 +47,7 @@ from src.eval.dataset import (
     load_gdpr_articles,
     load_tier1,
 )
+from src.call_log_run import call_log_run_sync
 
 Severity = Literal["error", "warning"]
 
@@ -383,4 +384,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with call_log_run_sync():
+        main()

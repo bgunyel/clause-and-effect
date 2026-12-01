@@ -65,6 +65,7 @@ from pydantic import BaseModel, Field
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run
 
 logger = logging.getLogger(__name__)
 
@@ -604,5 +605,11 @@ async def main() -> None:
         logger.info("report written to %s", args.out)
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

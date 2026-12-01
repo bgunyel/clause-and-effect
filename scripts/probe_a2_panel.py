@@ -96,6 +96,7 @@ from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -639,5 +640,11 @@ async def main() -> None:
     print(f"\nreport written to {path}")
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

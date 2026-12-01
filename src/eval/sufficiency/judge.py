@@ -33,6 +33,7 @@ from src.eval.sufficiency.stage_a import decompose
 from src.eval.sufficiency.stage_b import answer_blind, span_is_verbatim
 from src.eval.sufficiency.stage_c import adjudicate
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 
 async def probe_case(
@@ -148,5 +149,11 @@ async def main():
           + (f", {unpriced} of them unpriced and excluded" if unpriced else ""))
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

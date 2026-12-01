@@ -243,10 +243,10 @@ class LlmRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     hostname: Mapped[str] = mapped_column(String, nullable=False)
 
-    # What the socket patch saw over the whole process (#15), to be written at
-    # `finish_run` beside `finished_at` — so null, like it, on a run that did
-    # not finish normally. `statements.finish_run` writes `finished_at` only
-    # until the seam is built, so today these are null on every row.
+    # What the socket patch saw over the whole process (#15), written by the
+    # entry-point seam at `finish_run` beside `finished_at` (#433) — so null,
+    # like it, on a run that did not finish normally, and on every row written
+    # before the seam existed.
     # `seam_matched` is what the patch *saw* against `COUNT(llm_attempt)`'s
     # what *landed*: `calls > 0, matched = 0` is blind,
     # `matched > 0, attempts = 0` is storage loss, `calls = 0` is no traffic.

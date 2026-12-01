@@ -4,9 +4,9 @@ Tests for the console handler installed by the command-line entry points.
 The claim under test is *where a record goes*, which is the whole reason the
 parameter exists: `score_retrieval` prints its report to stdout by hand and logs
 only diagnostics, so a logger on stdout would drop progress lines into whatever
-a redirect of the report captures. The seven other callers — the five probe
-scripts, `src.scripts.index_documents` and `migrations/env.py` — log the report
-itself and must keep the stdout default.
+a redirect of the report captures. Every other caller — each entry point,
+through the call-log seam, and `migrations/env.py` — keeps the stdout default,
+and those that log their report must.
 
 No expected value here is obtained by calling `setup_logging` — the streams are
 named directly and the handler count and level are literals.
@@ -37,7 +37,7 @@ def _restore_root_logger():
 
 def test_the_default_stream_is_stdout():
     """
-    The seven default callers emit their report *through* the logger, and that
+    The callers that log their report emit it *through* the logger, and that
     report was on stdout when it was `print`. Defaulting anywhere else would
     silently change what a redirect of those scripts captures.
     """

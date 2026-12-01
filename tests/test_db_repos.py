@@ -269,10 +269,32 @@ def test_a_run_insert_does_nothing_when_the_run_is_already_open():
 
 
 def test_finishing_a_run_carries_updated_at():
-    compiled = sql(statements.finish_run(RUN_ID, WHEN))
+    compiled = sql(statements.finish_run(RUN_ID, WHEN, seam_matched=3, seam_unmatched=1))
 
     assert "UPDATE llm_run SET" in compiled
     assert "updated_at=now()" in compiled
+
+
+def test_finishing_a_run_writes_the_seam_counters_beside_finished_at():
+    """
+    ``llm_run.seam_*`` are written at ``finish_run`` and nowhere else (#15, #433),
+    so they are null exactly where ``finished_at`` is: on a run that did not
+    finish normally. **The whole SET list and the bound values**, so a counter
+    that went unwritten, or was written under the other's name, is red.
+    """
+    statement = statements.finish_run(RUN_ID, WHEN, seam_matched=3, seam_unmatched=1)
+    compiled = statement.compile(dialect=postgresql.dialect())
+    set_clause = str(compiled).split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+
+    assert set_clause == (
+        "finished_at=%(finished_at)s::TIMESTAMP WITH TIME ZONE, "
+        "seam_matched=%(seam_matched)s::INTEGER, "
+        "seam_unmatched=%(seam_unmatched)s::INTEGER, "
+        "updated_at=now()"
+    )
+    assert {k: compiled.params[k] for k in ("finished_at", "seam_matched", "seam_unmatched")} == {
+        "finished_at": WHEN, "seam_matched": 3, "seam_unmatched": 1,
+    }
 
 
 def test_enriching_an_attempt_carries_updated_at():
@@ -471,7 +493,9 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     unreachable(monkeypatch)
 
     assert resolve(enabled_log.record_run(a_run())) is False
-    assert resolve(enabled_log.finish_run(RUN_ID, WHEN)) is False
+    assert resolve(enabled_log.finish_run(
+        RUN_ID, WHEN, seam_matched=0, seam_unmatched=0
+    )) is False
     assert resolve(enabled_log.record_call(a_call())) is False
     assert resolve(enabled_log.record_attempt(an_attempt())) is False
     assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []

@@ -30,6 +30,8 @@ now cost nothing to name where they are used.
 """
 from __future__ import annotations
 
+import logging
+
 from typing import TYPE_CHECKING, Any, Dict, Generic, TypeVar, TypedDict, cast
 
 from pydantic import BaseModel, ValidationError
@@ -39,6 +41,64 @@ from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA, TOOL_CALL_AUTO
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.runnables import Runnable
+
+logger = logging.getLogger(__name__)
+
+# Lowered once per process by `_warn_outside_the_seam`; see it.
+_warned_outside_the_seam = False
+
+
+def _warn_outside_the_seam() -> None:
+    """
+    Warn, once per process, when a model is built with the call log enabled and
+    no entry-point seam open (#12, #433).
+
+    **Here, and not in** :func:`~src.llm.call.llm_call`: four probe call sites
+    reach this function without reaching the wrapper, so it is the deepest point
+    this repository owns that every bypasser passes through (``get_llm`` is
+    ``ai_common``'s). It asks :func:`src.call_log_run.entered` — the seam's own
+    flag, not the installer's, because a hand-rolled install would satisfy
+    ``installed()`` while skipping the run's finish and its report.
+
+    Needs no list of entry points: one that never builds a model never asks.
+    The static net beside it, ``tests/test_call_log_run_adoption.py``, catches
+    the omission before a probe spends money; this one catches what a static
+    check cannot — a notebook, an interactive session, an entry point outside
+    ``src/`` and ``scripts/``.
+
+    **The order of the three checks is the cost order.** The flag and
+    :func:`entered` are free; ``is_enabled()`` imports :mod:`src.db.engine`
+    (SQLAlchemy, 0.28 s), which the ``get_llm`` import after it dwarfs. Gated on
+    ``is_enabled()``, so the suite and a fresh clone stay quiet. The entry point
+    is named by ``_entry_point()`` and not by the run row, whose construction
+    shells out to git. **Never raises**: it is on every model build's path.
+    """
+    global _warned_outside_the_seam
+    if _warned_outside_the_seam:
+        return
+    try:
+        from src.call_log_run import entered
+
+        if entered():
+            return
+        from src.db import engine as engine_module
+
+        if not engine_module.is_enabled():
+            return
+        from src.db.capture.context import _entry_point
+
+        _warned_outside_the_seam = True
+        logger.warning(
+            "%s built a model with the call log enabled and no call_log_run() "
+            "open: its attempts are not captured, and its run is neither "
+            "finished nor reported. Enter the seam around the entry point's main().",
+            _entry_point(),
+        )
+    except Exception as exc:  # noqa: BLE001 — a diagnostic never fails a build
+        logger.warning(
+            "Could not check for the call log seam (%s: %s).", type(exc).__name__, exc
+        )
+
 
 # The structured-output shape one call returns. Each call site has its own.
 _SchemaT = TypeVar("_SchemaT", bound=BaseModel)
@@ -157,6 +217,8 @@ def build_structured_llm(
             f"channel: got {mode!r}. Choose one in `llm_config.structured_output` "
             f"— it is a measurement about the model, not a default."
         )
+
+    _warn_outside_the_seam()
 
     # Deferred deliberately — see the module docstring. This is the line that
     # costs langchain → transformers → torch, and it is paid on first call

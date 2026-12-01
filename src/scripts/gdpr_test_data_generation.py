@@ -6,6 +6,7 @@ from pathlib import Path
 from ai_common import calculate_token_cost, get_llm
 from src.config import get_settings
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 
 TIER_ONE_INSTRUCTIONS = """
@@ -165,8 +166,14 @@ async def generate_tier_one_dataset():
         await asyncio.gather(*[process_article(article, llm_list, data_dir, semaphore) for article in batch])
 
 
+async def _run() -> None:
+    """The generation inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await generate_tier_one_dataset()
+
+
 def main():
-    asyncio.run(generate_tier_one_dataset())
+    asyncio.run(_run())
 
 if __name__ == '__main__':
     main()

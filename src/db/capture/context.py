@@ -192,10 +192,16 @@ class RunRegistry:
     **The seam counters are the run's half of the header condition** (#15):
     ``seam_matched`` counts every request the socket captured in this process,
     inside a call or not, and ``seam_unmatched`` every request it saw and passed
-    through. They are in-process counts for the entry-point seam to write at
-    ``finish_run`` into the ``llm_run`` columns of the same names. Those *do*
+    through. They are in-process counts that the entry-point seam
+    (:mod:`src.call_log_run`) writes at ``finish_run`` into the ``llm_run``
+    columns of the same names. Those *do*
     take a lock — they are plain increments, held for nothing but the
-    increment, and the sync client may be on any thread. ``unattributed`` is the
+    increment, and the sync client may be on any thread. ``attempts_written``
+    counts the attempt rows the repository reported landed, under the same lock;
+    the seam's exit report sets it against ``seam_matched`` (#433), so a
+    matched request whose row was lost is a number rather than a subtraction
+    nobody does. It is not written to ``llm_run``: ``COUNT(llm_attempt)`` is
+    that column, and a stored copy could only disagree with it. ``unattributed`` is the
     ``seq`` of an attempt outside any call: its order among this run's
     unattributed attempts, the only order the socket can give a request it
     cannot attribute.
@@ -221,6 +227,7 @@ class RunRegistry:
         self._lock = threading.Lock()
         self.seam_matched = 0
         self.seam_unmatched = 0
+        self.attempts_written = 0
         self.unattributed = 0
 
     def count_matched(self, *, attributed: bool) -> int | None:
@@ -240,6 +247,11 @@ class RunRegistry:
         with self._lock:
             self.seam_unmatched += 1
 
+    def count_attempt_written(self) -> None:
+        """Count one attempt row the repository reported written."""
+        with self._lock:
+            self.attempts_written += 1
+
     def row(self):
         """The ``LlmRun`` for this process, built once, on first ask, by one thread."""
         with self._build_lock:
@@ -255,6 +267,7 @@ class RunRegistry:
         with self._lock:
             self.seam_matched = 0
             self.seam_unmatched = 0
+            self.attempts_written = 0
             self.unattributed = 0
 
 

@@ -64,6 +64,7 @@ from src.eval.sufficiency.llm import (
 )
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 # What the probe asks for, and what it must get back. Both values are fixed here
 # rather than derived, so this file states the expectation instead of computing
@@ -244,6 +245,12 @@ def manual_test() -> None:
     dummy = -32
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())
     #manual_test()

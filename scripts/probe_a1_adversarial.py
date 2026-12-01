@@ -35,6 +35,7 @@ from typing import List, Optional
 from scripts.probe_spend import format_spend
 from src.eval.sufficiency.stage_a1 import A1_INSTRUCTIONS, write_shortest_answer
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 
 @dataclass(frozen=True)
@@ -218,5 +219,11 @@ async def main() -> None:
     print(format_spend(responses))
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

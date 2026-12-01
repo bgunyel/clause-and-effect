@@ -58,6 +58,17 @@ The callback is passed through `config=` rather than attached at construction.
 For counting events the two are equivalent — config propagates down to the chat
 model — and construction-time attachment is what the design will actually do.
 
+**With `DB_URL` set, the call log's attempt rows disagree with this report, and
+neither is wrong.** The call-log seam (`src/call_log_run.py`, #433) installs its
+socket patch before `main()` runs, and `_intercepting` wraps `send` inside
+`main()`, so the fault injector sits *outside* the seam's patch, which is
+closest to the real send. The seam's `llm_attempt` rows therefore record the
+true upstream status of each forwarded request — mostly 200s — while this
+report shows the injected 500s and the retries they caused. Read `llm_attempt`
+for a run of this probe as successful attempts under a call that retried; that
+is not a call-log bug (#12). The layering is deliberate: a fault injector
+inside the recorder would have the log record fabricated failures as real.
+
 Run:
 
     uv run python -m scripts.probe_retry_visibility
@@ -76,6 +87,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run
 
 logger = logging.getLogger(__name__)
 
@@ -482,5 +494,11 @@ async def main() -> None:
     )
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

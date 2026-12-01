@@ -46,6 +46,7 @@ import httpx
 
 from src.config import get_settings
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -237,4 +238,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with call_log_run_sync():
+        main()
