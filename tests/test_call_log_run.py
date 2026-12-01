@@ -243,8 +243,8 @@ def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: 3 of 3 writes landed.",
         "Call log seam: 3 requests matched, 2 passed through, 3 attempt rows written.",
-        "Call log: every judge call named its case.",
-        "Call log: every judge call declared its outer deadline.",
+        "Call log: no judge call was made, so no case was checked.",
+        "Call log: no judge call was made, so no outer deadline was checked.",
     ]
 
 
@@ -267,13 +267,14 @@ def test_the_report_states_judge_calls_that_named_no_case(enabled, caplog, flavo
     """
     def body():
         for stage in ("A2", "A2", "C"):
-            UNATTRIBUTED.record(stage)
+            UNATTRIBUTED.observe(stage, forgotten=True)
+        UNATTRIBUTED.observe("B", forgotten=False)
 
     with caplog.at_level(logging.INFO, logger="src.call_log_run"):
         run_seam(flavour, body)
 
     assert [r.getMessage() for r in seam_records(caplog)][-2] == (
-        "Call log: 3 judge calls named no case (A2: 2, C: 1), written with a null case_id."
+        "Call log: 3 of 4 judge calls named no case (A2: 2, C: 1), written with a null case_id."
     )
 
 
@@ -285,13 +286,13 @@ def test_the_report_states_judge_calls_that_declared_no_outer_deadline(enabled, 
     """
     def body():
         for stage in ("B", "A2", "B"):
-            UNDECLARED_DEADLINES.record(stage)
+            UNDECLARED_DEADLINES.observe(stage, forgotten=True)
 
     with caplog.at_level(logging.INFO, logger="src.call_log_run"):
         run_seam(flavour, body)
 
     assert [r.getMessage() for r in seam_records(caplog)][-1] == (
-        "Call log: 3 judge calls declared no outer deadline (A2: 1, B: 2), written as undeclared."
+        "Call log: 3 of 3 judge calls declared no outer deadline (A2: 1, B: 2), written as undeclared."
     )
 
 
@@ -303,8 +304,8 @@ def test_a_run_does_not_inherit_the_registers_counts_of_the_last(enabled, flavou
     still readable after its block.
     """
     def first():
-        UNATTRIBUTED.record("B")
-        UNDECLARED_DEADLINES.record("C")
+        UNATTRIBUTED.observe("B", forgotten=True)
+        UNDECLARED_DEADLINES.observe("C", forgotten=True)
 
     run_seam(flavour, first)
     after_first = (UNATTRIBUTED.by_stage(), UNDECLARED_DEADLINES.by_stage())
@@ -354,8 +355,8 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
         "Call log: nothing was written (no writes were attempted).",
         "Call log seam: the socket patch was not installed, so no request was "
         "counted and no attempt row written.",
-        "Call log: every judge call named its case.",
-        "Call log: every judge call declared its outer deadline.",
+        "Call log: no judge call was made, so no case was checked.",
+        "Call log: no judge call was made, so no outer deadline was checked.",
     ]
 
 
@@ -382,8 +383,8 @@ def test_a_failed_install_writes_null_counters_and_says_the_socket_was_off(
         ("INFO", "Call log: nothing was written (no writes were attempted)."),
         ("INFO", "Call log seam: the socket patch was not installed, so no request was "
                  "counted and no attempt row written."),
-        ("INFO", "Call log: every judge call named its case."),
-        ("INFO", "Call log: every judge call declared its outer deadline."),
+        ("INFO", "Call log: no judge call was made, so no case was checked."),
+        ("INFO", "Call log: no judge call was made, so no outer deadline was checked."),
     ]
 
 
@@ -455,8 +456,8 @@ def test_opting_out_after_an_earlier_install_says_the_patch_stays_on(
                     "off; it stays on and attempt rows are written."),
         ("INFO", "Call log: 2 of 2 writes landed."),
         ("INFO", "Call log seam: 2 requests matched, 1 passed through, 2 attempt rows written."),
-        ("INFO", "Call log: every judge call named its case."),
-        ("INFO", "Call log: every judge call declared its outer deadline."),
+        ("INFO", "Call log: no judge call was made, so no case was checked."),
+        ("INFO", "Call log: no judge call was made, so no outer deadline was checked."),
     ]
 
 
@@ -496,8 +497,8 @@ def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: nothing was written (no writes were attempted).",
         "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
-        "Call log: every judge call named its case.",
-        "Call log: every judge call declared its outer deadline.",
+        "Call log: no judge call was made, so no case was checked.",
+        "Call log: no judge call was made, so no outer deadline was checked.",
     ]
 
 
@@ -527,8 +528,8 @@ def test_an_exceptional_exit_is_not_finished_and_still_reports_and_disposes(
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: 1 of 1 writes landed.",
         "Call log seam: 1 requests matched, 0 passed through, 1 attempt rows written.",
-        "Call log: every judge call named its case.",
-        "Call log: every judge call declared its outer deadline.",
+        "Call log: no judge call was made, so no case was checked.",
+        "Call log: no judge call was made, so no outer deadline was checked.",
     ]
     assert not seam.entered()
 

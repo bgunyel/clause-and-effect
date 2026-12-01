@@ -56,9 +56,9 @@ class WriteLedger:
 
         **Not once per failure.** An unreachable database fails every write in
         the run, and 150 identical warnings would bury the output the run exists
-        to produce — including, on a judged run, the findings themselves. The
-        first of each kind is a warning; the rest are counted and reported at
-        the end, which is the number that actually matters. ``where`` is
+        to produce — including, on a judged run, the findings themselves. Every
+        failure is counted, and the first of each kind is also a warning; the
+        count is reported at the end, which is the number that actually matters. ``where`` is
         :func:`~src.db.engine.safe_target` and never the URL.
         """
         kind = type(exc).__name__

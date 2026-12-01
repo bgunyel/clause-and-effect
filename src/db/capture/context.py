@@ -15,8 +15,9 @@ Three scopes, each with a different lifetime and a different owner:
   calls made without one.
 - **The outer deadline** is declared by whoever imposes it, with
   :func:`deadline_in_force`, because the wrapper cannot see a ``wait_for``
-  above it (#385, #435) — and declared ``None`` by every judged entry point
-  that imposes none, so that *undeclared* means only *forgotten*;
+  above it (#385, #435): a bound by :func:`with_deadline`, which imposes it
+  in the same act, and ``None`` by every judged entry point at its root, so
+  that *undeclared* means only *forgotten*;
   :data:`UNDECLARED_DEADLINES` counts the judge calls made without one.
 - **The call** is set by the wrapper for the duration of one model call, and
   **read by the socket patch**, which otherwise sees an HTTP request with no
@@ -34,6 +35,7 @@ reports it instead of missing it.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
 import numbers
@@ -192,9 +194,9 @@ def case_context(case_id: str | None) -> Iterator[None]:
         _current_case.reset(token)
 
 
-async def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> _T:
+def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> Coroutine[object, object, _T]:
     """
-    Await ``coro`` with ``case_id`` as the case of every model call inside it.
+    ``coro``, with ``case_id`` as the case of every model call inside it.
 
     **The form every case-iterating call site uses, and the only one** (#21).
     A coroutine does not snapshot the context when it is created; the Task
@@ -225,12 +227,17 @@ async def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> _T:
     (``src/eval/dataset.py``), so whether an id resolves in the golden set is
     decidable from the string.
 
+    **A plain function returning a coroutine, not a coroutine function** (#435
+    review round 2). As ``async def`` its check ran only when the result was
+    awaited, so ``gather(..., return_exceptions=True)`` turned the refusal into
+    a list element while the Task it refused ran on unattributed.
+
     Raises:
-        TypeError: when ``coro`` is not a coroutine — a Task or Future, say.
-            One of those copied its context when it was scheduled, before this
-            set the case, so its calls would write a null ``case_id`` under a
-            wrap that reads as attributing them (#458). Raised at the wrap, so
-            the mistake is found at its site and not later as null rows.
+        TypeError: at the call, when ``coro`` is not a coroutine — a Task or
+            Future, say. One of those copied its context when it was
+            scheduled, before this set the case, so its calls would write a
+            null ``case_id`` under a wrap that reads as attributing them
+            (#458).
     """
     if not inspect.iscoroutine(coro):
         raise TypeError(
@@ -238,21 +245,25 @@ async def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> _T:
             f"{type(coro).__name__}: a Task copied its context when it was "
             f"created, so the case set here would not reach it."
         )
+    return _with_case(case_id, coro)
+
+
+async def _with_case(case_id: str, coro: Coroutine[object, object, _T]) -> _T:
     with case_context(case_id):
         return await coro
 
 
 class ForgottenContext:
     """
-    How many judge calls were made with one of this module's contextvars
-    never set, by stage (#21, #435). Two instances, one per contextvar:
-    :data:`UNATTRIBUTED` for the case, :data:`UNDECLARED_DEADLINES` for the
-    outer deadline.
+    How many judge calls were made, and how many of them with one of this
+    module's contextvars never set, by stage (#21, #435). Two instances, one
+    per contextvar: :data:`UNATTRIBUTED` for the case,
+    :data:`UNDECLARED_DEADLINES` for the outer deadline.
 
     **Why it exists.** Each contextvar's default is a legitimate row value —
     ``None`` is the product path's ``case_id``, and *undeclared* is what every
     product row writes — so a judge call whose caller forgot :func:`with_case`
-    or :func:`deadline_in_force` writes a row that a product call could have
+    or a deadline declaration writes a row that a product call could have
     written. The table cannot tell the two apart; this count, kept where the
     judge's adapter can see the difference, can. ``stage_call`` feeds both,
     and only ``stage_call``: the product path never passes through the judge's
@@ -265,59 +276,85 @@ class ForgottenContext:
     and it sits here because what it counts is that this module's contextvar
     was never set.
 
-    **First of a stage is the caller's to warn about; the rest are counted.**
-    :meth:`record` says which, so the warning volume is bounded by the number
-    of stages however many sites forgot. Keying on stage collapses sites —
-    seven call sites in scope call ``tag_claims`` — which is accepted: the
-    static test names the site, and this only has to make the forgetting loud.
+    **Every forgotten call is counted, and the first of each stage is also
+    logged.** :meth:`observe` says when a call is its stage's first forgotten
+    one, so the warning volume is bounded by the number of stages however many
+    sites forgot. Keying on stage collapses sites — seven call sites in scope
+    call ``tag_claims`` — which is accepted: the static test names the site,
+    and this only has to make the forgetting loud.
+
+    **Every judge call is counted too**, so the report can say *how many* calls
+    it checked — and say that none was made, on a run that made none (#435
+    review round 2). Without it a product run, whose rows are all undeclared,
+    printed *every judge call declared its outer deadline*: vacuously true, and
+    read as a check of rows nobody checked.
 
     Locked for the reason :class:`RunRegistry`'s counters are: a few integer
     operations, from whatever thread or task.
     """
 
-    def __init__(self, all_set: str, forgotten: str) -> None:
+    def __init__(self, all_set: str, forgotten: str, none_made: str) -> None:
         self._lock = threading.Lock()
+        self._total = 0
         self._counts: dict[str, int] = {}
         self._all_set = all_set
         self._forgotten = forgotten
+        self._none_made = none_made
 
-    def record(self, stage: str) -> bool:
-        """Count one call made without the contextvar. ``True`` when it is its stage's first."""
+    def observe(self, stage: str, *, forgotten: bool) -> bool:
+        """
+        Count one judge call, and whether it was made with the contextvar unset.
+        ``True`` when it is its stage's first forgotten call.
+        """
         with self._lock:
+            self._total += 1
+            if not forgotten:
+                return False
             self._counts[stage] = self._counts.get(stage, 0) + 1
             return self._counts[stage] == 1
 
     def by_stage(self) -> dict[str, int]:
-        """The counts so far, by stage; empty when every call had it set."""
+        """The forgotten counts so far, by stage; empty when every call had it set."""
         with self._lock:
             return dict(self._counts)
 
+    def total(self) -> int:
+        """Every judge call observed, forgotten or not."""
+        with self._lock:
+            return self._total
+
     def report(self) -> str:
         """The register's line of the seam's exit report."""
-        counts = self.by_stage()
+        with self._lock:
+            total, counts = self._total, dict(self._counts)
+        if total == 0:
+            return self._none_made
         if not counts:
-            return self._all_set
+            return self._all_set.format(total=total)
         n = sum(counts.values())
         per_stage = ", ".join(f"{stage}: {k}" for stage, k in sorted(counts.items()))
         return self._forgotten.format(
-            n=n, calls="call" if n == 1 else "calls", per_stage=per_stage,
+            n=n, total=total, calls="call" if total == 1 else "calls", per_stage=per_stage,
         )
 
     def reset(self) -> None:
         with self._lock:
+            self._total = 0
             self._counts = {}
 
 
 # One of each per process, reset at the run boundary with `RUN` and the ledger.
 UNATTRIBUTED = ForgottenContext(
-    "Call log: every judge call named its case.",
-    "Call log: {n} judge {calls} named no case ({per_stage}), "
+    "Call log: every judge call named its case ({total} of {total}).",
+    "Call log: {n} of {total} judge {calls} named no case ({per_stage}), "
     "written with a null case_id.",
+    "Call log: no judge call was made, so no case was checked.",
 )
 UNDECLARED_DEADLINES = ForgottenContext(
-    "Call log: every judge call declared its outer deadline.",
-    "Call log: {n} judge {calls} declared no outer deadline ({per_stage}), "
+    "Call log: every judge call declared its outer deadline ({total} of {total}).",
+    "Call log: {n} of {total} judge {calls} declared no outer deadline ({per_stage}), "
     "written as undeclared.",
+    "Call log: no judge call was made, so no outer deadline was checked.",
 )
 
 
@@ -332,67 +369,140 @@ def current_deadline() -> Deadline:
     return _current_deadline.get()
 
 
+def _bound(seconds: object, where: str) -> float:
+    """
+    ``seconds`` as a positive finite float, or ``ValueError``.
+
+    ``bool`` is refused although Python counts it a number — ``True`` would be
+    recorded as a 1-second bound — and so is anything that is not a real
+    number (#458). The conversion is inside the ``try`` because ``float()`` of
+    an ``int`` past the float range raises ``OverflowError``, not a value it
+    could check (#435 review round 2: ``10**400``).
+    """
+    problem = None
+    if isinstance(seconds, bool) or not isinstance(seconds, numbers.Real):
+        problem = "it is not a real number"
+    else:
+        try:
+            value = float(seconds)
+        except (OverflowError, ValueError, TypeError):
+            problem = "it does not convert to a float"
+        else:
+            if not (math.isfinite(value) and value > 0):
+                problem = "it is not positive and finite"
+    if problem is not None:
+        raise ValueError(
+            f"{where}({seconds!r}): a declared deadline must be a positive, "
+            f"finite number of seconds, and {problem}."
+        )
+    return value
+
+
 @contextmanager
 def deadline_in_force(seconds: float | None) -> Iterator[None]:
     """
     Declare the outer deadline every model call underneath this runs under.
 
     **The wrapper cannot see an outer deadline, so the caller says it** (#385).
-    ``probe_a2_panel`` cuts each cell off with an ``asyncio.wait_for`` several
-    frames above :func:`~src.llm.call.llm_call`, around ``with_case``, the
-    stage and ``stage_call``; nothing the wrapper can read says so, and a call that deadline cut short would otherwise be a
-    ``TRANSPORT_PROBLEM`` with no bound beside it. Enter this around the
-    ``wait_for`` with the same number, and the call rows carry it.
+    A ``wait_for`` several frames above :func:`~src.llm.call.llm_call` leaves
+    nothing the wrapper can read, and a call that deadline cut short would
+    otherwise be a ``TRANSPORT_PROBLEM`` with no bound beside it.
 
     ``None`` declares *no outer deadline*, which is a statement; not entering
     this at all leaves the calls *undeclared*, which is the absence of one.
     The two are different rows (:class:`Deadline`).
 
-    **Where each is entered** (#435 review round 1). Every judged entry point
-    declares ``None`` once, at its root, beside ``call_log_run`` — a true
-    statement, not an added deadline — so that *undeclared* means only
-    *forgotten*, which :data:`UNDECLARED_DEADLINES` counts and the pin read
-    refuses. A bound is declared lexically around the ``wait_for`` that
-    imposes it, with the same expression, and overrides the root's ``None``
-    for the calls inside. ``None`` is never declared below the root: in a
-    function some caller wraps in a ``wait_for``, it would overwrite that
-    caller's bound. ``tests/test_case_attribution.py`` holds all three.
+    **In scope, this declares only** ``None``, **and only at a root** (#435
+    review rounds 1 and 2). Every judged entry point declares ``None`` once,
+    in ``_run`` beside ``call_log_run`` — a true statement, not an added
+    deadline — so that *undeclared* means only *forgotten*, which
+    :data:`UNDECLARED_DEADLINES` counts and the pin read refuses. ``None`` is
+    never declared below the root, where it would overwrite the bound of a
+    caller that imposes one. A bound is declared by :func:`with_deadline`,
+    which imposes it in the same act. Declaring one here, as a block around a
+    separate ``wait_for``, made the two meet only lexically, and a contextvar is
+    read where a coroutine *runs*: a ``wait_for`` built inside the block and
+    awaited after it ran under the root's ``None``, recording a call a 120 s
+    deadline cut short as *declared unbounded*. ``tests/test_case_attribution.py``
+    holds both rules. A bound is still accepted here, because
+    :func:`with_deadline` is built on it.
 
     **The declared bound, not the remaining budget.** A call made late under a
     90 s declaration records 90. What was left when it started is not what
     anybody chose, and comparing cells by it would compare scheduling.
 
-    A contextvar, so a declaration made before a ``gather`` or a ``wait_for``
-    reaches every call they run: their Tasks copy it.
+    A contextvar, so a declaration reaches every call that runs inside it,
+    and every Task created inside it, since a Task copies the context.
 
     Raises:
-        ValueError: on a bound that is not a positive finite number — at the
-            declaration, so a bad value is found on the first run and before a
-            model call is paid for. Zero and negatives are #385's; NaN and
-            infinity are refused too, because *no bound* is spelled ``None``
-            and a second spelling of it would be a state the columns lack.
-            So is anything that is not a real number, ``bool`` included,
-            which Python counts as one and which would otherwise record
-            ``True`` as a 1-second bound (#458).
+        ValueError: on a bound that is not a positive finite real number, at
+            the declaration, so a bad value is found on the first run and
+            before a model call is paid for (:func:`_bound`). Zero and
+            negatives are #385's; NaN and infinity are refused too, because
+            *no bound* is spelled ``None`` and a second spelling of it would be
+            a state the columns lack.
     """
     if seconds is None:
         deadline = Deadline(declared=True, seconds=None)
     else:
-        if (
-            isinstance(seconds, bool)
-            or not isinstance(seconds, numbers.Real)
-            or not (math.isfinite(seconds) and seconds > 0)
-        ):
-            raise ValueError(
-                f"deadline_in_force({seconds!r}): a declared deadline must be a "
-                f"positive, finite number of seconds; declare None for no deadline."
-            )
-        deadline = Deadline(declared=True, seconds=float(seconds))
+        deadline = Deadline(declared=True, seconds=_bound(seconds, "deadline_in_force"))
     token = _current_deadline.set(deadline)
     try:
         yield
     finally:
         _current_deadline.reset(token)
+
+
+def with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> Coroutine[object, object, _T]:
+    """
+    ``coro`` under an outer deadline of ``seconds``, imposed and declared at once.
+
+    **The only way a bound is imposed in scope** (#435 review round 2). The
+    returned coroutine enters :func:`deadline_in_force` with the bound and
+    awaits ``asyncio.wait_for(coro, seconds)`` inside it. From Python 3.12
+    ``wait_for`` awaits a coroutine directly, in the current Task, under
+    ``asyncio.timeout`` (earlier versions wrapped it in a Task created there,
+    which copies the declaration too), so ``coro`` and everything it starts
+    runs inside the declaration, wherever the returned coroutine is awaited: built in one place and awaited in another, the bound still
+    reaches the rows. That is the property the lexical pairing it replaced
+    could not have, and why no static clause has to ask where it is awaited.
+
+    The same plain-function shape as :func:`with_case`, for the same reason:
+    a refusal is raised at the call, not when the result is awaited.
+
+    Raises:
+        ValueError: when ``seconds`` is not a positive finite real number —
+            ``None`` included, since this imposes a deadline and *no deadline*
+            is declared at the root with ``deadline_in_force(None)``.
+        TypeError: when ``coro`` is not an unscheduled coroutine. A Task
+            copied its context when it was created, outside this declaration.
+
+        On either, a coroutine passed in is closed, so it is not reported as
+        never awaited.
+    """
+    try:
+        if seconds is None:
+            raise ValueError(
+                "with_deadline(None, ...): this imposes a deadline; declare no "
+                "deadline at the root with deadline_in_force(None)."
+            )
+        bound = _bound(seconds, "with_deadline")
+        if not inspect.iscoroutine(coro):
+            raise TypeError(
+                f"with_deadline({seconds!r}, ...) needs an unscheduled coroutine, "
+                f"got {type(coro).__name__}: a Task copied its context when it "
+                f"was created, outside this declaration."
+            )
+    except (ValueError, TypeError):
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise
+    return _with_deadline(bound, coro)
+
+
+async def _with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> _T:
+    with deadline_in_force(seconds):
+        return await asyncio.wait_for(coro, seconds)
 
 
 @contextmanager

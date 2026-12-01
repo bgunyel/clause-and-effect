@@ -23,7 +23,7 @@ import pytest
 from src.db import engine as engine_module
 from src.db.capture import context as context_module
 from src.db.capture import recorder
-from src.db.capture.context import deadline_in_force, reset_run, with_case
+from src.db.capture.context import deadline_in_force, reset_run, with_case, with_deadline
 from src.db.models import LlmRun
 from src.llm.call import llm_call, llm_call_sync
 
@@ -146,12 +146,15 @@ def test_with_case_refuses_a_task_that_already_copied_its_context(rows):
     """
     A Task snapshots the context when it is created, so a case set by
     ``with_case`` afterwards would not reach it and its row would read null
-    under a wrap that looks right (#458). Refused at the wrap instead.
+    under a wrap that looks right (#458). Refused at the call itself, not when
+    its result is awaited (#435 review round 2): under
+    ``gather(..., return_exceptions=True)`` a refusal raised on await became a
+    list element while the Task ran on.
     """
     async def main():
         task = asyncio.ensure_future(_one("early"))
         with pytest.raises(TypeError):
-            await with_case("gdpr_art5_case1", task)
+            with_case("gdpr_art5_case1", task)
         await task
 
     asyncio.run(main())
@@ -194,7 +197,9 @@ def test_a_declared_bound_reaches_the_row_as_that_bound(rows, flavour):
     assert (rows[0].outer_deadline_declared, rows[0].outer_deadline_seconds) == (True, 90.0)
 
 
-@pytest.mark.parametrize("seconds", [0, -1, -0.5, float("nan"), float("inf"), True, False, "90"])
+@pytest.mark.parametrize(
+    "seconds", [0, -1, -0.5, float("nan"), float("inf"), True, False, "90", 10**400],
+)
 def test_a_bound_that_is_not_a_positive_finite_number_raises_before_any_call(rows, seconds):
     """
     #385: a declaration of 0 or less raises at the declaration, so the bug is
@@ -202,7 +207,9 @@ def test_a_bound_that_is_not_a_positive_finite_number_raises_before_any_call(row
     infinity too: *no bound* is spelled ``None``, and a second spelling of it
     would be a fourth state the three-state columns cannot hold. A ``bool``,
     which Python counts as a number, and a string are refused as ``ValueError``
-    too, so a bound is either recorded as what it says or refused (#458).
+    too, so a bound is either recorded as what it says or refused (#458). So is
+    an ``int`` past the float range, which ``float()`` refuses with
+    ``OverflowError`` (#435 review round 2).
     """
     invoked = []
 
@@ -261,6 +268,81 @@ def test_gathered_calls_inherit_the_declaration_they_were_gathered_under(rows):
     assert [(r.outer_deadline_declared, r.outer_deadline_seconds) for r in rows] == [
         (True, 240.0), (True, 240.0),
     ]
+
+
+# --------------------------------------------------------------------------
+# with_deadline: a bound imposed and declared in one act
+# --------------------------------------------------------------------------
+
+
+def test_with_deadline_records_its_bound_wherever_its_coroutine_is_awaited(rows):
+    """
+    N1 of #435 review round 2, at run time. Built inside a root's ``None``
+    and awaited after it, or built and awaited outside any declaration, the
+    call records the bound ``with_deadline`` imposed: the declaration is made
+    where the coroutine runs, not where it was written.
+    """
+    async def main():
+        with deadline_in_force(None):
+            pending = with_deadline(120, _one("built inside, awaited after"))
+        await pending
+        await with_deadline(30, _one("outside any declaration"))
+
+    asyncio.run(main())
+
+    assert [(r.call_metadata["prompt"], r.outer_deadline_declared, r.outer_deadline_seconds)
+            for r in rows] == [
+        ("built inside, awaited after", True, 120.0),
+        ("outside any declaration", True, 30.0),
+    ]
+
+
+def test_with_deadline_imposes_the_deadline_it_declares():
+    class Slow(_Runnable):
+        async def ainvoke(self, prompt):
+            await asyncio.sleep(5)
+
+    async def main():
+        await with_deadline(0.01, llm_call(Slow(), "p", model_params=MODEL_PARAMS, stage="A2"))
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(main())
+
+
+@pytest.mark.parametrize("seconds", [None, 0, -1, float("inf"), True, "90", 10**400])
+def test_with_deadline_refuses_a_bad_bound_at_the_call_and_closes_the_coroutine(seconds):
+    async def never():
+        raise AssertionError("ran")
+
+    coro = never()
+
+    with pytest.raises(ValueError):
+        with_deadline(seconds, coro)
+
+    assert coro.cr_frame is None  # closed, so never reported as never awaited
+
+
+def test_with_deadline_says_where_no_deadline_is_declared():
+    """``None`` is refused with the message that names the root's declaration, not as a non-number."""
+    async def never():
+        pass
+
+    coro = never()
+
+    with pytest.raises(ValueError, match=r"declare no deadline at the root with deadline_in_force\(None\)"):
+        with_deadline(None, coro)
+
+
+def test_with_deadline_refuses_a_task_at_the_call(rows):
+    async def main():
+        task = asyncio.ensure_future(_one("early"))
+        with pytest.raises(TypeError):
+            with_deadline(30, task)
+        await task
+
+    asyncio.run(main())
+
+    assert [(r.outer_deadline_declared, r.outer_deadline_seconds) for r in rows] == [(False, None)]
 
 
 # --------------------------------------------------------------------------
@@ -340,12 +422,12 @@ def test_an_undeclared_stage_call_warns_once_per_stage_and_counts_the_rest(judge
     assert judge_records(caplog) == [
         ("WARNING", "stage C: a judge call was made under no declared outer "
                     "deadline; enter deadline_in_force(None) at the entry point, "
-                    "or deadline_in_force(seconds) around the wait_for that "
-                    "imposes one. Further undeclared C calls are counted, not logged."),
+                    "or impose the deadline with with_deadline(seconds, ...). "
+                    "Further undeclared C calls are counted, not logged."),
         ("WARNING", "stage A2: a judge call was made under no declared outer "
                     "deadline; enter deadline_in_force(None) at the entry point, "
-                    "or deadline_in_force(seconds) around the wait_for that "
-                    "imposes one. Further undeclared A2 calls are counted, not logged."),
+                    "or impose the deadline with with_deadline(seconds, ...). "
+                    "Further undeclared A2 calls are counted, not logged."),
     ]
     assert UNDECLARED_DEADLINES.by_stage() == {"C": 2, "A2": 1}
     assert UNATTRIBUTED.by_stage() == {}
@@ -356,8 +438,7 @@ def test_a_case_wrapped_declared_stage_call_is_neither_warned_nor_counted(judged
 
     async def main():
         await judged("A2", "gdpr_art5_case1")
-        with deadline_in_force(90):
-            await judged("C", "synthetic:a2_examples_1", declared=False)
+        await with_deadline(90, judged("C", "synthetic:a2_examples_1", declared=False))
 
     with caplog.at_level(logging.INFO, logger="src.eval.sufficiency.llm"):
         asyncio.run(main())
@@ -365,6 +446,7 @@ def test_a_case_wrapped_declared_stage_call_is_neither_warned_nor_counted(judged
     assert judge_records(caplog) == []
     assert UNATTRIBUTED.by_stage() == {}
     assert UNDECLARED_DEADLINES.by_stage() == {}
+    assert (UNATTRIBUTED.total(), UNDECLARED_DEADLINES.total()) == (2, 2)
     assert [r.case_id for r in rows] == ["gdpr_art5_case1", "synthetic:a2_examples_1"]
 
 
@@ -377,31 +459,57 @@ def test_the_product_path_is_never_counted(judged):
 
     assert UNATTRIBUTED.by_stage() == {}
     assert UNDECLARED_DEADLINES.by_stage() == {}
+    assert (UNATTRIBUTED.total(), UNDECLARED_DEADLINES.total()) == (0, 0)
 
 
-@pytest.mark.parametrize("register, counts, line", [
-    ("UNATTRIBUTED", {}, "Call log: every judge call named its case."),
-    ("UNATTRIBUTED", {"A2": 3, "B": 1},
-     "Call log: 4 judge calls named no case (A2: 3, B: 1), written with a null case_id."),
-    ("UNATTRIBUTED", {"C": 1},
-     "Call log: 1 judge call named no case (C: 1), written with a null case_id."),
-    ("UNDECLARED_DEADLINES", {}, "Call log: every judge call declared its outer deadline."),
-    ("UNDECLARED_DEADLINES", {"B": 2, "A1": 1},
-     "Call log: 3 judge calls declared no outer deadline (A1: 1, B: 2), "
+@pytest.mark.parametrize("register, made, forgotten, line", [
+    ("UNATTRIBUTED", {}, {}, "Call log: no judge call was made, so no case was checked."),
+    ("UNATTRIBUTED", {"A2": 2}, {}, "Call log: every judge call named its case (2 of 2)."),
+    ("UNATTRIBUTED", {"A2": 1, "C": 5}, {"A2": 3, "B": 1},
+     "Call log: 4 of 10 judge calls named no case (A2: 3, B: 1), written with a null case_id."),
+    ("UNATTRIBUTED", {}, {"C": 1},
+     "Call log: 1 of 1 judge call named no case (C: 1), written with a null case_id."),
+    ("UNDECLARED_DEADLINES", {}, {},
+     "Call log: no judge call was made, so no outer deadline was checked."),
+    ("UNDECLARED_DEADLINES", {"B": 7}, {},
+     "Call log: every judge call declared its outer deadline (7 of 7)."),
+    ("UNDECLARED_DEADLINES", {}, {"B": 2, "A1": 1},
+     "Call log: 3 of 3 judge calls declared no outer deadline (A1: 1, B: 2), "
      "written as undeclared."),
-    ("UNDECLARED_DEADLINES", {"A2": 1},
-     "Call log: 1 judge call declared no outer deadline (A2: 1), written as undeclared."),
 ])
-def test_the_registers_report_lines(register, counts, line):
+def test_the_registers_report_lines(register, made, forgotten, line):
+    """
+    Every call is counted and the forgotten ones by stage; a run that made no
+    judge call says so rather than that every one was in order (#435 review
+    round 2).
+    """
     from src.db.capture import context
     from src.db.capture.context import reset_forgotten
 
     reset_forgotten()
-    for stage, n in counts.items():
-        for _ in range(n):
-            getattr(context, register).record(stage)
+    for counts, was_forgotten in ((made, False), (forgotten, True)):
+        for stage, n in counts.items():
+            for _ in range(n):
+                getattr(context, register).observe(stage, forgotten=was_forgotten)
 
     assert getattr(context, register).report() == line
+    reset_forgotten()
+
+
+def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
+    """``observe`` counts every call, and answers *first* only for a stage's first forgotten one."""
+    from src.db.capture.context import UNATTRIBUTED, reset_forgotten
+
+    reset_forgotten()
+    answers = [
+        UNATTRIBUTED.observe("A2", forgotten=False),
+        UNATTRIBUTED.observe("A2", forgotten=True),
+        UNATTRIBUTED.observe("A2", forgotten=True),
+        UNATTRIBUTED.observe("B", forgotten=True),
+    ]
+
+    assert answers == [False, True, False, True]
+    assert (UNATTRIBUTED.total(), UNATTRIBUTED.by_stage()) == (4, {"A2": 2, "B": 1})
     reset_forgotten()
 
 
@@ -434,37 +542,59 @@ def test_the_registers_report_lines(register, counts, line):
 # under which phase 1 is exhaustive**, because phase 1 keys on the one name
 # `stage_call`. Delete it and the derivation silently narrows.
 #
-# **The deadline clauses (#435 review round 1).** The declaration has two
-# shapes and is checked as two properties:
+# **The deadline clauses (#435 review rounds 1 and 2).** A bound and *no bound*
+# are declared by different means, and checked as three properties:
 #
-# - **Clause 4, pairing.** Every outer deadline in scope — `asyncio.wait_for`,
-#   `asyncio.timeout`, anyio's `fail_after` / `move_on_after` — sits lexically
-#   inside a `with deadline_in_force(X)` in its own function whose argument is
-#   the *same expression* as the deadline's bound, innermost declaration first;
-#   and every declaration of a bound pairs with such a deadline, so a bound
-#   nothing imposes cannot be declared. The `*_at` forms take an absolute time
-#   that no expression comparison can pair, and are refused outright. Every
-#   deadline, not only those that reach a stage: a reachability question here
-#   would be one more derivation to be wrong, and a declaration around a call
-#   that writes no row is true and costs nothing.
+# - **Clause 4, one way to impose a bound.** No outer-deadline primitive is
+#   named anywhere in scope: a bound is imposed only by `with_deadline(seconds,
+#   coro)`, which declares it in the same act, inside the coroutine it returns;
+#   and `deadline_in_force` declares only `None`. Round 1 paired a `with
+#   deadline_in_force(X)` block with a `wait_for(..., X)` inside it, which
+#   checked where the two were *written*; a contextvar is read where a
+#   coroutine *runs*, so a `wait_for` built in the block and awaited after it
+#   ran under the root's `None` and wrote a bounded call as *declared
+#   unbounded*, green (N1). With one primitive there is nothing to pair, and no
+#   question of where it is awaited. The primitives are recognised by **the
+#   object a name resolves to**, not its spelling, so `asyncio.timeouts.timeout`
+#   and `asyncio.tasks.wait_for` are `asyncio.timeout` and `asyncio.wait_for`
+#   (N3c): `wait_for`, `timeout`, `timeout_at` and `Timeout`; anyio's
+#   `fail_after`, `move_on_after`, `fail_at` and `move_on_at`; and, when given
+#   a timeout or a deadline, `asyncio.wait`, `asyncio.as_completed` (N3a, N3b)
+#   and anyio's `CancelScope`. A reference that is not a call — `f =
+#   asyncio.wait_for`, `partial(asyncio.wait, timeout=5)` — is refused too,
+#   since its arguments cannot be read. Every primitive, not only those that
+#   reach a stage: a reachability question would be one more derivation to be
+#   wrong. **Not recognised**: a deadline built by hand — `loop.call_later(t,
+#   task.cancel)`, a sleep raced against the call — has no name to resolve,
+#   and is what the runtime register is for.
 # - **Clause 5, coverage.** Every path from a root to a stage site crosses a
-#   declaration. A module-level function *reaches undeclared* when its own body
-#   uses an entry point, or a function that reaches undeclared, outside any
-#   declaration; a *root* use — at module level, in a class, a nested function
-#   or a lambda — of either is a violation. So a judged entry point that
-#   imposes no deadline declares `None` once at its root, which is a true
-#   statement and not an added deadline, and *undeclared* is left meaning only
-#   *forgotten*. A library function with no caller (`stage_a_twocall.decompose`)
-#   reaches undeclared and is no violation until something calls it.
+#   declaration: a use inside `with_deadline`'s coroutine argument, or inside a
+#   `with deadline_in_force(None)` block *and run there* — awaited where it
+#   stands, not bound to a name, returned or yielded out of the block, which is
+#   N1's class again: what is built in the block need not run in it. A
+#   module-level function *reaches undeclared* when its own body uses an entry
+#   point, or a function that reaches undeclared, undeclared; a *root* use — at
+#   module level, in a class, a nested function or a lambda — of either is a
+#   violation. So a judged entry point that imposes no deadline declares `None`
+#   once at its root, a true statement and not an added deadline, and
+#   *undeclared* is left meaning only *forgotten*. A library function with no
+#   caller (`stage_a_twocall.decompose`) reaches undeclared and is no violation
+#   until something calls it.
 # - **Clause 6, `None` only at a root.** A `deadline_in_force(None)` in a
 #   function some other function uses would overwrite the bound of any caller
-#   that wraps it in a `wait_for`, so `None` is declared only where nothing in
-#   the tree calls from above.
+#   that runs it under `with_deadline`, so `None` is declared only where
+#   nothing in the tree calls from above.
 #
 # A declaration in a nested function, a lambda or a class does not count for
 # the function around it, and a use there is a root: a refusal, not a
-# permission, when the nesting is benign. `ExitStack.enter_context` is not read
-# as a declaration, for the same reason.
+# permission, when the nesting is benign. So is a Task created in a block and
+# assigned (`t = create_task(main())`), which did copy the declaration; and a
+# coroutine built outside a `with_deadline` and passed in by name is not read
+# as inside it, so it needs a declaration of its own on its path. What stays
+# permitted is a coroutine that awaits a Task created *outside* the
+# `with_deadline` that runs it: the Task copied the context it was created
+# in, and no clause follows a Task from creation to await.
+# `ExitStack.enter_context` is not read as a declaration.
 #
 # **The scope is `src/eval/` and `scripts/`**, and a scope is not an exemption
 # list: it names the directories the rule governs. Most stage calls in the tree
@@ -487,23 +617,33 @@ def test_the_registers_report_lines(register, counts, line):
 # those.
 
 import ast  # noqa: E402 — the section's own imports, kept with it
+import importlib  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 STAGE_CALL = "src.eval.sufficiency.llm.stage_call"
 WITH_CASE = "src.db.capture.context.with_case"
 DEADLINE = "src.db.capture.context.deadline_in_force"
+WITH_DEADLINE = "src.db.capture.context.with_deadline"
 WRAPPERS = {"src.llm.call.llm_call", "src.llm.call.llm_call_sync"}
 JUDGE_ADAPTER = "src/eval/sufficiency/llm.py"
 GOVERNED = ("src/eval/", "scripts/")
-# An outer deadline, and where its bound is: (keyword, position).
-TIMEOUTS = {
-    "asyncio.wait_for": ("timeout", 1),
-    "asyncio.timeout": ("delay", 0),
-    "anyio.fail_after": ("delay", 0),
-    "anyio.move_on_after": ("delay", 0),
+# The outer-deadline primitives, as objects: a name is matched by what it
+# resolves to, so every module path to one object is the same primitive.
+ALWAYS_A_DEADLINE = {asyncio.wait_for, asyncio.timeout, asyncio.timeout_at, asyncio.Timeout}
+# A deadline only when given one: (keyword, position) of the argument.
+A_DEADLINE_WHEN_GIVEN = {
+    asyncio.wait: ("timeout", 1),
+    asyncio.as_completed: ("timeout", 1),
 }
-UNPAIRABLE = {"asyncio.timeout_at", "anyio.fail_at", "anyio.move_on_at"}
+try:
+    import anyio
+except ImportError:  # pragma: no cover — anyio comes with httpx
+    pass
+else:
+    ALWAYS_A_DEADLINE |= {anyio.fail_after, anyio.move_on_after, anyio.fail_at, anyio.move_on_at}
+    A_DEADLINE_WHEN_GIVEN[anyio.CancelScope] = ("deadline", None)
+_PRIMITIVE_ROOTS = ("asyncio", "anyio")
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -603,18 +743,45 @@ class _Source:
             node = self.parent.get(node)
         return node
 
-    def declarations_around(self, node: ast.AST) -> list[ast.Call]:
-        """The ``deadline_in_force(...)`` calls whose block holds a node, innermost first, in its own scope."""
-        found, current = [], node
+    def declared(self, node: ast.AST) -> bool:
+        """
+        Whether a node runs under a declared outer deadline, as far as its own
+        scope shows: inside ``with_deadline``'s coroutine argument, or inside a
+        ``with deadline_in_force(...)`` block without escaping it.
+        """
+        current = node
         while (parent := self.parent.get(current)) is not None and not isinstance(parent, _SCOPES):
-            if isinstance(parent, (ast.With, ast.AsyncWith)) and current in parent.body:
-                found.extend(
-                    item.context_expr for item in reversed(parent.items)
-                    if isinstance(item.context_expr, ast.Call)
-                    and self.qualify(item.context_expr.func) == DEADLINE
-                )
+            if (
+                isinstance(parent, ast.Call)
+                and self.qualify(parent.func) == WITH_DEADLINE
+                and _in_coroutine_slot(parent, current)
+            ):
+                return True
+            if isinstance(parent, (ast.With, ast.AsyncWith)) and current in parent.body and any(
+                isinstance(item.context_expr, ast.Call)
+                and self.qualify(item.context_expr.func) == DEADLINE
+                for item in parent.items
+            ):
+                return not self.escapes(node)
             current = parent
-        return found
+        return False
+
+    def escapes(self, node: ast.AST) -> bool:
+        """
+        Whether the value of the expression holding ``node`` leaves its statement
+        unawaited — bound to a name, returned or yielded — so it may run outside
+        the block it was built in.
+        """
+        current = node
+        while (parent := self.parent.get(current)) is not None:
+            if isinstance(parent, ast.Await):
+                return False
+            if isinstance(parent, (ast.NamedExpr, ast.Yield, ast.YieldFrom, *_SCOPES)):
+                return True
+            if isinstance(parent, ast.stmt):
+                return isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
+            current = parent
+        return False
 
     def uses(self, targets: set[str]):
         """Every name or dotted name that resolves into ``targets``, outermost spelling only."""
@@ -629,6 +796,13 @@ class _Source:
     @property
     def governed(self) -> bool:
         return self.path.startswith(GOVERNED)
+
+
+def _in_coroutine_slot(call: ast.Call, child: ast.AST) -> bool:
+    """Whether ``child`` is a call's coroutine argument: its second positional, or ``coro=``."""
+    return (len(call.args) >= 2 and call.args[1] is child) or (
+        isinstance(child, ast.keyword) and child.arg == "coro"
+    )
 
 
 class _Pool:
@@ -727,10 +901,7 @@ def _sites(sources: list[_Source], entries: set[str]):
             wrapped = (
                 isinstance(parent, ast.Call)
                 and s.qualify(parent.func) == WITH_CASE
-                and (
-                    (len(parent.args) >= 2 and parent.args[1] is slot)
-                    or (isinstance(slot, ast.keyword) and slot.arg == "coro")
-                )
+                and _in_coroutine_slot(parent, slot)
             )
             yield f"{s.path}:{call.lineno}", wrapped
 
@@ -762,42 +933,67 @@ def _declared_bound(declaration: ast.Call) -> ast.expr:
     return next((k.value for k in declaration.keywords if k.arg == "seconds"), ast.Constant(None))
 
 
-def _deadline_bound(call: ast.Call, keyword: str, position: int) -> ast.expr:
-    if len(call.args) > position:
+def _argument(call: ast.Call, keyword: str, position: int | None) -> ast.expr | None:
+    if position is not None and len(call.args) > position:
         return call.args[position]
-    return next((k.value for k in call.keywords if k.arg == keyword), ast.Constant(None))
+    return next((k.value for k in call.keywords if k.arg == keyword), None)
 
 
 def _same(a: ast.expr, b: ast.expr) -> bool:
     return ast.dump(a) == ast.dump(b)
 
 
-def _unpaired(sources: list[_Source]) -> list[str]:
+def _object_at(dotted: str):
+    """The object an ``asyncio`` or ``anyio`` dotted name names, by import; ``None`` if none."""
+    parts = dotted.split(".")
+    if parts[0] not in _PRIMITIVE_ROOTS:
+        return None
+    for i in range(len(parts), 0, -1):
+        try:
+            obj = importlib.import_module(".".join(parts[:i]))
+        except ImportError:
+            continue
+        for attr in parts[i:]:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                return None
+        return obj
+    return None
+
+
+def _is_primitive(obj) -> bool:
+    try:
+        return obj in ALWAYS_A_DEADLINE or obj in A_DEADLINE_WHEN_GIVEN
+    except TypeError:  # an unhashable object is none of them
+        return False
+
+
+def _raw_deadlines(sources: list[_Source]) -> list[str]:
     """
-    Clause 4: an outer deadline not inside a declaration of its own bound, or a
-    declared bound with no such deadline inside it.
+    Clause 4: an outer-deadline primitive named in scope, or a bound declared
+    by ``deadline_in_force`` rather than imposed and declared by ``with_deadline``.
     """
-    found, paired = [], set()
+    found = []
     for s in _governed(sources):
-        for call in s.calls():
-            name = s.qualify(call.func)
-            if name in UNPAIRABLE:
-                found.append(f"{s.path}:{call.lineno}: {name} cannot be paired")
+        for node in ast.walk(s.tree):
+            if not isinstance(node, (ast.Name, ast.Attribute)):
                 continue
-            if name not in TIMEOUTS:
+            parent = s.parent.get(node)
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                continue  # the inner part of a longer dotted name
+            name = s.qualify(node)
+            obj = _object_at(name) if name else None
+            if not _is_primitive(obj):
                 continue
-            around = s.declarations_around(call)
-            if around and _same(_declared_bound(around[0]), _deadline_bound(call, *TIMEOUTS[name])):
-                paired.add(id(around[0]))
-            else:
-                found.append(f"{s.path}:{call.lineno}: {name} under no declaration of its bound")
+            called = isinstance(parent, ast.Call) and parent.func is node
+            if obj in A_DEADLINE_WHEN_GIVEN and called:
+                given = _argument(parent, *A_DEADLINE_WHEN_GIVEN[obj])
+                if given is None or _same(given, ast.Constant(None)):
+                    continue
+            found.append(f"{s.path}:{node.lineno}: {name} imposes a deadline outside with_deadline")
         for call in s.calls():
-            if (
-                s.qualify(call.func) == DEADLINE
-                and not _same(_declared_bound(call), ast.Constant(None))
-                and id(call) not in paired
-            ):
-                found.append(f"{s.path}:{call.lineno}: a bound declared around no deadline")
+            if s.qualify(call.func) == DEADLINE and not _same(_declared_bound(call), ast.Constant(None)):
+                found.append(f"{s.path}:{call.lineno}: a bound declared outside with_deadline")
     return found
 
 
@@ -811,7 +1007,7 @@ def _reaching_undeclared(sources: list[_Source], entries: set[str]) -> set[str]:
             by_node = {id(node): name for name, node in s.functions().items()}
             for use in s.uses(targets):
                 name = by_node.get(id(s.scope_of(use)))
-                if name is not None and name not in reaching and not s.declarations_around(use):
+                if name is not None and name not in reaching and not s.declared(use):
                     grown.add(name)
         if not grown:
             return reaching
@@ -826,7 +1022,7 @@ def _undeclared_roots(sources: list[_Source], entries: set[str]) -> list[str]:
         module_level = set(map(id, s.functions().values()))
         for use in s.uses(targets):
             scope = s.scope_of(use)
-            if (scope is None or id(scope) not in module_level) and not s.declarations_around(use):
+            if (scope is None or id(scope) not in module_level) and not s.declared(use):
                 found.append(f"{s.path}:{use.lineno}: {s.qualify(use)}")
     return found
 
@@ -1095,52 +1291,73 @@ def _deadline_sources(body: str) -> list[_Source]:
 
 @pytest.mark.parametrize("body, expected", [
     # The shape probe_a2_panel has.
+    ("from src.db.capture.context import with_deadline\n"
+     "async def cell(c):\n"
+     "    await with_deadline(T, with_case(c, tag_claims('q', 'a', {})))\n",
+     []),
+    # The shape round 1 checked, M1 of round 1 included: any raw primitive.
     ("async def cell(c):\n"
      "    with deadline_in_force(T):\n"
      "        await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
-     []),
-    # M1 of round 1: the declaration removed, the wait_for kept.
-    ("async def cell(c):\n"
-     "    await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
-     ["scripts/probe.py:6: asyncio.wait_for under no declaration of its bound"]),
-    # A different expression for the bound, even of the same value.
-    ("async def cell(c):\n"
-     "    with deadline_in_force(240):\n"
-     "        await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), T)\n",
-     ["scripts/probe.py:7: asyncio.wait_for under no declaration of its bound",
-      "scripts/probe.py:6: a bound declared around no deadline"]),
-    # The innermost declaration is the one in force: a None inside the bound.
+     ["scripts/probe.py:7: asyncio.wait_for imposes a deadline outside with_deadline",
+      "scripts/probe.py:6: a bound declared outside with_deadline"]),
+    # N1 of round 2: built in the block, awaited after it.
     ("async def cell(c):\n"
      "    with deadline_in_force(T):\n"
-     "        with deadline_in_force(None):\n"
-     "            await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n",
-     ["scripts/probe.py:8: asyncio.wait_for under no declaration of its bound",
-      "scripts/probe.py:6: a bound declared around no deadline"]),
-    # A declaration in the caller does not reach a deadline in the callee's text.
-    ("async def cell(c):\n"
-     "    await asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n"
-     "async def main():\n"
-     "    with deadline_in_force(T):\n"
-     "        await cell('c')\n",
-     ["scripts/probe.py:6: asyncio.wait_for under no declaration of its bound",
-      "scripts/probe.py:8: a bound declared around no deadline"]),
-    # asyncio.timeout as a block, and a bound no deadline imposes.
-    ("async def cell(c):\n"
-     "    with deadline_in_force(T):\n"
-     "        async with asyncio.timeout(T):\n"
-     "            await with_case(c, tag_claims('q', 'a', {}))\n",
-     []),
-    ("async def cell(c):\n"
-     "    with deadline_in_force(T):\n"
+     "        pending = asyncio.wait_for(with_case(c, tag_claims('q', 'a', {})), timeout=T)\n"
+     "    return await pending\n",
+     ["scripts/probe.py:7: asyncio.wait_for imposes a deadline outside with_deadline",
+      "scripts/probe.py:6: a bound declared outside with_deadline"]),
+    # N3c: another module path to the same object; and the tasks spelling.
+    ("import asyncio.timeouts\n"
+     "async def cell(c):\n"
+     "    async with asyncio.timeouts.timeout(60):\n"
      "        await with_case(c, tag_claims('q', 'a', {}))\n",
-     ["scripts/probe.py:6: a bound declared around no deadline"]),
+     ["scripts/probe.py:7: asyncio.timeouts.timeout imposes a deadline outside with_deadline"]),
+    ("from asyncio import tasks\n"
+     "async def cell(c):\n"
+     "    await tasks.wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: asyncio.tasks.wait_for imposes a deadline outside with_deadline"]),
+    # N3a, N3b: a timeout given, by keyword or position; and none given.
+    ("async def cell(c):\n"
+     "    await asyncio.wait([asyncio.ensure_future(with_case(c, tag_claims('q', 'a', {})))], timeout=60)\n",
+     ["scripts/probe.py:6: asyncio.wait imposes a deadline outside with_deadline"]),
+    ("async def cell(c):\n"
+     "    for f in asyncio.as_completed([with_case(c, tag_claims('q', 'a', {}))], 60):\n"
+     "        await f\n",
+     ["scripts/probe.py:6: asyncio.as_completed imposes a deadline outside with_deadline"]),
+    ("async def cell(c):\n"
+     "    await asyncio.wait([asyncio.ensure_future(with_case(c, tag_claims('q', 'a', {})))])\n"
+     "    for f in asyncio.as_completed([with_case(c, tag_claims('q', 'a', {}))], timeout=None):\n"
+     "        await f\n",
+     []),
+    # The absolute forms, and a reference whose arguments cannot be read.
     ("async def cell(c, when):\n"
      "    async with asyncio.timeout_at(when):\n"
      "        await with_case(c, tag_claims('q', 'a', {}))\n",
-     ["scripts/probe.py:6: asyncio.timeout_at cannot be paired"]),
+     ["scripts/probe.py:6: asyncio.timeout_at imposes a deadline outside with_deadline"]),
+    ("import functools\n"
+     "bounded = functools.partial(asyncio.wait, timeout=5)\n",
+     ["scripts/probe.py:6: asyncio.wait imposes a deadline outside with_deadline"]),
+    # anyio, by name and by a CancelScope given a deadline; one without is none.
+    ("import anyio\n"
+     "async def cell(c):\n"
+     "    with anyio.fail_after(5):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n"
+     "    with anyio.CancelScope(deadline=5):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n"
+     "    with anyio.CancelScope():\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:7: anyio.fail_after imposes a deadline outside with_deadline",
+      "scripts/probe.py:9: anyio.CancelScope imposes a deadline outside with_deadline"]),
+    # A bound declared with nothing imposing it.
+    ("async def cell(c):\n"
+     "    with deadline_in_force(T):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:6: a bound declared outside with_deadline"]),
 ])
-def test_clause_4_pairs_every_deadline_with_a_declaration_of_its_own_bound(body, expected):
-    assert _unpaired(_deadline_sources(body)) == expected
+def test_clause_4_admits_no_deadline_but_with_deadline(body, expected):
+    assert _raw_deadlines(_deadline_sources(body)) == expected
 
 
 @pytest.mark.parametrize("body, expected", [
@@ -1159,12 +1376,28 @@ def test_clause_4_pairs_every_deadline_with_a_declaration_of_its_own_bound(body,
      "    await main()\n"
      "asyncio.run(_run())\n",
      ["scripts/probe.py:9: scripts.probe._run"]),
-    # Declared around the site alone: covered, and nothing above needs to.
-    ("async def main():\n"
-     "    with deadline_in_force(T):\n"
-     "        await asyncio.wait_for(with_case('c', tag_claims('q', 'a', {})), timeout=T)\n"
+    # Inside with_deadline's coroutine: covered, and nothing above needs to.
+    ("from src.db.capture.context import with_deadline\n"
+     "async def main():\n"
+     "    await with_deadline(T, with_case('c', tag_claims('q', 'a', {})))\n"
      "asyncio.run(main())\n",
      []),
+    # Built in the root's block and run after it: N1's class, at the root.
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "async def _run():\n"
+     "    with deadline_in_force(None):\n"
+     "        pending = main()\n"
+     "    await pending\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:11: scripts.probe._run"]),
+    ("async def main():\n"
+     "    await with_case('c', tag_claims('q', 'a', {}))\n"
+     "def _run():\n"
+     "    with deadline_in_force(None):\n"
+     "        return main()\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:10: scripts.probe._run"]),
     # One branch declared and one not is undeclared.
     ("async def main(flag):\n"
      "    if flag:\n"
@@ -1204,13 +1437,13 @@ def test_clause_5_wants_a_declaration_on_every_path_from_a_root_to_a_stage(body,
      "asyncio.run(_run())\n",
      []),
     # None in a function another calls would overwrite that caller's bound.
-    ("async def cell():\n"
+    ("from src.db.capture.context import with_deadline\n"
+     "async def cell():\n"
      "    with deadline_in_force(None):\n"
      "        await with_case('c', tag_claims('q', 'a', {}))\n"
      "async def main():\n"
-     "    with deadline_in_force(T):\n"
-     "        await asyncio.wait_for(cell(), timeout=T)\n",
-     ["scripts/probe.py:6"]),
+     "    await with_deadline(T, cell())\n",
+     ["scripts/probe.py:7"]),
     ("with deadline_in_force(None):\n"
      "    asyncio.run(with_case('c', tag_claims('q', 'a', {})))\n",
      []),
@@ -1267,19 +1500,22 @@ def test_only_the_judge_adapter_calls_the_wrappers_in_scope():
     assert _wrapper_callers(_sources(_on_disk())) == []
 
 
-def test_every_outer_deadline_in_scope_is_declared_with_its_own_bound():
+def test_no_outer_deadline_in_scope_is_imposed_but_by_with_deadline():
     """
-    Clause 4. Five when written: the two probes whose ``wait_for`` wraps a
-    stage call and the three wire probes'. A floor, so the clause cannot pass
-    on a tree in which it found no deadline to check.
+    Clause 4. Five ``with_deadline`` calls when written: the two probes whose
+    deadline wraps a stage call and the three wire probes'. A floor, so the
+    clause cannot pass on a tree that imposes no deadline at all; and the
+    vocabulary is held to literals, so it cannot empty unseen.
     """
     sources = _sources(_on_disk())
-    deadlines = [
-        c for s in _governed(sources) for c in s.calls() if s.qualify(c.func) in TIMEOUTS
+    imposed = [
+        c for s in _governed(sources) for c in s.calls() if s.qualify(c.func) == WITH_DEADLINE
     ]
 
-    assert _unpaired(sources) == []
-    assert len(deadlines) >= 5
+    assert _raw_deadlines(sources) == []
+    assert len(imposed) >= 5
+    assert {asyncio.wait_for, asyncio.timeout, asyncio.timeout_at} <= ALWAYS_A_DEADLINE
+    assert {asyncio.wait, asyncio.as_completed} <= set(A_DEADLINE_WHEN_GIVEN)
 
 
 def test_every_path_from_a_root_to_a_stage_site_crosses_a_declaration():

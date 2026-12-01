@@ -19,8 +19,11 @@ What is left is what the judge means rather than what a model does:
     :class:`~src.llm.call.LlmResponse` under the name five stages, two
     aggregators and six probe scripts are typed on.
 ``require_response`` / ``stage_call``
-    The ``stage=`` vocabulary. Both add exactly one thing to the shared tier:
-    which of five identically-shaped call sites this was.
+    The ``stage=`` vocabulary. Both add to the shared tier which of five
+    identically-shaped call sites this was. ``stage_call`` adds one more
+    thing, which is the judge's too: it is the one place every judge call
+    passes and no product call does, so it is where a judge call made with no
+    case or no declared outer deadline is noticed and counted (#435).
 
 **One thing is deliberately no longer identical.** The row the log writes for a
 failed call now carries the shared tier's wording, without the ``stage``
@@ -139,26 +142,27 @@ async def stage_call(
     to mean exactly *a case was judged without being named* — and, because
     every judged entry point declares its outer deadline at its root (``None``
     when it imposes none), an undeclared deadline here means exactly *a
-    declaration was forgotten*. The first such call of a stage warns; the rest
-    are counted in :data:`~src.db.capture.context.UNATTRIBUTED` or
-    :data:`~src.db.capture.context.UNDECLARED_DEADLINES`, whose lines the
-    entry-point seam prints at exit when the log is enabled — with it off no
-    row is written, so there is nothing to misattribute, and only the warning
-    shows. This is the backstop: the static test in
+    declaration was forgotten*. Every judge call is counted in
+    :data:`~src.db.capture.context.UNATTRIBUTED` and
+    :data:`~src.db.capture.context.UNDECLARED_DEADLINES`, each forgotten one
+    by stage, and the first forgotten call of a stage is also logged as a
+    WARNING. The entry-point seam prints both registers' lines at exit when the
+    log is enabled — with it off no row is written, so there is nothing to
+    misattribute, and only the warning shows. This is the backstop: the static test in
     ``tests/test_case_attribution.py`` is what names the site.
     """
-    if current_case() is None and UNATTRIBUTED.record(stage):
+    if UNATTRIBUTED.observe(stage, forgotten=current_case() is None):
         logger.warning(
             "stage %s: a judge call was made with no case set; wrap the stage's "
             "coroutine in with_case(case_id, ...). Further unattributed %s calls "
             "are counted, not logged.",
             stage, stage,
         )
-    if not current_deadline().declared and UNDECLARED_DEADLINES.record(stage):
+    if UNDECLARED_DEADLINES.observe(stage, forgotten=not current_deadline().declared):
         logger.warning(
             "stage %s: a judge call was made under no declared outer deadline; "
-            "enter deadline_in_force(None) at the entry point, or "
-            "deadline_in_force(seconds) around the wait_for that imposes one. "
+            "enter deadline_in_force(None) at the entry point, or impose the "
+            "deadline with with_deadline(seconds, ...). "
             "Further undeclared %s calls are counted, not logged.",
             stage, stage,
         )

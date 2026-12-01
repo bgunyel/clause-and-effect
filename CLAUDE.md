@@ -91,8 +91,10 @@ through `llm_config.py`, and `compliance_agent.py` and some scripts import
 `llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
 `sum_costs`). Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
-over it and holds only the judge's vocabulary — `JudgeResponseError`,
-`StageResponse`, the `stage=` labels.
+over it and holds the judge's vocabulary — `JudgeResponseError`,
+`StageResponse`, the `stage=` labels — and, because `stage_call` is the one
+place every judge call passes and no product call does, the backstop that
+counts judge calls made with no case or no declared outer deadline (#435).
 
 **`src/db/`** — the LLM call log: `llm_run` (per process) / `llm_call` (per
 logical call) / `llm_attempt` (per upstream HTTP request). It sits directly under
