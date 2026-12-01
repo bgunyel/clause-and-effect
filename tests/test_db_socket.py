@@ -1471,3 +1471,51 @@ def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatc
         {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
         {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0},
     ]
+
+
+def test_a_sync_wrapped_call_and_its_attempt_meet_through_the_tally(rows, monkeypatch):
+    """
+    #434's wire test: `llm_call_sync()` around a runnable that makes one real
+    request through an `httpx.Client`, as the product path's `.invoke` does.
+    The wrapper, the contextvar, the socket's sync branch and the recorder's
+    row are real; only the two writers are lists. One call row, one attempt
+    row whose `call_id` is the call's, and a tally of 1 on the call.
+    """
+    from src.db.capture import recorder
+    from src.llm.call import llm_call_sync
+
+    calls = []
+
+    def record_call_sync(row):
+        calls.append(row)
+        return True
+
+    monkeypatch.setattr(recorder, "record_call_sync", record_call_sync)
+    transport = Transport(ok)
+
+    class Runnable:
+        def invoke(self, prompt):
+            with httpx.Client(transport=transport.sync()) as client:
+                client.post(COMPLETIONS, content=b"{}")
+            message = SimpleNamespace(content="{}", response_metadata={}, usage_metadata={})
+            return {"raw": message, "parsed": object(), "parsing_error": None}
+
+    llm_call_sync(
+        Runnable(), "the prompt", stage="generate",
+        model_params={"model": "deepseek-v4-flash-0731", "model_provider": "openrouter"},
+    )
+
+    assert len(calls) == 1
+    assert len(rows) == 1
+    call = calls[0]
+    assert call.run_id == RUN_ID
+    assert call.stage == "generate"
+    assert call.case_id is None
+    assert call.status == "OK"
+    assert rows[0].call_id == call.call_id
+    assert rows[0].seq == 1
+    assert call.seam_matched == 1
+    assert call.outer_deadline_declared is False
+    assert call.request_timeouts == [
+        {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
+    ]

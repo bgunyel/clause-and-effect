@@ -6,9 +6,9 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; no seamed run has yet been observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; no seamed run has yet been observed live (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | `llm_call_sync()`, so the product path writes no `llm_call` row (an OpenRouter request it makes is written as an attempt with a null `call_id`); case attribution and the deadline declaration (#435); the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
+> | **Not built** | case attribution and the deadline declaration (#435); the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -379,21 +379,31 @@ lifting afterwards would mean touching the patch too. The lift went first.
 
 The product path is **synchronous**: `generator.py` calls `.invoke()`, and
 `ComplianceAgent.ask()` is a sync method. So the wrapper has two entry points,
-`llm_call()` and `llm_call_sync()`, sharing one recording path —
-`recorder.record_call_sync` is the second one's half and exists already.
-**`llm_call_sync()` itself is not built.**
+`llm_call()` and `llm_call_sync()` (`src/llm/call.py`, #434), sharing one
+recording path — `recorder.build_call_row` for the row, and
+`recorder.record_call_sync` for the sync one's write. The two bodies differ only
+by `await`, and are written out twice as the repositories are: a shared body
+would need a generator driven by two trampolines, or the sync path running the
+async one under `asyncio.run`, which a caller already inside a loop cannot do
+and which would hide the socket's sync-client branch behind an async wrapper it
+never sees in production. `llm_call_sync()` returns what the call returned and
+raises what it raised — the same objects, which its tests check by identity —
+and its row's `seam_matched`, `outer_deadline_declared` and `request_timeouts`
+are written by the same builder as the async path's.
 
-Its first call site **was** blocked on a decision and no longer is. Today
-`generator.py` makes **two** billed model calls per product answer — a plain
-`invoke` and a structured one — and discards the first one's result, so wiring
-the wrapper there as it stands would log a call that should not exist. **Decision
-— Bertan, 2026-09-05** ([#8](https://github.com/bgunyel/clause-and-effect/issues/8)):
-finish the migration rather than revert it. After it, `generator.py` holds
-**one** invocation, the structured one, with `stage='generate'`, and that is the
-call `llm_call_sync()` wraps. The migration is build work and has not landed, so
-until it does this paragraph describes the decided target and the code still
-holds both calls; the two are out of step on purpose, and a reader counting
-`.invoke()` in `generator.py` today will find two.
+Its one call site was blocked on a decision until 2026-09-05. Before #434
+`generator.py` made **two** billed model calls per product answer — a plain
+`invoke` and a structured one — and discarded the second one's result, so wiring
+the wrapper there would have logged a call that should not exist. **Decision —
+Bertan, 2026-09-05** ([#8](https://github.com/bgunyel/clause-and-effect/issues/8)):
+finish the migration rather than revert it. Since #434 `generator.py` holds
+**one** invocation, the structured one, built with `build_structured_llm` so
+that `include_raw=True` survives, and that is the call `llm_call_sync()` wraps,
+with `stage='generate'` and a null `case_id`. The free-text call, the regex
+citation extractor and the `content_blocks[-1]` read went with it, and the
+prompt's `"Citations:"` instruction was dropped in favour of the schema's
+`citations` field. `tests/test_generator.py` asserts the one wrapped call and
+nothing else about the generator, per the asymmetry of standards.
 
 `main_dev.py` is **not** a call site the wrapper should reach. Its
 `llm.invoke("Give me information about Ankara.")` is a scratch smoke call in a
@@ -1181,8 +1191,8 @@ It always did. The protocol has three stages, A→B→C, and the judge's call si
 already pass **five** labels, because `A1` and `A2` are call sites inside one logical
 stage rather than stages of their own: `stage_a.py` passes `"A"`, `stage_a1.py`
 `"A1"`, `stage_a2.py` `"A2"`, `stage_b.py` `"B"` and `stage_c.py` `"C"`. The
-product path's one call will pass `stage='generate'` once `llm_call_sync()` is
-built. `call_site` would be the more accurate name; it was not bought, because
+product path's one call passes `stage='generate'` through `llm_call_sync()`
+(#434). `call_site` would be the more accurate name; it was not bought, because
 `llm_call` is wired at all five judge stages and the rename is an Alembic
 migration bought for a naming improvement. The name is kept and paid
 for with this definition instead. Nullability is unchanged — what was wrong was
@@ -2054,9 +2064,9 @@ match, and no number was spent.
   repository writes were observed on 2026-08-26 at the first revision's column
   set, and the socket has never seen live OpenRouter traffic. The first seamed
   run with `DB_URL` set is the observation, and its exit report, set against a
-  row count, is what to read. `llm_call_sync()` (#434) and the enrichment sweep
-  (#436) are unbuilt, so the product path writes attempts and no call rows,
-  and no attempt row is enriched. Rows written before the seam existed keep
+  row count, is what to read. The product path's `llm_call_sync()` (#434) is
+  tested over `httpx.MockTransport` on the sync client and has written no live
+  row. The enrichment sweep (#436) is unbuilt, so no attempt row is enriched. Rows written before the seam existed keep
   `finished_at` and `llm_run.seam_*` null, and read as runs that did not
   finish.
 - **The repository layer is unexercised under concurrency.** Every latency
@@ -2187,8 +2197,12 @@ fixed. The entry-point seam's statements were checked against the code at the
 commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
 the repository and engine boundary, and by the static
 `tests/test_call_log_run_adoption.py`; no seamed run has been observed live.
-Every statement about `llm_call_sync()` and the enrichment sweep is still a
-specification.
+`llm_call_sync()` and the generator's one call were checked against the code
+at the commit that added them (#434), by `tests/test_db_socket.py`'s sync wire
+test — the wrapper, the contextvar, the socket's sync branch and the row builder
+real, the two writers lists — by `tests/test_db_capture.py`'s identity tests and
+by `tests/test_generator.py`; none against live OpenRouter. Every statement
+about the enrichment sweep is still a specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL

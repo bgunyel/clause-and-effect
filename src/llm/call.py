@@ -511,6 +511,95 @@ async def llm_call(
     return response
 
 
+def llm_call_sync(
+    runnable: "Runnable[LanguageModelInput, StructuredPayload[_SchemaT]]",
+    prompt: Any,
+    *,
+    model_params: Dict[str, Any],
+    stage: str | None = None,
+    metadata: Dict[str, Any] | None = None,
+) -> LlmResponse[_SchemaT]:
+    """
+    :func:`llm_call` for the synchronous product path (#434).
+
+    **The body is** :func:`llm_call`'s **with the** ``await`` **taken out, and
+    nothing else differs** — ``runnable.invoke`` for ``ainvoke``,
+    :func:`~src.db.capture.recorder.record_call_sync` for ``record_call``.
+    Everything that function's docstring says holds here word for word: the
+    timer stops before the write, a failed call is written and then re-raised
+    unchanged, the four statuses are told apart the same way, and with no
+    ``DB_URL`` nothing of the storage layer is imported. So does the row: it is
+    built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
+    fresh tally is a real ``seam_matched = 0`` before the socket counts into
+    it, and the deadline and timeout columns are written as that function
+    writes them for the async path.
+
+    **Written out twice rather than shared**, as the repositories are
+    (``AsyncCallLog`` / ``SyncCallLog``). A shared body would have to be a
+    generator driven by two trampolines, or the sync path would have to run the
+    async one under ``asyncio.run`` — which the product path cannot do from
+    inside a caller's loop, and which would put the socket's sync-client branch
+    behind an async wrapper it never sees in production. Two forty-line bodies
+    that differ by one keyword are cheaper to read than either.
+
+    ``stage`` is ``"generate"`` from :mod:`~src.clause_and_effect.generators`,
+    the one call site (design §Schema, decision of 2026-09-05 on #8). The case
+    is whatever :func:`~src.db.capture.context.current_case` holds — nothing on
+    the product path sets one, so ``case_id`` is null, which design §Schema says
+    is not a gap.
+
+    Returns and raises exactly what :func:`llm_call` does.
+    """
+    # Deferred for the reason `llm_call` gives.
+    from src.db import engine as db_engine
+    from src.db.capture import recorder
+    from src.db.capture.context import call_context, current_case
+    from src.db.models import CallStatus
+
+    enabled = db_engine.is_enabled()
+    context = recorder.new_call_context(stage, current_case()) if enabled else None
+
+    def record(status, *, raw=None, error=None, error_message=None) -> None:
+        if not enabled:
+            return
+        recorder.record_call_sync(
+            recorder.build_call_row(
+                context=context,
+                model_params=model_params,
+                prompt=prompt,
+                status=status,
+                started_at=started_at,
+                call_seconds=call_seconds,
+                raw=raw,
+                error=error,
+                error_message=error_message,
+                metadata=metadata,
+            )
+        )
+
+    started_at = _now()
+    started = time.perf_counter()
+    try:
+        with call_context(context) if enabled else nullcontext():
+            payload = runnable.invoke(prompt)
+    except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
+        call_seconds = time.perf_counter() - started
+        status = CallStatus.TIMEOUT if isinstance(exc, TimeoutError) else CallStatus.TRANSPORT_PROBLEM
+        record(status, error=exc, error_message=str(exc))
+        raise
+    call_seconds = time.perf_counter() - started
+
+    raw = payload.get("raw") if payload else None
+    try:
+        response = require_payload(payload)
+    except LlmResponseError as exc:
+        record(CallStatus.STRUCTURE_PROBLEM, raw=raw, error=exc, error_message=str(exc))
+        raise
+
+    record(CallStatus.OK, raw=raw)
+    return response
+
+
 def _now() -> datetime:
     """
     Wall-clock start of a call, in UTC.

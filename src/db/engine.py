@@ -6,8 +6,8 @@ bound to the event loop that opened it, so a synchronous caller cannot borrow
 the async pool by wrapping each write in ``asyncio.run()`` — the second call
 would find the pool holding connections belonging to a loop that has closed.
 The judge path is ``async`` (every probe is a single ``asyncio.run(main())``)
-and gets asyncpg; the product path is synchronous (``generator.py:83,99``,
-``ComplianceAgent.ask()``) and gets psycopg. **Only one of them is ever built in
+and gets asyncpg; the product path is synchronous (``Generator.generate()`` through
+``llm_call_sync()``, ``ComplianceAgent.ask()``) and gets psycopg. **Only one of them is ever built in
 a given process**, because both are built lazily and no entry point today mixes
 the two. One exception is accepted rather than guarded: the socket patch writes
 through the engine that matches the client it intercepts, so a process that

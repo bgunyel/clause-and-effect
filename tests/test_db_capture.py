@@ -42,7 +42,7 @@ from src.db.capture.context import (
 )
 from src.db.models import CallStatus, LlmCall, LlmRun
 from src.db.repos import statements
-from src.llm.call import LlmResponseError, llm_call
+from src.llm.call import LlmResponseError, llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CALL_ID = uuid.UUID("55555555-5555-4555-8555-555555555555")
@@ -682,3 +682,103 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch):
 
     assert result.value is not None
     assert current_call() is None
+
+# --------------------------------------------------------------------------
+# The sync wrapper (#434)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def recorded_sync(monkeypatch, fake_run):
+    """`recorded`, for the product path: the gate forced open, the sync writer a list."""
+    rows = []
+
+    def capture(row):
+        rows.append(row)
+        return True
+
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+    )
+    monkeypatch.setattr(recorder, "record_call_sync", capture)
+    return rows
+
+
+class _FakeSyncRunnable:
+    """`_FakeRunnable` with `invoke`, which is what the product path calls."""
+
+    def __init__(self, payload=None, raises=None):
+        self.payload = payload
+        self.raises = raises
+
+    def invoke(self, prompt):
+        if self.raises is not None:
+            raise self.raises
+        return self.payload
+
+
+def invoke_sync(runnable, prompt="the prompt", stage="generate"):
+    return llm_call_sync(runnable, prompt, model_params=MODEL_PARAMS, stage=stage)
+
+
+def test_the_sync_wrapper_returns_the_call_s_own_value(recorded_sync):
+    """
+    Identity, not equality: wrapping must change nothing about the answer, and
+    an equal copy would be a change an `==` cannot see.
+    """
+    parsed = _Parsed()
+
+    result = invoke_sync(_FakeSyncRunnable(a_payload(parsed=parsed)))
+
+    assert result.value is parsed
+    assert [row.status for row in recorded_sync] == ["OK"]
+    assert recorded_sync[0].stage == "generate"
+    assert recorded_sync[0].case_id is None
+
+
+@pytest.mark.parametrize(
+    ("raised", "status"),
+    [
+        (ConnectionError("reset by peer"), "TRANSPORT_PROBLEM"),
+        (TimeoutError("no response in 120s"), "TIMEOUT"),
+    ],
+)
+def test_the_sync_wrapper_raises_the_call_s_own_exception(recorded_sync, raised, status):
+    """The very object the runnable raised, after its row is written."""
+    with pytest.raises(BaseException) as caught:
+        invoke_sync(_FakeSyncRunnable(raises=raised))
+
+    assert caught.value is raised
+    assert [row.status for row in recorded_sync] == [status]
+
+
+def test_the_sync_wrapper_logs_an_unparseable_response_and_still_raises(recorded_sync):
+    payload = a_payload(parsed=None, raw=a_message(content="I cannot answer that."),
+                        parsing_error="not valid JSON")
+
+    with pytest.raises(LlmResponseError):
+        invoke_sync(_FakeSyncRunnable(payload))
+
+    assert [row.status for row in recorded_sync] == ["STRUCTURE_PROBLEM"]
+    assert recorded_sync[0].raw_output == "I cannot answer that."
+
+
+def test_the_sync_wrapper_is_identical_when_the_log_is_off(monkeypatch):
+    """No row, no git, and the same object back — the fresh clone's state."""
+    def explode():
+        raise AssertionError("the run row was built with the log disabled")
+
+    def no_write(row):
+        raise AssertionError("a row was written with the log disabled")
+
+    monkeypatch.setattr(context_module, "_build_run_row", explode)
+    monkeypatch.setattr(recorder, "record_call_sync", no_write)
+    parsed = _Parsed()
+    raised = ConnectionError("reset by peer")
+
+    assert invoke_sync(_FakeSyncRunnable(a_payload(parsed=parsed))).value is parsed
+    with pytest.raises(ConnectionError) as caught:
+        invoke_sync(_FakeSyncRunnable(raises=raised))
+    assert caught.value is raised
