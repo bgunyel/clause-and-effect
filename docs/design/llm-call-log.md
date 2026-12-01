@@ -2083,13 +2083,21 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   an `only` of one provider that allows fallbacks. An empty `only` is not
   another routing but an unknown regime, alongside a request that cannot be
   read, because what OpenRouter does with `only: []` has not been observed; an
-  observed probe could relax that (#439). A null is the recorder's only where
+  observed probe could relax that (#439). The pin read counts an unknown
+  regime family-wide, so one such call makes every pin read of its family
+  inadmissible. A null is the recorder's only where
   the attempt reached a call row: an attempt whose call row never landed reads
   null from the join. Provider variance, joint refusal and the difficulty read
   count it as unattributed before they read `requested_provider` (#471
   round 1); the pin read and the positive control never see it, because their
   join to the call is inner, and #474 owns counting it there. Every read that
-  classifies a regime takes it from one reader, `reads._only_of`.
+  classifies a regime takes `only` from one reader, `reads._only_of`.
+  `only` is not the whole regime: `allow_fallbacks` is read by
+  `pin_read._routing`, through which the pin read, the positive control and
+  the difficulty read classify, and not by provider variance or joint refusal.
+  So variance groups a forced pin with a one-provider `only` that allows
+  fallbacks, and the pin read does not. That is older than #439 and is
+  #473's.
 - **The read is sequential**, one row per attempt in time order. The rule-in
   point is the attempt that brings the cell to n. Rule-out is a run of
   consecutive failures whose uncorrected lower bound is above t (R5), which is

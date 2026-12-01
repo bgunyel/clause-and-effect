@@ -391,8 +391,9 @@ def test_a_pass_is_declined_by_an_empty_only_until_openrouter_is_observed():
     """
     What OpenRouter does with ``only: []`` is not observed, so the attempt is
     an unknown regime and not another condition. The trade: one such call
-    makes the run inadmissible, and an observed probe could relax that; none
-    is filed (#439, decision 2).
+    makes this pin read inadmissible, and every other pin read of its family,
+    since the unknown regime is counted family-wide; an observed probe could
+    relax that, and none is filed (#439, decision 2).
     """
     rows = cell() + [attempt(requested_provider={"only": []}, served_provider=None, endpoints=None, routing_chain=None)]
 

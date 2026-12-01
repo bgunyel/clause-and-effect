@@ -613,9 +613,16 @@ def _only_of(requested_provider: Any) -> Any:
     ``only``'s contents as a sorted tuple of distinct names, ``None`` when the
     request sent no ``only``, or ``_UNREADABLE``.
 
-    Every read that classifies a regime asks this function and nothing else,
-    the pin read included, so no two of them can file one request under two
-    regimes again (#439).
+    Every read that classifies a regime takes ``only`` from this function and
+    from nothing else, the pin read included, so no two of them can disagree
+    on an unreadable, a null or an empty ``only`` (#439). ``only`` is not the
+    whole regime. ``pin_read._routing`` also reads ``allow_fallbacks``, which
+    separates a forced pin from another routing, and the pin read, the
+    positive control and the difficulty read classify through it. Provider
+    variance and joint refusal read ``only`` alone. So
+    ``{"only": ["Venice"], "allow_fallbacks": false}`` and
+    ``{"only": ["Venice"]}`` are one variance group but forced and other in
+    the pin read. That is older than #439 and is #473's.
 
     **SQL NULL is organic routing, not an unknown regime.** The recorder is
     the column's only writer and copies ``model_args["provider"]`` as the
@@ -655,7 +662,10 @@ def _only_of(requested_provider: Any) -> Any:
     pin of zero providers that every served attempt violates, and read as
     organic it would be a guess. **That is a trade.** It refuses rather than
     guesses, and an observed probe of OpenRouter could relax it; none is filed
-    (#439, decision 2).
+    (#439, decision 2). The pin read counts an unknown regime across the
+    cell's whole family, the model on that channel (R-e), so one such call
+    makes every pin read of that family inadmissible, not only its own
+    cell's.
     """
     if requested_provider is None:
         return None
