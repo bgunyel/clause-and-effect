@@ -66,6 +66,7 @@ from src.eval.sufficiency.llm import (
     StageResponse,
     require_response,
 )
+from src.db.capture.context import with_deadline
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config
 from src.logging_setup import setup_logging
@@ -211,10 +212,11 @@ async def probe_model(
 
     try:
         llm = build_structured_llm(entry, _WireCheck)
+        # Through with_deadline although no call row is written under it: the
+        # rule in tests/test_case_attribution.py is that no outer deadline in
+        # scope is imposed any other way, with no reachability to derive (#435).
         response = require_response(
-            await asyncio.wait_for(
-                llm.ainvoke(_PROMPT), timeout=CALL_TIMEOUT_SECONDS
-            ),
+            await with_deadline(CALL_TIMEOUT_SECONDS, llm.ainvoke(_PROMPT)),
             stage="wire",
         )
     except asyncio.TimeoutError:

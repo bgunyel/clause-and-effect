@@ -6,9 +6,9 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; no seamed run has yet been observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); no seamed run has yet been observed live (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
-> | **Not built** | case attribution and the deadline declaration (#435); the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
+> | **Not built** | the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -353,6 +353,79 @@ them. The same mechanism works unchanged on the synchronous product path.
 request was made outside any wrapper — which is exactly the bypass that trap 8
 worries about, and this way the log reports it instead of missing it.
 
+### The case is named by whoever iterates the inputs — `with_case`
+
+Built in `src/db/capture/context.py` (#435), on the decisions of
+[#21](https://github.com/bgunyel/clause-and-effect/issues/21). The stage
+functions take a question and an answer, not a case id, so the case reaches
+`llm_call()` through a contextvar that the caller sets and the wrapper reads.
+Until #435 nothing outside the tests set it, and every judge row would have
+had a null `case_id` — the same row a product call writes, because the product
+path has no case.
+
+**`with_case(case_id, coro)` wraps a coroutine, not a block, and it is the
+only shape.** A coroutine does not snapshot the context when it is created; the
+Task `asyncio.gather` wraps it in copies whatever is current *then*. Measured on
+#21, two cases each: a `with` around the comprehension element sets nothing
+(`[('c1', None), ('c2', None)]`), and one `with` around the gather stamps every
+case with the first's id (`[('c1', 'c1'), ('c2', 'c1')]`) — silently wrong.
+`with_case` sets the case inside the coroutine it returns, so it lands in
+whichever Task runs it (`[('c1', 'c1'), ('c2', 'c2')]`). It is used at all
+fifteen in-scope sites, including `judge.probe_case`'s three, where a per-case
+Task already exists; nesting sets the same value, and one shape keeps the
+static test one clause. `tests/test_db_socket.py` gathers eight wrapped calls
+through the installed socket and finds eight `case_id`s, eight `call_id`s, and
+each call's attempts at `seq` 1 and 2.
+
+**An input that is not a golden case is `synthetic:<name>`.** The four probes
+that call a stage on hand-written inputs name them `synthetic:a1_adversarial_3`
+and the like — the probe's name and the 1-based index its own `PROBE n` /
+`EXAMPLE n` label uses. Golden ids mint as `gdpr_art{n}_case{i}`
+(`src/eval/dataset.py`), so whether a `case_id` resolves in the golden set is
+decidable from the string, and the rule has no exception: whoever iterates
+inputs names them.
+
+**The static net is `tests/test_case_attribution.py`, scoped to `src/eval/`
+and `scripts/`.** It derives the stage entry points — the module-level
+functions whose own body calls `stage_call` — rather than listing them, and the
+derivation is non-transitive, so `stage_a_twocall.decompose` and
+`judge.probe_case` are callers, not entry points. Every call to an entry point
+must be the coroutine argument of a `with_case` call — the second positional,
+or `coro=`. Names are resolved to their defining module through imports,
+aliases, relative imports, module-level aliases and star imports, and then
+*transitively* through any module that re-exports them, reading every module
+under `src/` and `scripts/` rather than only the rule's scope; so
+`stage_a.decompose` and `stage_a_twocall.decompose` are told apart, and a probe
+that takes `adjudicate` through `judge.py` or `llm_call` through the judge's
+adapter is seen (#435 review round 1). The scope is read from disk, not the git
+index, so a probe not yet staged is governed. A third clause — nothing in scope calls `llm_call` or
+`llm_call_sync` except `src/eval/sufficiency/llm.py` — is the premise under
+which the derivation, which keys on `stage_call`, is exhaustive. The scope
+names the directories the rule governs; it is not an exemption list, and the
+stage tests under `tests/`, which call stages against fakes, are outside it.
+Mutation-checked by unwrapping one site, which turns it red.
+
+**The backstop is in `stage_call`.** Every judge stage reaches the log through
+it and the product path never does, so `current_case() is None` there means
+exactly *a case was judged without being named*. Every judge call is
+counted in `UNATTRIBUTED`, a register beside the contextvar, and so is every
+call made with no case, by stage. The first unnamed call of a stage is also
+logged as a WARNING. The entry-point seam prints the register's line at exit:
+how many of how many judge calls named no case, or that every one did, or
+that no judge call was made, so that a product run does not read as checked.
+The outer deadline has the same backstop beside it, `UNDECLARED_DEADLINES`
+(*The deadline in force on `llm_call`*). `with_case` is a plain function that
+returns a coroutine, and it refuses anything that is not a coroutine with
+`TypeError` *at the call*: a Task copied its context when it was created, so a
+case set afterwards would not reach it, and a refusal raised only on await
+would become a list element under `gather(..., return_exceptions=True)` while
+the Task ran on. A coroutine already handed to `create_task` is still a
+coroutine and cannot be told apart; its Task's rows read a null `case_id`,
+which the register counts. It is not a
+widened `WriteLedger`: the ledger says whether the rows landed, this says
+whether they say what they claim. Keying on stage collapses sites — seven in
+scope call `tag_claims` — which is accepted, because the static test names the site.
+
 ### One wrapper, at every call site
 
 `src/llm/call.py`. The five judge stages used to repeat the same two lines —
@@ -634,8 +707,14 @@ standard library.
   written.*, with *J matched requests have no attempt row.* appended when K is
   below N; when the patch never went on, *Call log seam: the socket patch was
   not installed, so no request was counted and no attempt row written.* in
-  place of zeros — then dispose. Each step is guarded, so a failing report costs the
-  report and not the dispose. The unattributed-case line is #435's to add.
+  place of zeros — then the two forgotten-context registers' lines (#435),
+  each in one of three forms: *Call log: no judge call was made, so no case
+  was checked.*, *Call log: every judge call named its case (12 of 12).*, or
+  *Call log: 3 of 12 judge calls named no case (A2: 2, C: 1), written with a
+  null case_id.*; and the same three for the outer deadline, the last
+  ending *written as undeclared.* — then dispose.
+  Each step is guarded, so a failing report costs the report and not the
+  dispose. The registers are reset on entry with the run and the ledger.
 - **An exceptional exit is not finished.** The body's exception, `SystemExit`
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
   reports and disposes, and is re-raised. So an entry point calls `sys.exit`
@@ -803,11 +882,13 @@ are recorded, from two different sources, because neither layer can see the
 other's.
 
 **The outer deadline is declared, because the wrapper cannot see it.**
-`probe_a2_panel.py:170` puts `wait_for` around `tag_claims`, two frames above
+`probe_a2_panel.run_cell` bounds `tag_claims` with a deadline, frames above
 `llm_call()`, and asyncio offers no public way to read a task's enclosing
 timeout. So the caller that imposes the deadline declares it, through a context
 manager beside `call_context` in `src/db/capture/context.py`,
-`deadline_in_force(seconds)`, which sets a contextvar that the wrapper reads.
+`deadline_in_force(seconds)`, which sets a contextvar that the wrapper reads;
+and a bound is imposed and declared together through `with_deadline(seconds,
+coro)`, which is built on it (*Where each declaration is entered*, below).
 There are three states, and they have to stay three:
 
 | state | the row says |
@@ -875,6 +956,88 @@ over the caller's, and a test to say so.
 
 The reads filter on a declared deadline and print what they exclude, as they
 already do for the header condition.
+
+**Built (#435).** `deadline_in_force` holds a frozen `Deadline(declared,
+seconds)` on a contextvar whose default is *undeclared*; the wrapper reads it
+as the call begins, onto the call's context, and the row builder writes its two
+fields. A declaration that is not a positive finite number raises `ValueError`
+at the declaration — NaN and infinity too, beyond #385's ≤ 0, because *no
+bound* is spelled `None` and a second spelling of it would be a state the two
+columns cannot hold. A `bool` and anything that is not a real number are
+refused the same way, so `True` is not recorded as a one-second bound; so is
+an `int` past the float range, which `float()` refuses with `OverflowError`
+rather than a value the check could read.
+
+**Where each declaration is entered.** Every declaration in `src/eval/` and
+`scripts/` is made by one of two coroutine wrappers in
+`src/db/capture/context.py`, built on `deadline_in_force`, which is named
+nowhere there. Each wrapper declares inside the coroutine it returns, so the
+declaration holds wherever that coroutine runs, however it was built and
+passed around. A `with` block declares only for code written inside it, while
+a contextvar is read where a coroutine runs. Why the blocks went, and the three
+spellings measured green against them, is ADR 0007.
+
+- **`without_deadline(coro)` at the root.** All eleven judged entry points
+  await `without_deadline(main())` inside `call_log_run`. That is a true
+  statement — none of them imposes a deadline above `main()` — and not an
+  added deadline, and it is what lets an *undeclared* row mean *forgotten*.
+  Without it, every judged run but the two that impose a deadline wrote
+  *undeclared*. `reads.attempts_per_call` counts those rows as
+  `n_undeclared_deadline` and the pin read's `deadline_uniform` refuses them.
+- **`with_deadline(seconds, coro)` for a bound.** It returns a coroutine that
+  enters `deadline_in_force(seconds)` and awaits `asyncio.wait_for(coro,
+  seconds)` inside it, so the bound is imposed and declared in one act and
+  overrides the root's *none* for the calls inside.
+  `probe_a2_panel.run_cell` and `probe_reasoning_channel.run_cell` impose
+  `CALL_TIMEOUT_SECONDS` through it. So do the three wire probes —
+  `probe_three_shape_pool`, `probe_header_ab` and `probe_wire_params` —
+  although theirs wraps a bare `ainvoke` that writes no call row: the
+  declaration is true and costs nothing, and the rule that holds it then needs
+  no reachability question.
+- **Never `without_deadline` below the root.** In a reusable function such as
+  `judge.probe_case`, it would claim *no deadline* inside a caller's bound.
+- **A declaration never loosens a bound already in force.** Nested, the row
+  records the tighter declared bound, the one that cuts the call off:
+  `with_deadline(120, ...)` inside `with_deadline(30, ...)` records 30, and
+  `without_deadline` inside a bound records the bound.
+
+All three wrappers — these two and `with_case` — are plain functions that
+refuse at the call. `with_deadline` refuses a bound that is not a positive
+finite real number (`None` included), `with_case` a case id that is not a
+non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
+every unstarted coroutine it holds as an argument, so nothing is reported as
+never awaited.
+
+`tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
+net:
+
+- **Clause 4.** No outer-deadline primitive is named in scope, and neither
+  is `deadline_in_force`. Primitives are matched by the object a name
+  resolves to, so every module path and every alias counts:
+  - `asyncio.wait_for`, `timeout`, `timeout_at` and `Timeout`;
+  - anyio's `fail_after`, `move_on_after`, `fail_at` and `move_on_at`;
+  - `asyncio.wait`, `asyncio.as_completed` and anyio's `CancelScope`, when
+    given a timeout or a deadline.
+
+  `getattr` on `asyncio` or `anyio` is refused, since its attribute cannot be
+  read. A deadline built by hand, such as `loop.call_later(t, task.cancel)`,
+  has no name to match and is left to the runtime register.
+- **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
+  use counts as declared when its call reaches a wrapper's coroutine argument
+  through nothing but calls that only create a coroutine: a module-level
+  `async def`, `with_case`, or the wrappers. Anything else on the way may run
+  code at once, outside the declaration.
+- **Clause 6.** `without_deadline` appears only at module level, or in a
+  function that nothing in the tree calls or names, from another function or
+  from module-level code, except the `asyncio.run(f(...))` that starts the
+  process.
+
+At run time `stage_call` counts every judge call in `UNDECLARED_DEADLINES`,
+and each undeclared one by stage. It logs the first undeclared call of each
+stage as a WARNING, and the seam prints the register's line after the case
+register's. With every judged root declaring, an undeclared row means a
+declaration was forgotten, and the run says so. Nothing adds a deadline that
+was not there.
 
 ---
 
@@ -1168,7 +1331,7 @@ NOTHING`), so no entry point has to remember to open one.
 | `call_id` | generated uuid | what the contextvar carries |
 | `run_id` | the run | |
 | `stage` | call site | **nullable** — which call site made the call; not an eval concept (see below) |
-| `case_id` | call site | **nullable** — an eval concept, and the product path has none |
+| `case_id` | `with_case` | **nullable** — an eval concept, and the product path has none. **Namespaced** (#21, #435): a golden case's id, or `synthetic:<name>` for a probe's hand-written input, so a query must not join it against the golden set expecting every id to resolve |
 | `model`, `channel` | the config entry | `channel` is the `structured_output` mode |
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
@@ -1480,7 +1643,7 @@ the variance this log was built to expose.
 
 | spelling | where |
 |---|---|
-| `DEEPSEEK_V_4_FLASH_0731` | every committed report — `probe_a2_panel.py:156` writes `str(model).split(".", 1)[-1]`, the member **name** |
+| `DEEPSEEK_V_4_FLASH_0731` | every committed report — `probe_a2_panel.short_name` writes `str(model).split(".", 1)[-1]`, the member **name** |
 | `deepseek-v4-flash-0731` | `llm_call.model` — `ModelNames.value` |
 | `deepseek/deepseek-v4-flash-0731` | `llm_attempt.model_alias` — the wire id, and what `openrouter_metadata.requested` echoes back |
 | `deepseek/deepseek-v4-flash-20260731` | the **permaslug**: `endpoints.available[].model`, `routing_chain[].model_permaslug`, and `generation_record`'s `data.model` |
@@ -2095,12 +2258,15 @@ match, and no number was spent.
   spurious diffs from Postgres rewriting default expressions. A change to
   `created_at`/`updated_at`'s `server_default=func.now()` will pass the
   empty-diff check silently, and its migration has to be written by hand.
-- **The wrapper writes `outer_deadline_declared = False` as a constant.** It
-  is the true *undeclared* while `deadline_in_force` does not exist (#435).
-  `seam_matched` and `request_timeouts` are the call's tally since #432, so a
-  row with `seam_matched = 0` beside attempt children now means the socket
-  wrote attempts its call's tally did not see — a defect, not the old
-  constant.
+- **`seam_matched` and `request_timeouts` are the call's tally since #432**, so
+  a row with `seam_matched = 0` beside attempt children means the socket wrote
+  attempts its call's tally did not see — a defect, not the old constant. The
+  deadline columns are the caller's declaration since #435; every judged
+  entry point declares at its root, so a judged row reads *undeclared* only
+  when a declaration was forgotten, which `UNDECLARED_DEADLINES` reports. A
+  product-path row (`stage='generate'`) still reads *undeclared*: nothing on
+  that path imposes or declares a deadline, and the registers, which only
+  `stage_call` feeds, do not count it.
 - **`enrich_attempt` does not yet keep the outcome invariant.** It stamps
   `enriched_at` and writes no `enrichment_outcome`, so the invariant in
   §*The enrichment sweep* holds of no statement built today; the sweep step adds
@@ -2204,8 +2370,16 @@ at the commit that added them (#434), by `tests/test_db_socket.py`'s sync wire
 test — the wrapper, the contextvar, the socket's sync branch and the row builder
 real, the two writers lists — by `tests/test_db_capture.py`'s wrapper tests,
 every one of which runs against both `llm_call()` and `llm_call_sync()`, and
-by `tests/test_generator.py`; none against live OpenRouter. Every statement
-about the enrichment sweep is still a specification.
+by `tests/test_generator.py`; none against live OpenRouter. Case attribution,
+the two forgotten-context registers and the deadline declaration were
+checked against the code at the commit that added them (#435), by
+`tests/test_case_attribution.py` over the wrapper with a list for a writer and
+by its static scan of `src/eval/` and `scripts/` (six clauses, names followed
+through re-exports across all of `src/` and `scripts/`), by `tests/test_db_socket.py`'s
+eight-call concurrency wire test, and by `tests/test_call_log_run.py`'s report
+lines; each test was mutation-checked on the pull request, and none was run
+against live OpenRouter. Every statement about the enrichment sweep is still a
+specification.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL

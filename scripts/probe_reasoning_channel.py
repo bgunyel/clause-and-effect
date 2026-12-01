@@ -79,6 +79,7 @@ from src.eval.dataset import load_tier1
 from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case, with_deadline, without_deadline
 from src.llm_config import FUNCTION_CALLING, JSON_SCHEMA, get_llm_config
 from src.call_log_run import call_log_run
 
@@ -137,9 +138,11 @@ async def run_cell(case, entry: Dict, channel: str) -> Cell:
     params = dict(entry, structured_output=channel)
     started = time.perf_counter()
     try:
-        response = await asyncio.wait_for(
-            tag_claims(case.question, case.answer, params),
-            timeout=CALL_TIMEOUT_SECONDS,
+        # Imposed and declared together, for the reason
+        # `probe_a2_panel.run_cell` gives (#385).
+        response = await with_deadline(
+            CALL_TIMEOUT_SECONDS,
+            with_case(case.case_id, tag_claims(case.question, case.answer, params)),
         )
     except asyncio.TimeoutError:
         return Cell(
@@ -383,9 +386,13 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
     async with call_log_run():
-        await main()
+        await without_deadline(main())
 
 
 if __name__ == "__main__":

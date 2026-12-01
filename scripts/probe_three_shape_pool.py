@@ -92,6 +92,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import httpx
 from pydantic import BaseModel, Field
 
+from src.db.capture.context import with_deadline
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
@@ -476,7 +477,10 @@ async def one_call(entry: Dict[str, Any], shape: str, seen: List[Send]) -> Cell:
         else:
             runnable = build_structured_llm({**entry, "structured_output": shape}, _Answer)
 
-        await asyncio.wait_for(runnable.ainvoke(_PROMPT), timeout=CALL_TIMEOUT_SECONDS)
+        # Through with_deadline although no call row is written under it: the
+        # rule in tests/test_case_attribution.py is that no outer deadline in
+        # scope is imposed any other way, with no reachability to derive (#435).
+        await with_deadline(CALL_TIMEOUT_SECONDS, runnable.ainvoke(_PROMPT))
     except asyncio.TimeoutError:
         cell.status = "TIMEOUT"
         cell.detail = f"no response within {CALL_TIMEOUT_SECONDS}s"

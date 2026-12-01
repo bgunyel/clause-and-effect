@@ -42,6 +42,7 @@ from typing import List
 from scripts.probe_spend import format_spend
 from src.eval.dataset import load_tier1
 from src.eval.sufficiency.stage_a1 import write_shortest_answer
+from src.db.capture.context import with_case, without_deadline
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 
@@ -173,9 +174,9 @@ async def main() -> None:
     print("These six are the TUNING set. A good result here is partly fitted.\n")
 
     responses = await asyncio.gather(*[
-        write_shortest_answer(
+        with_case(c.case_id, write_shortest_answer(
             loaded[c.case_id].question, loaded[c.case_id].answer, model_params
-        )
+        ))
         for c in CASES
     ])
     outputs = [r.value for r in responses]
@@ -209,9 +210,13 @@ async def main() -> None:
 
 
 async def _run() -> None:
-    """``main()`` inside the call-log seam, which must open inside the loop."""
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
     async with call_log_run():
-        await main()
+        await without_deadline(main())
 
 
 if __name__ == "__main__":

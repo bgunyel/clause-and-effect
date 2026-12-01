@@ -396,8 +396,8 @@ def test_a_call_no_request_reached_records_real_zeroes():
     """
     `llm_call`'s three `NOT NULL` columns from #428 carry no default, so the
     row must name them — or every call write is refused. A call whose tally the
-    socket never touched has exactly one true value for each: nothing matched,
-    nobody declared a deadline (until `deadline_in_force`, #435), no request
+    socket never touched, built with no deadline declared, has exactly one true
+    value for each: nothing matched, nobody declared a deadline, no request
     timeout was observed. *Undeclared* is `False`, never *declared none*.
     """
     row = build()

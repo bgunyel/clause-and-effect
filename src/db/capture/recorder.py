@@ -32,7 +32,7 @@ from datetime import datetime
 from typing import Any
 
 from src.db.capture import response as response_reader
-from src.db.capture.context import RUN, CallContext
+from src.db.capture.context import RUN, CallContext, Deadline
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
 
@@ -131,11 +131,13 @@ def build_call_row(
         # distinct `request.extensions["timeout"]` values it saw on them. A
         # fresh tally is a real 0 and a real `[]` — nothing reached the socket,
         # whether because no request was made or because the patch is not
-        # installed. The deadline is still the true *undeclared* until
-        # `deadline_in_force` exists (#435); a row that said otherwise would be
-        # a fabrication.
+        # installed. The deadline is what the caller declared with
+        # `deadline_in_force` around the call (#435), read by the wrapper into
+        # the context; a context built without one is *undeclared* — `False`
+        # and null, never *declared none*.
         seam_matched=context.tally.matched,
-        outer_deadline_declared=False,
+        outer_deadline_declared=context.deadline.declared,
+        outer_deadline_seconds=context.deadline.seconds,
         request_timeouts=list(context.tally.request_timeouts),
     )
 
@@ -174,7 +176,9 @@ def record_call_sync(row: LlmCall) -> bool:
     return log.record_call(row)
 
 
-def new_call_context(stage: str | None, case_id: str | None) -> CallContext:
+def new_call_context(
+    stage: str | None, case_id: str | None, deadline: Deadline
+) -> CallContext:
     """
     The context for a call that is about to be made.
 
@@ -183,10 +187,16 @@ def new_call_context(stage: str | None, case_id: str | None) -> CallContext:
     writes attempt rows against this id while the request is in flight, long
     before the call row exists. An id the wrapper does not know is a call whose
     attempts can never be joined to it.
+
+    The case and the deadline are what the wrapper read off their contextvars
+    as the call began, and are fixed on the context from then on. The deadline
+    has no default: a caller that forgot it would write *undeclared* without
+    having asked, which is the one state that must only ever mean nobody said.
     """
     return CallContext(
         run_id=RUN.row().run_id,
         call_id=uuid.uuid4(),
         stage=stage,
         case_id=case_id,
+        deadline=deadline,
     )
