@@ -1246,13 +1246,23 @@ def served(case_id, *, status="OK", seq=1, call="new", routing=ORGANIC, provider
 
 
 def test_failure_against_difficulty_reads_attempts_with_their_call_case():
+    """
+    The id is ``llm_call.call_id``, the call row's, and not the attempt's
+    (#471 round 1, G1). An attempt naming a call whose row never landed has
+    every call column NULL from the join, and with the attempt's own id it
+    reached the regime read as a call that sent no provider object: organic
+    ``n_no_case``, or forced ``n_other_regime``. With the call row's id it
+    arrives with none, and the shaping counts it under ``n_unattributed``.
+    The shaping cannot tell the two apart from what it is given, so this
+    statement is where the decision is pinned.
+    """
     assert sql(pr.difficulty_attempts([RUN])) == (
-        "SELECT llm_attempt.call_id, llm_attempt.seq, llm_call.case_id, llm_call.status, "
+        "SELECT llm_call.call_id, llm_attempt.seq, llm_call.case_id, llm_call.status, "
         "llm_call.requested_provider, llm_attempt.served_provider, llm_attempt.http_status, "
         "llm_attempt.error_type \n"
         "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id \n"
         "WHERE llm_attempt.run_id IN (__[POSTCOMPILE_run_id_1]) "
-        "ORDER BY llm_call.case_id, llm_attempt.call_id, llm_attempt.seq"
+        "ORDER BY llm_call.case_id, llm_call.call_id, llm_attempt.seq"
     )
 
 

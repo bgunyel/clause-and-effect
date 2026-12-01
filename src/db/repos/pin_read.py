@@ -1557,7 +1557,8 @@ class FailureByDifficulty:
     fixed the variable so it could not be chosen to suit a gradient.
 
     Excluded, each attempt once, under the first ground in this order:
-    ``n_unattributed`` (no call row: a bypass, which has no case to place),
+    ``n_unattributed`` (no call row: a bypass, or an attempt whose call row
+    never landed, and neither has a case to place),
     ``n_unknown_regime``, ``n_other_regime``, ``n_not_served`` (no provider
     served it, so it is in no rate, R-g), ``n_no_case`` (a call with no case,
     such as the product path's), and ``n_unresolved_case`` (an id the pinned
@@ -1582,7 +1583,7 @@ class _Served(NamedTuple):
     like a pin read's row.
     """
 
-    call_id: uuid.UUID | None
+    call_id: uuid.UUID | None  # the call row's, so None when there is no call row
     seq: int
     case_id: str | None
     status: str | None
@@ -1597,12 +1598,22 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
     Every attempt in the scope's runs, with what attribution reads. An outer
     join, so an attempt written outside any call reaches the shaping and is
     counted there rather than dropped by the join.
+
+    **The id selected is the call row's, ``llm_call.call_id``, not the
+    attempt's.** ``llm_attempt.call_id`` has no foreign key (departure 3a), so
+    an attempt can name a call whose row never landed. Its call columns are
+    then NULL because the join missed, not because the recorder wrote NULL,
+    and a NULL ``requested_provider`` read as a recorded one is a call that
+    sent no provider object: organic (#471 round 1, G1). Selecting the call
+    row's id makes such an orphan arrive with no id, so the shaping counts it
+    with the bypasses under ``n_unattributed`` before it reads any call
+    column, which is how ``reads.py`` derives ``unattributed``.
     """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c
     return (
         select(
-            attempt.call_id,
+            call.call_id,
             attempt.seq,
             call.case_id,
             call.status,
@@ -1613,7 +1624,7 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
         )
         .select_from(LlmAttempt.__table__.outerjoin(LlmCall.__table__, call.call_id == attempt.call_id))
         .where(attempt.run_id.in_(list(run_ids)))
-        .order_by(call.case_id, attempt.call_id, attempt.seq)
+        .order_by(call.case_id, call.call_id, attempt.seq)
     )
 
 
