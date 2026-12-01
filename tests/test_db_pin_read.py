@@ -373,12 +373,34 @@ def test_a_pass_is_declined_when_only_the_regime_is_not_uniform():
 
 
 def test_a_pass_is_declined_when_only_an_unknown_regime_is_present():
-    rows = cell() + [attempt(requested_provider=None, served_provider=None, endpoints=None, routing_chain=None)]
+    """
+    A request whose ``only`` is a string. A null request would not do: it is a
+    call that sent no ``provider`` object, which is organic routing (#439).
+    """
+    unreadable = {"only": VENICE}
+    rows = cell() + [attempt(requested_provider=unreadable, served_provider=None, endpoints=None, routing_chain=None)]
 
     result = read(rows)
 
     assert result.admissibility == holding_all_but("no_unknown_regime")
     assert result.n_unknown_regime == 1
+    assert result.passed is False
+
+
+def test_a_pass_is_declined_by_an_empty_only_until_openrouter_is_observed():
+    """
+    What OpenRouter does with ``only: []`` is not observed, so the attempt is
+    an unknown regime and not another condition. The trade: one such call
+    makes the run inadmissible, and an observed probe could relax that; none
+    is filed (#439, decision 2).
+    """
+    rows = cell() + [attempt(requested_provider={"only": []}, served_provider=None, endpoints=None, routing_chain=None)]
+
+    result = read(rows)
+
+    assert result.admissibility == holding_all_but("no_unknown_regime")
+    assert result.n_unknown_regime == 1
+    assert result.n_other_regime == 0
     assert result.passed is False
 
 
@@ -526,10 +548,9 @@ def test_forced_and_organic_rows_never_pool():
         {"only": [VENICE, PARASAIL], "allow_fallbacks": True},
         {"only": [VENICE], "allow_fallbacks": True},
         {"only": [VENICE]},
-        {"only": [], "allow_fallbacks": False},
         {"only": [VENICE, PARASAIL], "allow_fallbacks": False},
     ],
-    ids=["config-pin", "one-provider-with-fallbacks", "fallbacks-unstated", "empty-only", "two-without-fallbacks"],
+    ids=["config-pin", "one-provider-with-fallbacks", "fallbacks-unstated", "two-without-fallbacks"],
 )
 def test_the_regime_is_read_off_only_s_contents_not_the_key_s_presence(routing):
     """
@@ -548,15 +569,39 @@ def test_the_regime_is_read_off_only_s_contents_not_the_key_s_presence(routing):
 
 
 @pytest.mark.parametrize(
-    "routing", [None, "only Venice", {"only": "Venice"}, {"only": [3]}],
-    ids=["null", "not-an-object", "string-only", "non-string-member"],
+    "routing",
+    [
+        "only Venice",
+        {"only": "Venice"},
+        {"only": [3]},
+        {"only": [], "allow_fallbacks": False},
+        {"only": []},
+    ],
+    ids=["not-an-object", "string-only", "non-string-member", "empty-only", "empty-only-alone"],
 )
 def test_an_unreadable_routing_request_is_an_unknown_regime(routing):
+    """
+    An empty ``only`` is here, not among the other conditions, because what
+    OpenRouter does with it is not observed; a probe could relax that (#439).
+    """
     result = read(cell(requested_provider=routing))
 
     assert result.n_unknown_regime == 29
     assert result.n_other_regime == 0
     assert result.n == 0
+
+
+def test_a_call_that_sent_no_provider_object_is_organic_routing():
+    """
+    SQL NULL is a call that sent no ``provider`` object, since the recorder is
+    the column's only writer and copies ``model_args["provider"]`` (#439). In
+    an organic read it is the cell's; in a forced read it is the other regime.
+    """
+    organic = read(cell(requested_provider=None), regime=pr.Regime.ORGANIC)
+    forced = read(cell(requested_provider=None))
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
+    assert (forced.n, forced.n_unknown_regime, forced.n_other_regime) == (0, 0, 29)
 
 
 def test_an_only_key_holding_null_is_organic_routing():
@@ -1202,7 +1247,7 @@ def test_failures_are_pooled_across_providers_per_case_in_difficulty_order():
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     rows = [
         (None, 1, None, None, None, None, 200, None),
-        served("gdpr_art5_case1", routing=None),
+        served("gdpr_art5_case1", routing={"only": []}),
         served("gdpr_art5_case1", routing={"only": [VENICE], "allow_fallbacks": False}),
         served("gdpr_art5_case1", provider=None, http=None),
         served(None),

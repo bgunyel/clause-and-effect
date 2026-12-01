@@ -544,9 +544,11 @@ class ProviderVariance:
     - ``n_unattributed``: no call row to reach the model through. That is a
       bypass, which the bypass read reports, or a call write that has not
       landed.
-    - ``n_unknown_regime``: ``requested_provider`` is null, or holds no
-      readable ``only`` (see ``_only_of``), so what the call asked for is not
-      known.
+    - ``n_unknown_regime``: ``requested_provider`` holds no readable ``only``
+      (see ``_only_of``), so what the call asked for is not known. A null
+      request is not one of them: it is a call that sent no ``provider``
+      object, which is organic routing. An empty ``only`` is one, because
+      what OpenRouter does with it has not been observed (#439).
     - ``n_headerless``: the request did not carry the header. Under it,
       ``served_provider`` may be read from the body alone, a different
       observation state, so the two conditions are not pooled.
@@ -600,7 +602,7 @@ def provider_variance() -> Select:
 
 # Returned by `_only_of` for a routing request it cannot read, which is then
 # an unknown regime. A sentinel and not `None`, which is a readable answer:
-# routing with no `only`.
+# routing with no `only`, a SQL NULL request among it.
 _UNREADABLE = object()
 
 
@@ -609,16 +611,36 @@ def _only_of(requested_provider: Any) -> Any:
     ``only``'s contents as a sorted tuple of distinct names, ``None`` when the
     request sent no ``only``, or ``_UNREADABLE``.
 
-    Unreadable is a request that is not an object, or an ``only`` that is not a
-    list of strings. ``set("Baidu")`` is five one-letter providers, so a string
-    is refused here rather than iterated.
+    Every read that classifies a regime asks this function and nothing else,
+    the pin read included, so no two of them can file one request under two
+    regimes again (#439).
+
+    **SQL NULL is organic routing, not an unknown regime.** The recorder is
+    the column's only writer and copies ``model_args["provider"]`` as the
+    config holds it, and ``model_args`` is the request body; nothing else puts
+    a ``provider`` object on the request. So NULL is a call that sent none,
+    which is routing with no ``only``. The column and its write both predate
+    every config that sends a ``provider`` object, so no older row is NULL
+    for want of recording (#439, decision 1).
+
+    Unreadable is a request that is neither NULL nor an object, an ``only``
+    that is not a list of strings, and an **empty** ``only``.
+    ``set("Baidu")`` is five one-letter providers, so a string is refused here
+    rather than iterated. An empty ``only`` is refused because what OpenRouter
+    does with ``only: []`` has not been observed: read as a pin it would be a
+    pin of zero providers that every served attempt violates, and read as
+    organic it would be a guess. **That is a trade.** It refuses rather than
+    guesses, and an observed probe of OpenRouter could relax it; none is filed
+    (#439, decision 2).
     """
+    if requested_provider is None:
+        return None
     if not isinstance(requested_provider, dict):
         return _UNREADABLE
     only = requested_provider.get("only")
     if only is None:
         return None
-    if not isinstance(only, list) or not all(isinstance(name, str) for name in only):
+    if not isinstance(only, list) or not only or not all(isinstance(name, str) for name in only):
         return _UNREADABLE
     return tuple(sorted(set(only)))
 
@@ -629,7 +651,7 @@ def shape_provider_variance(rows: Iterable[tuple[Any, ...]]) -> ProviderVariance
     for run_id, unattributed, model, requested_provider, header, provider, n in rows:
         if unattributed:
             n_unattributed += n
-        elif requested_provider is None or _only_of(requested_provider) is _UNREADABLE:
+        elif _only_of(requested_provider) is _UNREADABLE:
             n_unknown_regime += n
         elif header not in HEADER_CARRIED:
             n_headerless += n
@@ -711,8 +733,9 @@ class JointRefusal:
     records.
 
     Excluded, each attempt once, under the first ground in this order:
-    ``n_unattributed`` (no call row), ``n_unknown_regime`` (``requested_provider``
-    null or unreadable, as in :class:`ProviderVariance`), ``n_unswept``
+    ``n_unattributed`` (no call row), ``n_unknown_regime`` (no readable
+    ``only``, an empty one included, as in :class:`ProviderVariance`; a null
+    ``requested_provider`` is organic and is not counted here), ``n_unswept``
     (``enriched_at`` null, since the chain is phase 2), ``n_no_chain`` (swept
     and no chain, or an empty one), ``n_unreadable_chain`` (not a list of
     objects each with a string ``provider_name`` and an integer ``status``),
@@ -864,8 +887,8 @@ def shape_joint_refusal(
         if unattributed:
             n_unattributed += n
             continue
-        only = None if requested_provider is None else _only_of(requested_provider)
-        if requested_provider is None or only is _UNREADABLE:
+        only = _only_of(requested_provider)
+        if only is _UNREADABLE:
             n_unknown_regime += n
             continue
         if unswept:

@@ -202,12 +202,17 @@ class Regime(Enum):
 
     - **forced**: a measurement pin, ``only`` naming exactly one provider and
       ``allow_fallbacks`` false, as §6 plants it. Its cell is the pinned one.
-    - **organic**: no ``only`` at all.
+    - **organic**: no ``only`` at all. A null routing request is organic: the
+      recorder writes the column from ``model_args["provider"]`` and is its
+      only writer, so null is a call that sent no ``provider`` object (#439).
 
     Anything else is neither. An ``only`` of two or more providers is a config
     pin, the acceptable set, and a one-provider ``only`` that allows fallbacks
     can be served by anyone. Each is another condition and is counted as one.
-    A routing request that is null or cannot be read is an unknown regime.
+    A routing request that cannot be read is an unknown regime, and so is an
+    **empty** ``only``: what OpenRouter does with ``only: []`` has not been
+    observed, so it is refused rather than guessed at. That is a trade an
+    observed probe could relax, and none is filed (#439).
     """
 
     FORCED = "forced"
@@ -226,7 +231,8 @@ def _routing(requested_provider: Any) -> tuple[_Routing, str | None]:
     The routing a call asked for, and for a measurement pin the provider pinned.
 
     ``only`` is read by the descriptive reads' own reader, ``reads._only_of``,
-    so the two never disagree on what an unreadable request is.
+    so the two never disagree on what an unreadable request is, nor on a null
+    one or an empty ``only`` (#439).
     """
     only = _only_of(requested_provider)
     if only is _UNREADABLE:
@@ -1118,6 +1124,8 @@ def shape_pin_read(
         if a.served_provider == d.provider or pinned == d.provider:
             return True
         if kind is _Routing.OTHER:
+            # Only a dict with a non-empty list ``only`` is OTHER: a null
+            # request is ORGANIC and an empty ``only`` UNKNOWN (#439).
             return d.provider in a.requested_provider.get("only", [])
         return False
 

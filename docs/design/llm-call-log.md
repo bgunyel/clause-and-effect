@@ -2068,9 +2068,15 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   printed, by bisection, and no decision reads it.
 - **`regime` has no default**, on the shaping and on both repository methods.
   It is read off the **contents** of `only`. *Forced* is one provider with
-  `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`. Anything
-  else is another routing, counted and never pooled. That includes a config
-  pin, an `only` of one provider that allows fallbacks, and an empty `only`.
+  `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`, and a
+  null `requested_provider` is organic, since the recorder, its only writer,
+  writes null for a call that sent no `provider` object. Anything else is
+  another routing, counted and never pooled. That includes a config pin and
+  an `only` of one provider that allows fallbacks. An empty `only` is not
+  another routing but an unknown regime, alongside a request that cannot be
+  read, because what OpenRouter does with `only: []` has not been observed; an
+  observed probe could relax that (#439). All three reads take the regime from
+  one reader, `reads._only_of`.
 - **The read is sequential**, one row per attempt in time order. The rule-in
   point is the attempt that brings the cell to n. Rule-out is a run of
   consecutive failures whose uncorrected lower bound is above t (R5), which is
