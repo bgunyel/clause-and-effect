@@ -478,7 +478,8 @@ class _Pass:
                 logger.warning(
                     "Enrichment sweep: %s failed (%s) while the endpoint answered a "
                     "fetch after it; %s.", generation_id, detail,
-                    "stamped UNREACHABLE" if past_bound else "the row stays pending",
+                    "to be stamped UNREACHABLE when the pass commits" if past_bound
+                    else "the row stays pending",
                 )
             outcome = EnrichmentOutcome.UNREACHABLE if rows_own and past_bound else None
             self.writes.append(EnrichmentWrite(attempt_id, outcome))
@@ -583,7 +584,10 @@ def sweep_sync(
         return report
     owned = client is None
     client = client or httpx.Client(timeout=FETCH_TIMEOUT)
-    newest: str | None = NEWEST  # read at most once a sweep, and only when needed
+    # Read only when needed, and then kept for the sweep — but not a failed
+    # read (None: the pair asking is pending, so the set is not empty), which is
+    # read again at the next need (#436's review round 6).
+    newest: str | None = NEWEST
     try:
         for _ in range(passes):
             rows = log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
@@ -599,7 +603,7 @@ def sweep_sync(
                     break
                 control = this.control()
                 if control is NEWEST:
-                    if newest is NEWEST:
+                    if newest is NEWEST or newest is None:
                         newest = log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:
@@ -637,7 +641,10 @@ async def sweep_async(
         return report
     owned = client is None
     client = client or httpx.AsyncClient(timeout=FETCH_TIMEOUT)
-    newest: str | None = NEWEST  # read at most once a sweep, and only when needed
+    # Read only when needed, and then kept for the sweep — but not a failed
+    # read (None: the pair asking is pending, so the set is not empty), which is
+    # read again at the next need (#436's review round 6).
+    newest: str | None = NEWEST
     try:
         for _ in range(passes):
             rows = await log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
@@ -653,7 +660,7 @@ async def sweep_async(
                     break
                 control = this.control()
                 if control is NEWEST:
-                    if newest is NEWEST:
+                    if newest is NEWEST or newest is None:
                         newest = await log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:

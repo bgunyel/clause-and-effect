@@ -1026,6 +1026,40 @@ def test_repeated_failures_of_one_kind_are_logged_once(caplog):
     assert "5× OSError" in ledger.report()
 
 
+def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
+    """
+    #436's review round 6, C10: a sweep write binds a whole generation record,
+    and the driver's message quotes the bound parameters. The kind is still
+    counted and said; the message is not.
+    """
+    ledger = WriteLedger()
+    leak = ValueError("[parameters: {'generation_record': {'workspace_id': 'ws-1'}}]")
+    with caplog.at_level(logging.WARNING):
+        ledger.record_failed(leak, what="enrichment sweep", where="host:5432/db",
+                             withhold_message=True)
+
+    assert caplog.messages == [
+        "Call log write failed (enrichment sweep) at host:5432/db — ValueError: message "
+        "withheld: it carries the statement's bound parameters. Further failures of this "
+        "kind are counted, not logged."
+    ]
+    assert ledger.failures == {"ValueError": 1}
+
+
+@pytest.mark.parametrize("fail_at", [{1, 2}, {1, 2, 3}], ids=["set-aside", "pass-lost"])
+def test_a_sweep_writes_failure_never_logs_its_parameters(
+    enabled_log, monkeypatch, caplog, fail_at
+):
+    """Both ledger sites of a sweep pass: a set-aside refusal, and a lost retry."""
+    transaction(enabled_log, monkeypatch, fail_at=fail_at)
+
+    with caplog.at_level(logging.DEBUG):
+        resolve(enabled_log.enrich_attempts(PASS))
+
+    assert "server closed the connection" not in caplog.text
+    assert "message withheld: it carries the statement's bound parameters" in caplog.text
+
+
 def test_a_second_kind_of_failure_is_logged_too(caplog):
     ledger = WriteLedger()
     with caplog.at_level(logging.WARNING):

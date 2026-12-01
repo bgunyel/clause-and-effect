@@ -102,8 +102,17 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 def _sweep_failed(exc: Exception) -> None:
-    """A write of a sweep pass that did not land, counted and, first of its kind, said."""
-    LEDGER.record_failed(exc, what="enrichment sweep", where=engine_module.safe_target())
+    """
+    A write of a sweep pass that did not land, counted and, first of its kind,
+    said — by its type only, as :func:`_first_try_failed` is: a sweep write
+    binds the whole generation record, and the driver's message quotes it
+    (#436's review round 6, C10). It is said once per process, so at every
+    entry point's exit while a set-aside row is pending.
+    """
+    LEDGER.record_failed(
+        exc, what="enrichment sweep", where=engine_module.safe_target(),
+        withhold_message=True,
+    )
 
 
 def _first_try_failed(exc: Exception) -> None:

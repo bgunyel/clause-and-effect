@@ -629,7 +629,7 @@ def test_a_failure_judged_the_rows_is_said(flavour, caplog):
 
     assert caplog.messages == [
         "Enrichment sweep: gen-bad failed (403) while the endpoint answered a fetch "
-        "after it; stamped UNREACHABLE."
+        "after it; to be stamped UNREACHABLE when the pass commits."
     ]
 
 
@@ -1375,3 +1375,21 @@ def test_a_control_answered_once_is_the_id_it_had_answered_after(flavour):
         "the generation endpoint failed a control fetch of an id it had answered "
         "(502; 502; then 503)"
     )
+
+
+def test_a_failed_newest_read_is_read_again_at_the_next_need(flavour):
+    """
+    Round 6: a failed read (``None``) was kept for the sweep, so every later
+    head pair fell back to a later row. It is read again at the next need;
+    one that answered is kept.
+    """
+    first = [(uuid.uuid4(), f"gen-a-{i}", False) for i in range(100)]
+    second = [(uuid.uuid4(), f"gen-b-{i}", False) for i in range(3)]
+    endpoint = Endpoint({g: (502, b"") for _, g, _ in first + second})
+    endpoint.answers[first[-1][1]] = NOT_FOUND
+    endpoint.answers[second[-1][1]] = NOT_FOUND
+
+    log, report = run_sweep(flavour, [first, second], endpoint, passes=2, newest=None)
+
+    assert report.passes == 2
+    assert log.newest_asked == 2

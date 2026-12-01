@@ -2463,6 +2463,11 @@ match, and no number was spent.
   holding a `\u0000`, which JSONB refuses; none has been seen live. The
   set-aside path was run once on a throwaway Postgres 17 (footer), not on the
   live instance.
+- **The working set skips a generation id the header alone carried.** It
+  selects `generation_id IS NOT NULL`, as #436 specified, though the model
+  calls *body first, header as fallback* a read-side constant; an attempt whose
+  body carried no id and whose header did is never swept. Whether to fall back
+  is #467's.
 - **Concurrent sweeps fetch the same rows.** The floor bounds sequential
   re-fetching only (§*The enrichment sweep*); stamps stay correct, and the
   cost — duplicate fetches at exit — is unmeasured (#463).
@@ -2618,7 +2623,11 @@ sharpened. On the same throwaway Postgres, a past-bound row with an empty id
 was not asked and not stamped, three past-bound rows whose 404 echoed the URL
 were stamped nothing, and a seamed run that wrote nothing reported
 `Call log: nothing was written` with the sweep's `4 of 5 writes landed; 1
-failed (1× DataError)` on a line of its own. The record's contents and the
+failed (1× DataError)` on a line of its own. Review round 6 withheld the
+message of a sweep write's failure from the ledger's warning: 5 mutations,
+each caught, and on the same Postgres a set-aside record holding a
+`workspace_id` left neither it nor Postgres's `CONTEXT:` in any log line, on
+psycopg or asyncpg. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*).
 
