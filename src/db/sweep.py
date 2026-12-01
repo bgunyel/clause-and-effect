@@ -26,7 +26,7 @@ What each answer is written as (#23), per row, as an
 | 200, a record | ``FOUND`` | ``FOUND`` | goes on |
 | 404 | deferred | ``ABSENT`` | goes on |
 | 5xx | deferred | ``UNREACHABLE`` | goes on |
-| no answer: transport failure, timeout | deferred | ``UNREACHABLE`` | **ends** |
+| no answer: any ``httpx.RequestError`` — a transport failure, a timeout, a decoding failure, a redirect loop | deferred | ``UNREACHABLE`` | **ends** |
 | refused: any other status — 401, 403, 429 | deferred | deferred | **ends** |
 | 200 that is not a record | deferred | deferred | goes on |
 
@@ -45,7 +45,13 @@ answer* ends the pass for a different reason: every later fetch would wait out
 the same timeout, at an entry point's exit. A row the pass did not fetch is
 written nothing — never ``ABSENT``, which would assert the endpoint answered.
 A *200 that is not a record* goes on, because the working set is oldest first:
-ending the pass on one row would end every pass on it. Its promoted columns
+ending the pass on one row would end every pass on it. **The trade, taken
+knowingly:** such a row never reaches a terminal state — no outcome describes
+an endpoint that answered with something other than a record — so it is
+fetched again once a minute for as long as anything sweeps, which is the
+re-fetch trap 4 exists to prevent, bounded here by the floor and by being one
+row. Each fetch logs a warning, so the row cannot go unnoticed; none has been
+seen. Its promoted columns
 follow the same logic one level down: ``latency`` is written only when it is a
 number and ``routing_chain`` only when it is a list, because a string bound to
 a ``Float`` fails the pass's transaction and then every later pass's, while the
@@ -70,6 +76,12 @@ deliberately not stored (design §*What is deliberately not stored*), and the
 archive keeps that true at n=1, short prompt; and **no** ``user_id``. The
 record carries ``workspace_id``, which identifies the account: harmless in the
 database, a leak if a record is pasted into a public document.
+
+**The sync and async loops are written out twice**, for the repositories'
+reason (:mod:`src.db.repos.call_log`): they differ only by ``await``, and a
+shared body would hide which path a reader is on. Everything that decides is
+shared — :func:`_read`, :func:`_decide`, :func:`_after_pass` — so what is
+duplicated is the iteration and nothing else.
 
 **What it costs is unmeasured.** Fetches are sequential, one round trip each,
 ``PASS_LIMIT`` to a pass; the exit sweep runs ``EXIT_PASSES`` passes, so it
@@ -104,7 +116,8 @@ PASS_LIMIT = 100
 # Passes at an entry point's exit. One: an exit is not where a backlog is
 # cleared, and the standalone command is.
 EXIT_PASSES = 1
-# Per fetch. Unmeasured; generous against a ~0.5 s round trip.
+# Per fetch, in seconds. Unmeasured: no round trip to this endpoint has been
+# timed, and the value only bounds how long one stalled fetch holds an exit.
 FETCH_TIMEOUT = 10.0
 
 
@@ -126,7 +139,7 @@ class SweepReport:
         line = (
             f"Enrichment sweep: {self.fetched} fetched in {self.passes} pass{plural} — "
             f"{self.found} found, {self.absent} absent, {self.unreachable} unreachable, "
-            f"{self.deferred} deferred; {self.written} writes landed."
+            f"{self.deferred} deferred; {self.written} writes committed."
         )
         if self.stopped is not None:
             line += f" Stopped: {self.stopped}."
@@ -168,7 +181,7 @@ def _read(response: httpx.Response | None, error: Exception | None) -> _Answer:
     return _Answer("record", record=body)
 
 
-def _number(value: Any) -> float | None:
+def _number(value: Any) -> int | float | None:
     """A value for a ``Float`` column, or ``None``. ``bool`` is an ``int`` to Python."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
@@ -248,7 +261,7 @@ def _after_pass(rows: list, writes: list, landed: int, report: SweepReport, stop
     return len(rows) >= PASS_LIMIT
 
 
-def _skipped(api_key: str | None) -> str | None:
+def _resolve_key(api_key: str | None) -> str | None:
     """The key to use, or ``None`` when there is none — then the sweep is skipped."""
     key = _api_key() if api_key is None else api_key
     return key or None
@@ -267,7 +280,7 @@ def sweep_sync(
     key; tests pass both. Raises nothing the repository or ``httpx`` does not.
     """
     report = SweepReport()
-    key = _skipped(api_key)
+    key = _resolve_key(api_key)
     if key is None:
         report.stopped = "no OPENROUTER_API_KEY"
         logger.info("Enrichment sweep skipped: no OPENROUTER_API_KEY.")
@@ -286,7 +299,7 @@ def sweep_sync(
                     response = client.get(
                         GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
                     )
-                except httpx.TransportError as exc:
+                except httpx.RequestError as exc:
                     error = exc
                 report.fetched += 1
                 write, stop = _decide(
@@ -313,7 +326,7 @@ async def sweep_async(
 ) -> SweepReport:
     """:func:`sweep_sync`, on an async client and an async repository."""
     report = SweepReport()
-    key = _skipped(api_key)
+    key = _resolve_key(api_key)
     if key is None:
         report.stopped = "no OPENROUTER_API_KEY"
         logger.info("Enrichment sweep skipped: no OPENROUTER_API_KEY.")
@@ -332,7 +345,7 @@ async def sweep_async(
                     response = await client.get(
                         GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
                     )
-                except httpx.TransportError as exc:
+                except httpx.RequestError as exc:
                     error = exc
                 report.fetched += 1
                 write, stop = _decide(

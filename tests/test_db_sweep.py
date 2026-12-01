@@ -255,12 +255,25 @@ def test_an_unreachable_endpoint_stamps_only_where_a_terminal_stamp_is_due(
     assert report.stopped == "the generation endpoint was not reached (ConnectError)"
 
 
-def test_a_timeout_is_unreachable_too(flavour):
-    endpoint = Endpoint({"gen-1": httpx.ReadTimeout("timed out")})
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ReadTimeout("timed out"), httpx.DecodingError("bad gzip"),
+     httpx.TooManyRedirects("loop")],
+    ids=["timeout", "decoding", "redirects"],
+)
+def test_any_request_failure_is_unreachable_and_never_escapes_the_pass(flavour, error):
+    """
+    Every ``httpx.RequestError``, not only ``TransportError``: a decoding
+    failure or a redirect loop is still no answer to read. Before review round 1
+    those two escaped the pass, its writes were lost, and the seam logged the
+    raise as *finishing the run* failing.
+    """
+    endpoint = Endpoint({"gen-1": error})
 
-    log, _ = run_sweep(flavour, [[(OLD_404, "gen-1", True)]], endpoint)
+    log, report = run_sweep(flavour, [[(OLD_404, "gen-1", True)]], endpoint)
 
     assert log.written == [[EnrichmentWrite(OLD_404, EnrichmentOutcome.UNREACHABLE)]]
+    assert report.stopped == f"the generation endpoint was not reached ({type(error).__name__})"
 
 
 def test_a_5xx_is_unreachable_for_its_row_and_the_pass_goes_on(flavour):
@@ -374,7 +387,7 @@ def test_an_empty_working_set_is_no_pass_at_all(flavour):
     assert report.passes == 0
     assert report.line() == (
         "Enrichment sweep: 0 fetched in 0 passes — 0 found, 0 absent, "
-        "0 unreachable, 0 deferred; 0 writes landed."
+        "0 unreachable, 0 deferred; 0 writes committed."
     )
 
 
@@ -432,7 +445,7 @@ def test_the_sweep_reports_one_line(flavour, caplog):
 
     assert caplog.messages == [
         "Enrichment sweep: 3 fetched in 1 pass — 1 found, 1 absent, 0 unreachable, "
-        "1 deferred; 3 writes landed."
+        "1 deferred; 3 writes committed."
     ]
 
 

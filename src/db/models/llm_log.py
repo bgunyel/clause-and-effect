@@ -520,7 +520,7 @@ class LlmAttempt(Base):
     # ours.
     request_seconds: Mapped[float] = mapped_column(Float, nullable=False)
 
-    # --- phase 2: the generation endpoint, 8-10 seconds later ---------------
+    # --- phase 2: the generation endpoint, seconds later (6.84-13.84 s) -----
     # `provider_responses[]` verbatim, one object per **upstream try** — not
     # the `'Parasail:429 -> Venice:200'` rendering the column was first
     # specified as, which is a string a reader would have to parse back (#18).

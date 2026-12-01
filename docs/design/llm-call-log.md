@@ -193,7 +193,7 @@ and from the 2026-08-25 probes named inline.
 | the call site (`await llm.ainvoke(...)`) | the value, the last generation's id and cost, its own wall clock | every retried attempt |
 | a LangChain callback handler | the same, plus the *outer* `.with_retry` attempts | every retry beneath it — **measured** |
 | the HTTP socket | **every** upstream request: id, cost, tokens, **and the served provider** | which logical call it belonged to |
-| `/api/v1/generation` | the routing chain, native finish reason, upstream latency | nothing, but only after **8–10 seconds** |
+| `/api/v1/generation` | the routing chain, native finish reason, upstream latency | nothing, but only after **7–14 seconds** (five observations) |
 
 ### The served provider does not reach the message, but it is on the wire
 
@@ -313,8 +313,9 @@ and at 13.84 s on 2026-12-01, polling every ~1.6 s (#436's build-time check,
 recorded on the ticket). Five observations, 6.84 s to 13.84 s, and nothing
 about the tail.
 
-OpenRouter writes the generation record asynchronously. For roughly nine seconds
-after a response arrives, **the data does not exist**. For scale: DeepSeek V4
+OpenRouter writes the generation record asynchronously. For seconds after a
+response arrives — 6.84 to 13.84 in the five observations — **the data does
+not exist**. For scale: DeepSeek V4
 Flash, the fastest panelist, answers a real A2 prompt in about 7 seconds.
 
 Since the socket now supplies the provider, the cost and the id directly, this
@@ -1789,7 +1790,7 @@ no-op. What each answer becomes:
 | 200, a record | `FOUND` | `FOUND` | goes on |
 | 404 | deferred | `ABSENT` | goes on |
 | 5xx | deferred | `UNREACHABLE` | goes on |
-| no answer — a transport failure or a timeout | deferred | `UNREACHABLE` | **ends** |
+| no answer — any `httpx.RequestError`: a transport failure, a timeout, a decoding failure, a redirect loop | deferred | `UNREACHABLE` | **ends** |
 | refused — any other status: 401, 403, 429 | deferred | deferred | **ends** |
 | a 200 that is not a record | deferred | deferred | goes on |
 
@@ -1813,7 +1814,12 @@ no-op. What each answer becomes:
   every later fetch would be refused alike, so the pass ends. *No answer* ends
   the pass because every later fetch would wait out the same timeout, at an
   entry point's exit. A *200 that is not a record* goes on, because the set is
-  oldest first and ending on it would end every pass on it.
+  oldest first and ending on it would end every pass on it. **The trade**: no
+  outcome describes an endpoint that answered with something other than a
+  record, so such a row never reaches a terminal state and is re-fetched once
+  a minute for as long as anything sweeps — trap 4's re-fetch, bounded by the
+  floor and by being one row, and logged as a warning on each fetch. None has
+  been seen.
 
 **One transaction per pass, all or nothing** — the one place the repositories
 leave `AUTOCOMMIT`. A pass that half-landed would leave rows stamped whose
@@ -2125,9 +2131,11 @@ because the *residual* risk is real: the attempt rows are only as complete as th
 socket patch's coverage, and any model client that does not go through `httpx`
 bypasses it entirely.
 
-**3. The generation endpoint's nine-second lag is not a constant.** It was
-measured three times on one model at one time of day. A sweep that assumes ten
-seconds is enough will silently leave rows unenriched under load. The sweep is
+**3. The generation endpoint's lag is not a constant.** It was measured
+three times on one model at one time of day at 8.0–9.7 s, and has since been
+observed at 6.84 s and 13.84 s — past the ten seconds a sweep might have
+assumed. A sweep that assumes a fixed wait is enough will silently leave rows
+unenriched under load. The sweep is
 therefore re-runnable and records its failures rather than assuming success.
 
 **4. `enriched_at` must be set even when enrichment finds nothing**, or every

@@ -36,10 +36,16 @@ DEFAULT_PASSES = 20
 
 
 def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
+    from src.db import sweep
+    from src.db.repos import SyncCallLog
+
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--passes", type=int, default=DEFAULT_PASSES,
-        help=f"passes of up to 100 rows each, one transaction per pass (default {DEFAULT_PASSES})",
+        help=(
+            f"passes of up to {sweep.PASS_LIMIT} rows each, one transaction per pass "
+            f"(default {DEFAULT_PASSES})"
+        ),
     )
     args = ap.parse_args(argv)
     if args.passes < 1:
@@ -47,9 +53,6 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
     if not connected:
         logger.info("Enrichment sweep: the call log is not connected; nothing was swept.")
         return 1
-
-    from src.db import sweep
-    from src.db.repos import SyncCallLog
 
     report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
     return 0 if report.stopped is None else 1
