@@ -25,10 +25,10 @@ timestamp instead of one per row.
 Output goes to **stdout** by default, not the `StreamHandler` default of stderr.
 For the callers that take the default the report *is* the product rather than a
 diagnostic sidecar, and it was on stdout when it was `print`; moving it would
-silently change what a redirect captures. Every entry point takes it, through
-the call-log seam (:mod:`src.call_log_run`, #433), which calls this on entry
-because logging is the only channel its exit report has; `migrations/env.py`
-calls it directly. Some entry points still `print` their report and log only
+silently change what a redirect captures. Every entry point but one takes it,
+through the call-log seam (:mod:`src.call_log_run`, #433), which calls this on
+entry because logging is the only channel its exit report has;
+`migrations/env.py` calls it directly. Some entry points still `print` their report and log only
 the seam's lines; they are not evidence either way about the default.
 
 **The default holds only while the logger carries the report.** `score_retrieval`

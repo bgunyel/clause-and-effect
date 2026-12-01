@@ -395,7 +395,7 @@ def test_a_failing_exit_step_is_logged_and_the_next_still_runs(
 
     assert events[-len(DISPOSE[flavour]):] == DISPOSE[flavour]
     assert [r.getMessage() for r in seam_records(caplog)] == [
-        "Call log: the report failed at exit (RuntimeError: report defect).",
+        "Call log: the exit report failed (RuntimeError: report defect).",
     ]
 
 
@@ -522,3 +522,77 @@ def test_importing_the_seam_loads_nothing_heavy():
     )
 
     assert result.stdout.strip() == ""
+
+
+# --------------------------------------------------------------------------
+# Review round 1: the literal no-DB_URL case, and failures around the body
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
+    monkeypatch, events, caplog, flavour
+):
+    """
+    The fresh-clone case itself, not the suite's stand-in for it: the
+    structural pytest guard is lowered and ``DB_URL`` is empty, so the gate
+    the seam asks is answering from the URL alone.
+    """
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "  ")),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        verdict = run_seam(flavour)
+
+    assert verdict is False
+    assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+    assert httpx.Client.send is ORIGINAL_SYNC_SEND
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
+    ]
+    assert events == ["setup_logging"]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """``finish_run`` and the sweep are on the normal path; a defect there is logged, and the report and dispose still run."""
+    def broken(*args, **kwargs):
+        raise RuntimeError("finish defect")
+
+    monkeypatch.setattr(seam, "_finish_fields", broken)
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+
+    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert [r.getMessage() for r in seam_records(caplog)] == [
+        "Call log: finishing the run failed (RuntimeError: finish defect).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_seam_whose_entry_raises_does_not_act_on_the_last_run(
+    enabled, events, monkeypatch, flavour
+):
+    """
+    After an enabled lifecycle, a second one whose gate raises must not report
+    and dispose on the first one's state: the gate is lowered before it is asked.
+    """
+    run_seam(flavour)
+    events.clear()
+
+    def broken_gate():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "is_enabled", broken_gate)
+
+    with pytest.raises(RuntimeError):
+        run_seam(flavour)
+
+    assert events == ["setup_logging"]
+    assert not seam.entered()

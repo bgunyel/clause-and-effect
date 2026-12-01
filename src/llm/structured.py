@@ -54,9 +54,14 @@ def _warn_outside_the_seam() -> None:
     no entry-point seam open (#12, #433).
 
     **Here, and not in** :func:`~src.llm.call.llm_call`: four probe call sites
-    reach this function without reaching the wrapper, so it is the deepest point
-    this repository owns that every bypasser passes through (``get_llm`` is
-    ``ai_common``'s). It asks :func:`src.call_log_run.entered` — the seam's own
+    reach this function without reaching the wrapper, and ``get_llm`` beneath it
+    is ``ai_common``'s and not ours to edit. **It is not total.** Four sites call
+    ``get_llm`` directly and reach neither this nor the wrapper —
+    ``generator.py`` (the whole sync product path), ``src/main_dev.py``,
+    ``src/scripts/gdpr_test_data_generation.py`` and
+    ``scripts/probe_three_shape_pool.py`` — so a process that drives only those
+    is never warned. #12 recorded that blind spot; for entry points the static
+    net closes it, and for anything else nothing does. It asks :func:`src.call_log_run.entered` — the seam's own
     flag, not the installer's, because a hand-rolled install would satisfy
     ``installed()`` while skipping the run's finish and its report.
 
@@ -64,7 +69,7 @@ def _warn_outside_the_seam() -> None:
     The static net beside it, ``tests/test_call_log_run_adoption.py``, catches
     the omission before a probe spends money; this one catches what a static
     check cannot — a notebook, an interactive session, an entry point outside
-    ``src/`` and ``scripts/``.
+    ``src/`` and ``scripts/`` — as long as it builds its model here.
 
     **The order of the three checks is the cost order.** The flag and
     :func:`entered` are free; ``is_enabled()`` imports :mod:`src.db.engine`

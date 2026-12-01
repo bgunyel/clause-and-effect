@@ -33,7 +33,9 @@ seam through an edit unless something checks.
 
 **What this cannot prove**: that the seam wraps the part of ``main()`` that
 calls models, only that the file enters it. The runtime net is
-``build_structured_llm``'s warning (``src/llm/structured.py``). This one is
+``build_structured_llm``'s warning (``src/llm/structured.py``), which a direct
+``get_llm`` caller never reaches — so for ``main_dev.py`` and the product path,
+this test is the only net there is. This one is
 worth having beside it because a probe run spends money, and commit time is
 before the spend.
 """

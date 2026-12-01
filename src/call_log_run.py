@@ -143,14 +143,23 @@ def _enter() -> bool:
 
 
 def _open_run() -> bool:
-    """Make the run fresh and say whether the log is enabled. Outermost only."""
+    """
+    Make the run fresh and say whether the log is enabled. Outermost only.
+
+    The previous lifecycle's verdict and gate are lowered *first*, so that if
+    anything below raises, the ``finally`` that follows acts on this run's
+    state — nothing — and not on the last run's.
+    """
+    global _VERDICT, _ENABLED
+    _VERDICT = _ENABLED = False
     from src.db import engine as engine_module
     from src.db.capture.context import reset_run
     from src.db.repos.ledger import reset_ledger
 
     reset_run()
     reset_ledger()
-    return engine_module.is_enabled()
+    _ENABLED = engine_module.is_enabled()
+    return _ENABLED
 
 
 def _install(enabled: bool) -> None:
@@ -163,11 +172,7 @@ def _install(enabled: bool) -> None:
 
         socket_patch.install()
     except Exception as exc:  # noqa: BLE001 — the log never raises into a run
-        logger.warning(
-            "Call log: the socket patch could not be installed (%s: %s); "
-            "no attempt rows will be written in this run.",
-            type(exc).__name__, exc,
-        )
+        _failed("installing the socket patch", exc)
 
 
 def _report() -> None:
@@ -179,11 +184,10 @@ def _report() -> None:
 
 
 def _failed(what: str, exc: Exception) -> None:
+    """A step of the seam failed: say so, redacted, and let the run go on."""
     from src.db.engine import redact
 
-    logger.warning(
-        "Call log: %s failed at exit (%s: %s).", what, type(exc).__name__, redact(exc)
-    )
+    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, redact(exc))
 
 
 def _finish_fields() -> dict | None:
@@ -198,6 +202,24 @@ def _finish_fields() -> dict | None:
         "seam_matched": RUN.seam_matched,
         "seam_unmatched": RUN.seam_unmatched,
     }
+
+
+def _report_and_dispose_sync() -> None:
+    """
+    The ``finally`` steps both seams share: the report, then the sync engine.
+    Each is guarded alone, so a failing report costs the report and not the
+    dispose after it.
+    """
+    from src.db import engine as engine_module
+
+    for what, step in (
+        ("the exit report", _report),
+        ("disposing the sync engine", engine_module.dispose_sync),
+    ):
+        try:
+            step()
+        except Exception as exc:  # noqa: BLE001 — the log never raises into a run
+            _failed(what, exc)
 
 
 async def _sweep_async() -> None:
@@ -218,36 +240,35 @@ async def call_log_run() -> AsyncIterator[bool]:
     run unlogged cares about: no rows. It is not "unreachable"; the install is
     gated on ``is_enabled()`` and a ``False`` here does not mean no patch.
     """
-    global _DEPTH, _VERDICT, _ENABLED
+    global _DEPTH, _VERDICT
     outermost = _enter()
     try:
         if outermost:
             from src.db import engine as engine_module
 
-            _ENABLED = _open_run()
+            enabled = _open_run()
             _VERDICT = await engine_module.warm_up_async()
-            _install(_ENABLED)
+            _install(enabled)
         yield _VERDICT
         if outermost and _ENABLED:
-            fields = _finish_fields()
-            if fields is not None:
-                from src.db.repos import AsyncCallLog
+            # Only a normal exit reaches here; an exception in the body was
+            # raised at the `yield`. Guarded, so a defect in finishing never
+            # turns a run that succeeded into one that raised.
+            try:
+                fields = _finish_fields()
+                if fields is not None:
+                    from src.db.repos import AsyncCallLog
 
-                await AsyncCallLog().finish_run(**fields)
-            await _sweep_async()
+                    await AsyncCallLog().finish_run(**fields)
+                await _sweep_async()
+            except Exception as exc:  # noqa: BLE001
+                _failed("finishing the run", exc)
     finally:
         try:
             if outermost and _ENABLED:
                 from src.db import engine as engine_module
 
-                for what, step in (
-                    ("the report", _report),
-                    ("disposing the sync engine", engine_module.dispose_sync),
-                ):
-                    try:
-                        step()
-                    except Exception as exc:  # noqa: BLE001
-                        _failed(what, exc)
+                _report_and_dispose_sync()
                 try:
                     await engine_module.dispose_async()
                 except Exception as exc:  # noqa: BLE001
@@ -259,35 +280,30 @@ async def call_log_run() -> AsyncIterator[bool]:
 @contextmanager
 def call_log_run_sync() -> Iterator[bool]:
     """The seam for a synchronous entry point. See :func:`call_log_run`."""
-    global _DEPTH, _VERDICT, _ENABLED
+    global _DEPTH, _VERDICT
     outermost = _enter()
     try:
         if outermost:
             from src.db import engine as engine_module
 
-            _ENABLED = _open_run()
+            enabled = _open_run()
             _VERDICT = engine_module.warm_up_sync()
-            _install(_ENABLED)
+            _install(enabled)
         yield _VERDICT
         if outermost and _ENABLED:
-            fields = _finish_fields()
-            if fields is not None:
-                from src.db.repos import SyncCallLog
+            # See `call_log_run`: a normal exit only, and guarded.
+            try:
+                fields = _finish_fields()
+                if fields is not None:
+                    from src.db.repos import SyncCallLog
 
-                SyncCallLog().finish_run(**fields)
-            _sweep_sync()
+                    SyncCallLog().finish_run(**fields)
+                _sweep_sync()
+            except Exception as exc:  # noqa: BLE001
+                _failed("finishing the run", exc)
     finally:
         try:
             if outermost and _ENABLED:
-                from src.db import engine as engine_module
-
-                for what, step in (
-                    ("the report", _report),
-                    ("disposing the sync engine", engine_module.dispose_sync),
-                ):
-                    try:
-                        step()
-                    except Exception as exc:  # noqa: BLE001
-                        _failed(what, exc)
+                _report_and_dispose_sync()
         finally:
             _DEPTH -= 1
