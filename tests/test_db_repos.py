@@ -1134,16 +1134,20 @@ def test_a_failed_write_never_moves_the_read_counts():
 
 
 def test_a_failed_read_says_read_once_per_kind(caplog):
+    """The first as a warning; the rest at debug, and they say *read* too."""
     ledger = WriteLedger()
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
         for _ in range(3):
             ledger.record_read_failed(
                 OSError("refused"), what="identity floor", where="host:5432/db"
             )
 
-    assert caplog.messages == [
-        "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
-        "Further failures of this kind are counted, not logged."
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
+         "Further failures of this kind are counted, not logged."),
+        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
+        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
     ]
 
 
@@ -1154,8 +1158,12 @@ def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(capl
         ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
         ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
 
-    assert caplog.text.count("Call log write failed") == 1
-    assert caplog.text.count("Call log read failed") == 1
+    assert caplog.messages == [
+        "Call log write failed (call) at host:5432/db — OSError: refused. "
+        "Further failures of this kind are counted, not logged.",
+        "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
+        "Further failures of this kind are counted, not logged.",
+    ]
 
 
 def test_the_report_of_reads_only_says_no_write_was_attempted():
@@ -1222,15 +1230,28 @@ def test_resetting_the_ledger_zeroes_the_reads_in_the_same_object():
 
 
 def test_a_snapshot_and_since_carry_the_reads():
+    """
+    Every count is non-zero before the snapshot, so ``since`` gives these
+    literals only by subtracting (#478's review round 1, F1): a failure of the
+    run's own must not reach the exit sweep's line. ``OSError`` grows from one
+    to two, so its count is a difference and not the total; ``TimeoutError``
+    does not grow, so it is left out rather than said as ``0×``. A write failed
+    before the snapshot too, so the write side is zero only by subtracting.
+    """
+    LEDGER.record_failed(OSError("x"), what="t", where="t")
     LEDGER.record_read()
+    LEDGER.record_read_failed(OSError("x"), what="t", where="t")
+    LEDGER.record_read_failed(TimeoutError("x"), what="t", where="t")
     before = LEDGER.snapshot()
     LEDGER.record_read()
     LEDGER.record_read_failed(OSError("x"), what="t", where="t")
 
-    assert (before.reads_attempted, before.reads_ran, before.reads_failed) == (1, 1, 0)
+    assert (before.reads_attempted, before.reads_ran, before.reads_failed) == (3, 1, 2)
+    assert before.read_failures == {"OSError": 1, "TimeoutError": 1}
     after = LEDGER.since(before)
     assert (after.reads_attempted, after.reads_ran, after.reads_failed) == (2, 1, 1)
     assert after.read_failures == {"OSError": 1}
+    assert (after.attempted, after.written, after.failed, after.failures) == (0, 0, 0, {})
     assert after.report("Call log, the exit sweep") == (
         "Call log, the exit sweep: no writes were attempted; 1 of 2 reads ran; "
         "1 failed (1× OSError)."
@@ -1247,14 +1268,23 @@ def test_the_working_set_reads_book_as_reads_when_they_run(enabled_log, recorded
 
 def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeypatch, caplog):
     unreachable(monkeypatch)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
         assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
         assert resolve(enabled_log.newest_pending("openrouter")) is None
 
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
-    assert "Call log read failed (pending enrichment)" in caplog.text
-    assert "Call log write failed" not in caplog.text
+    # Said in full (#478's review round 1, F2's sweep). The second read's
+    # OSError is the first's kind, so it is a debug line, and only at debug
+    # does its name show: pinned at WARNING alone, either read could be called
+    # the other and nothing would go red.
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (pending enrichment) at "
+         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
+         "Further failures of this kind are counted, not logged."),
+        (logging.DEBUG, "Call log read failed (newest pending): OSError"),
+    ]
 
 
 @pytest.mark.parametrize("flavour", [SyncCallLog, AsyncCallLog], ids=["sync", "async"])

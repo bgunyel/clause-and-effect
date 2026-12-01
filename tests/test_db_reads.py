@@ -948,6 +948,18 @@ READ_METHODS = [
     ("identity_floor", {}),
 ]
 
+# Each read's name in its failure warning, written out (#478's review round 1,
+# F2): a read that passed another read's name, or none, would say so here.
+READ_LABELS = {
+    "attempts_per_call": "attempts per call",
+    "bypass_by_entry_point": "bypass count",
+    "true_cost_per_run": "true cost per run",
+    "joint_refusal": "joint refusal",
+    "provider_variance": "provider variance",
+    "generation_id_agreement": "generation-id agreement",
+    "identity_floor": "identity floor",
+}
+
 
 @pytest.fixture(autouse=True)
 def _clean_ledger():
@@ -1061,7 +1073,11 @@ def test_a_failed_read_is_none_and_counted_never_raised_or_empty(
 
     with caplog.at_level(logging.WARNING):
         assert resolve(getattr(flavour(), method)(**kwargs)) is None
-    assert [r.getMessage().split(" (")[0] for r in caplog.records] == ["Call log read failed"]
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Call log read failed ({READ_LABELS[method]}) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
+        "Further failures of this kind are counted, not logged."
+    ]
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 

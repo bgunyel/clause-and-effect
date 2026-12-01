@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -1483,15 +1484,29 @@ def test_no_read_reaches_a_database_under_pytest(flavour, method, kwargs):
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
+# Each read's name in its failure warning, written out (#478's review round 1,
+# F2's sweep): until then no test here read the warning at all.
+LABELS = {
+    "pin_read": "pin read",
+    "positive_control": "positive control",
+    "failure_rate_against_difficulty": "failure rate against difficulty",
+}
+
+
 @pytest.mark.parametrize("method, kwargs", METHODS, ids=[m for m, _ in METHODS])
-def test_a_failed_read_is_none_and_counted(flavour, enabled, monkeypatch, method, kwargs):
+def test_a_failed_read_is_none_and_counted(flavour, enabled, monkeypatch, caplog, method, kwargs):
     def explode():
         raise OSError("connection refused")
 
     monkeypatch.setattr(engine_module, "get_sync_engine", explode)
     monkeypatch.setattr(engine_module, "get_async_engine", explode)
 
-    assert resolve(getattr(flavour(), method)(**kwargs())) is None
+    with caplog.at_level(logging.WARNING):
+        assert resolve(getattr(flavour(), method)(**kwargs())) is None
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Call log read failed ({LABELS[method]}) at db.invalid:5432/postgres — "
+        "OSError: connection refused. Further failures of this kind are counted, not logged."
+    ]
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 
