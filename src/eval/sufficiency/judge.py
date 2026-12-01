@@ -30,7 +30,7 @@ from src.eval.sufficiency.llm import StageResponse
 from src.llm.call import sum_costs
 from src.eval.sufficiency.models import Adjudication, BlindAnswer, Decomposition
 from src.eval.sufficiency.stage_a import decompose
-from src.db.capture.context import deadline_in_force, with_case
+from src.db.capture.context import with_case, without_deadline
 from src.eval.sufficiency.stage_b import answer_blind, span_is_verbatim
 from src.eval.sufficiency.stage_c import adjudicate
 from src.llm_config import get_llm_config
@@ -160,8 +160,7 @@ async def _run() -> None:
     and saying so is what lets an *undeclared* row mean *forgotten* (#435).
     """
     async with call_log_run():
-        with deadline_in_force(None):
-            await main()
+        await without_deadline(main())
 
 
 if __name__ == "__main__":

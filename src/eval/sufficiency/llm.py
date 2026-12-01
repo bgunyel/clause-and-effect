@@ -135,13 +135,13 @@ async def stage_call(
     exists so the five stage call sites stay one line each and so a stage that
     fails says which stage it was.
 
-    **It is also where a forgotten** ``with_case`` **or**
-    ``deadline_in_force`` **is noticed** (#21, #435). Every judge stage reaches
+    **It is also where a forgotten** ``with_case`` **or deadline declaration
+    is noticed** (#21, #435). Every judge stage reaches
     the log through here and nothing on the product path does, so
     ``current_case() is None`` needs no ``stage`` test, no list and no sentinel
     to mean exactly *a case was judged without being named* — and, because
-    every judged entry point declares its outer deadline at its root (``None``
-    when it imposes none), an undeclared deadline here means exactly *a
+    every judged entry point runs ``main()`` under ``without_deadline`` at its
+    root, and every bound is imposed through ``with_deadline``, an undeclared deadline here means exactly *a
     declaration was forgotten*. Every judge call is counted in
     :data:`~src.db.capture.context.UNATTRIBUTED` and
     :data:`~src.db.capture.context.UNDECLARED_DEADLINES`, each forgotten one
@@ -161,8 +161,8 @@ async def stage_call(
     if UNDECLARED_DEADLINES.observe(stage, forgotten=not current_deadline().declared):
         logger.warning(
             "stage %s: a judge call was made under no declared outer deadline; "
-            "enter deadline_in_force(None) at the entry point, or impose the "
-            "deadline with with_deadline(seconds, ...). "
+            "run main() under without_deadline(...) at the entry point, or impose "
+            "the deadline with with_deadline(seconds, ...). "
             "Further undeclared %s calls are counted, not logged.",
             stage, stage,
         )

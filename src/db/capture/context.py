@@ -16,8 +16,9 @@ Three scopes, each with a different lifetime and a different owner:
 - **The outer deadline** is declared by whoever imposes it, with
   :func:`deadline_in_force`, because the wrapper cannot see a ``wait_for``
   above it (#385, #435): a bound by :func:`with_deadline`, which imposes it
-  in the same act, and ``None`` by every judged entry point at its root, so
-  that *undeclared* means only *forgotten*;
+  in the same act, and *no deadline* by :func:`without_deadline`, which every
+  judged entry point runs ``main()`` under at its root, so that *undeclared*
+  means only *forgotten*;
   :data:`UNDECLARED_DEADLINES` counts the judge calls made without one.
 - **The call** is set by the wrapper for the duration of one model call, and
   **read by the socket patch**, which otherwise sees an HTTP request with no
@@ -238,10 +239,17 @@ def with_case(case_id: str, coro: Coroutine[object, object, _T]) -> Coroutine[ob
             scheduled, before this set the case, so its calls would write a
             null ``case_id`` under a wrap that reads as attributing them
             (#458).
+
+    **What the check cannot see** (#459). A coroutine object already handed to
+    ``asyncio.create_task`` is still a coroutine, and still ``CORO_CREATED``
+    until the loop first steps it; nothing on it records that a Task holds
+    it. It is accepted, its Task's calls write a null ``case_id`` — which
+    :data:`UNATTRIBUTED` counts — and awaiting this wrap later raises
+    ``RuntimeError``, since the coroutine is then already running.
     """
     if not inspect.iscoroutine(coro):
         raise TypeError(
-            f"with_case({case_id!r}, ...) needs an unscheduled coroutine, got "
+            f"with_case({case_id!r}, ...) needs a coroutine, got "
             f"{type(coro).__name__}: a Task copied its context when it was "
             f"created, so the case set here would not reach it."
         )
@@ -412,20 +420,16 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
     this at all leaves the calls *undeclared*, which is the absence of one.
     The two are different rows (:class:`Deadline`).
 
-    **In scope, this declares only** ``None``, **and only at a root** (#435
-    review rounds 1 and 2). Every judged entry point declares ``None`` once,
-    in ``_run`` beside ``call_log_run`` — a true statement, not an added
-    deadline — so that *undeclared* means only *forgotten*, which
-    :data:`UNDECLARED_DEADLINES` counts and the pin read refuses. ``None`` is
-    never declared below the root, where it would overwrite the bound of a
-    caller that imposes one. A bound is declared by :func:`with_deadline`,
-    which imposes it in the same act. Declaring one here, as a block around a
-    separate ``wait_for``, made the two meet only lexically, and a contextvar is
-    read where a coroutine *runs*: a ``wait_for`` built inside the block and
-    awaited after it ran under the root's ``None``, recording a call a 120 s
-    deadline cut short as *declared unbounded*. ``tests/test_case_attribution.py``
-    holds both rules. A bound is still accepted here, because
-    :func:`with_deadline` is built on it.
+    **Named nowhere in scope** (``src/eval/``, ``scripts/``). It is the
+    building block of :func:`with_deadline` and :func:`without_deadline`,
+    which declare inside the coroutine they return, and that is the only form
+    a declaration takes there (#435 review rounds 1–3, ADR 0007). A ``with``
+    block declares for the code *written* inside it, and a contextvar is read
+    where a coroutine *runs*. A coroutine built in the block and run after
+    it — assigned, returned, appended to a list — ran under whatever was
+    outside, and three spellings of that were each measured green against a
+    static check of the block. ``tests/test_case_attribution.py`` refuses the
+    name in scope.
 
     **The declared bound, not the remaining budget.** A call made late under a
     90 s declaration records 90. What was left when it started is not what
@@ -473,29 +477,31 @@ def with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> Corout
     Raises:
         ValueError: when ``seconds`` is not a positive finite real number —
             ``None`` included, since this imposes a deadline and *no deadline*
-            is declared at the root with ``deadline_in_force(None)``.
-        TypeError: when ``coro`` is not an unscheduled coroutine. A Task
-            copied its context when it was created, outside this declaration.
+            is declared at the root with :func:`without_deadline`.
+        TypeError: when ``coro`` is not a coroutine. A Task copied its context
+            when it was created, outside this declaration. What
+            :func:`with_case` says it cannot see, this cannot see either.
 
-        On either, a coroutine passed in is closed, so it is not reported as
-        never awaited.
+        On either, ``coro`` is closed, and so is every unstarted coroutine it
+        holds as an argument, transitively (:func:`_close_unstarted`): a
+        refused ``with_deadline(0, with_case("c", stage(...)))`` would
+        otherwise report the stage's coroutine as never awaited (#459).
     """
     try:
         if seconds is None:
             raise ValueError(
                 "with_deadline(None, ...): this imposes a deadline; declare no "
-                "deadline at the root with deadline_in_force(None)."
+                "deadline at the root with without_deadline(...)."
             )
         bound = _bound(seconds, "with_deadline")
         if not inspect.iscoroutine(coro):
             raise TypeError(
-                f"with_deadline({seconds!r}, ...) needs an unscheduled coroutine, "
+                f"with_deadline({seconds!r}, ...) needs a coroutine, "
                 f"got {type(coro).__name__}: a Task copied its context when it "
                 f"was created, outside this declaration."
             )
     except (ValueError, TypeError):
-        if inspect.iscoroutine(coro):
-            coro.close()
+        _close_unstarted(coro)
         raise
     return _with_deadline(bound, coro)
 
@@ -503,6 +509,62 @@ def with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> Corout
 async def _with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> _T:
     with deadline_in_force(seconds):
         return await asyncio.wait_for(coro, seconds)
+
+
+def without_deadline(coro: Coroutine[object, object, _T]) -> Coroutine[object, object, _T]:
+    """
+    ``coro``, declared to run under no outer deadline.
+
+    **The root's declaration** (#435 review round 3). Every judged entry point
+    awaits ``without_deadline(main())`` inside ``call_log_run``: none of them
+    imposes a deadline above ``main()``, and saying so is what lets an
+    *undeclared* row mean *forgotten*. Bounds below it come from
+    :func:`with_deadline`, which overrides this for the calls inside it.
+
+    **A coroutine wrapper, as** :func:`with_deadline` **is, and for the same
+    reason.** The declaration is made inside the coroutine this returns, so it
+    holds wherever that coroutine runs. The root used to be a ``with
+    deadline_in_force(None)`` block, and a ``main()`` built in it and run after
+    it — ``pending = main()``, ``return main()``, ``coros.append(main())`` —
+    ran undeclared under a static check that had read the block.
+
+    **Only at a root.** In a function that some caller runs under
+    :func:`with_deadline`, it would overwrite that caller's bound; the static
+    test refuses it anywhere a function in the tree calls from.
+
+    Raises:
+        TypeError: at the call, when ``coro`` is not a coroutine. A Task copied
+            its context when it was created, outside this declaration.
+    """
+    if not inspect.iscoroutine(coro):
+        _close_unstarted(coro)
+        raise TypeError(
+            f"without_deadline(...) needs a coroutine, got {type(coro).__name__}: "
+            f"a Task copied its context when it was created, outside this declaration."
+        )
+    return _without_deadline(coro)
+
+
+async def _without_deadline(coro: Coroutine[object, object, _T]) -> _T:
+    with deadline_in_force(None):
+        return await coro
+
+
+def _close_unstarted(coro: object) -> None:
+    """
+    Close a refused coroutine, and every unstarted coroutine it holds.
+
+    A coroutine that has not started keeps its arguments in its frame's
+    locals, so a wrapper's coroutine (``_with_case``'s, a stage's) can be
+    found there and closed with it. Only ``CORO_CREATED`` ones: a coroutine
+    that has started belongs to whoever is running it.
+    """
+    if not inspect.iscoroutine(coro) or inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
+        return
+    held = [v for v in coro.cr_frame.f_locals.values() if inspect.iscoroutine(v)]
+    coro.close()
+    for inner in held:
+        _close_unstarted(inner)
 
 
 @contextmanager

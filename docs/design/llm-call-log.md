@@ -6,7 +6,7 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared `None` at the root of all 11 judged entry points, and a bound imposed and declared in one act by `with_deadline` at each of the 5 outer deadlines in scope, held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); no seamed run has yet been observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and two revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 26 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); no seamed run has yet been observed live (*Known gaps*) |
 > | **Applied** | both revisions, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 > | **Not built** | the enrichment sweep (#436), whose hook in the seam is a no-op — so no attempt row is ever enriched |
 >
@@ -415,11 +415,13 @@ how many of how many judge calls named no case, or that every one did, or
 that no judge call was made, so that a product run does not read as checked.
 The outer deadline has the same backstop beside it, `UNDECLARED_DEADLINES`
 (*The deadline in force on `llm_call`*). `with_case` is a plain function that
-returns a coroutine, and it refuses anything that is not an unscheduled
-coroutine with `TypeError` *at the call*. A Task copied its context when it
-was created, so a case set afterwards would not reach it. A refusal raised
-only on await would become a list element under `gather(...,
-return_exceptions=True)` while the Task ran on (#435 review round 2). It is not a
+returns a coroutine, and it refuses anything that is not a coroutine with
+`TypeError` *at the call*: a Task copied its context when it was created, so a
+case set afterwards would not reach it, and a refusal raised only on await
+would become a list element under `gather(..., return_exceptions=True)` while
+the Task ran on. A coroutine already handed to `create_task` is still a
+coroutine and cannot be told apart; its Task's rows read a null `case_id`,
+which the register counts. It is not a
 widened `WriteLedger`: the ledger says whether the rows landed, this says
 whether they say what they claim. Keying on stage collapses sites — seven in
 scope call `tag_claims` — which is accepted, because the static test names the site.
@@ -966,60 +968,64 @@ refused the same way, so `True` is not recorded as a one-second bound; so is
 an `int` past the float range, which `float()` refuses with `OverflowError`
 rather than a value the check could read.
 
-**Where each declaration is entered (#435 review rounds 1 and 2).** Review
-found that with only the two `wait_for` probes declaring, every other judged
-run — `judge.py` and the eight case-iterating probes that impose no deadline —
-wrote *undeclared*, which `reads.attempts_per_call` counts as
-`n_undeclared_deadline` and the pin read's `deadline_uniform` refuses: no such
-run was admissible to a pin read, and *undeclared* could not mean *forgotten*,
-so nothing could report a forgotten declaration. So:
+**Where each declaration is entered.** Every declaration in `src/eval/` and
+`scripts/` is made by one of two coroutine wrappers in
+`src/db/capture/context.py`, built on `deadline_in_force`, which is named
+nowhere there. Each wrapper declares inside the coroutine it returns, so the
+declaration holds wherever that coroutine runs, however it was built and
+passed around. A `with` block declares only for code written inside it, while
+a contextvar is read where a coroutine runs. Why the blocks went, and the three
+spellings measured green against them, is ADR 0007.
 
-- **`None` at the root.** All eleven judged entry points enter
-  `deadline_in_force(None)` in `_run`, inside `call_log_run`, around `main()`.
-  That is a true statement — none of them imposes a deadline above `main()` —
-  and not an added deadline.
-- **A bound through `with_deadline`, which imposes and declares it at once.**
-  `with_deadline(seconds, coro)` returns a coroutine that enters
-  `deadline_in_force(seconds)` and awaits `asyncio.wait_for(coro, seconds)`
-  inside it. `probe_a2_panel.run_cell` and `probe_reasoning_channel.run_cell`
-  impose `CALL_TIMEOUT_SECONDS` through it, which overrides the root's `None`
-  for the calls inside. So do the three wire probes — `probe_three_shape_pool`,
-  `probe_header_ab` and `probe_wire_params` — although theirs wraps a bare
-  `ainvoke` that writes no call row: the declaration is true and costs
-  nothing, and the rule that holds it then needs no reachability question.
-  Round 1 had these sites write a `with deadline_in_force(X)` block around a
-  separate `wait_for(..., X)`, and checked that the two were written together.
-  A contextvar is read where a coroutine *runs*, though, so a `wait_for` built
-  inside the block and awaited after it ran under the root's `None` and wrote
-  a call that a 120 s deadline cut short as *declared unbounded*. Round 2
-  measured that shape green. With one primitive the bound is declared inside
-  the coroutine that imposes it, wherever that coroutine is awaited. Like
-  `with_case`, `with_deadline` is a plain function that refuses a bad bound
-  (`ValueError`, `None` included) or a Task (`TypeError`) at the call.
-- **Never `None` below the root.** A `None` declared per site, in a reusable
-  function such as `judge.probe_case`, would overwrite the bound of any caller
-  that ran it under `with_deadline` — which is why the root, and not each
-  site, is where it goes.
+- **`without_deadline(coro)` at the root.** All eleven judged entry points
+  await `without_deadline(main())` inside `call_log_run`. That is a true
+  statement — none of them imposes a deadline above `main()` — and not an
+  added deadline, and it is what lets an *undeclared* row mean *forgotten*.
+  Without it, every judged run but the two that impose a deadline wrote
+  *undeclared*. `reads.attempts_per_call` counts those rows as
+  `n_undeclared_deadline` and the pin read's `deadline_uniform` refuses them.
+- **`with_deadline(seconds, coro)` for a bound.** It returns a coroutine that
+  enters `deadline_in_force(seconds)` and awaits `asyncio.wait_for(coro,
+  seconds)` inside it, so the bound is imposed and declared in one act and
+  overrides the root's *none* for the calls inside.
+  `probe_a2_panel.run_cell` and `probe_reasoning_channel.run_cell` impose
+  `CALL_TIMEOUT_SECONDS` through it. So do the three wire probes —
+  `probe_three_shape_pool`, `probe_header_ab` and `probe_wire_params` —
+  although theirs wraps a bare `ainvoke` that writes no call row: the
+  declaration is true and costs nothing, and the rule that holds it then needs
+  no reachability question.
+- **Never `without_deadline` below the root.** In a reusable function such as
+  `judge.probe_case`, it would overwrite the bound of any caller that ran it
+  under `with_deadline`.
+
+All three wrappers — these two and `with_case` — are plain functions that
+refuse at the call. `with_deadline` refuses a bound that is not a positive
+finite real number (`None` included), and all three refuse anything that is
+not a coroutine. On a refusal, the coroutine passed in is closed, and so is
+every unstarted coroutine it holds as an argument, so nothing is reported as
+never awaited.
 
 `tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
 net:
 
-- **Clause 4.** No outer-deadline primitive is named in scope, and
-  `deadline_in_force` declares no bound there. Primitives are matched by the
-  object a name resolves to, so every module path counts:
+- **Clause 4.** No outer-deadline primitive is named in scope, and neither
+  is `deadline_in_force`. Primitives are matched by the object a name
+  resolves to, so every module path and every alias counts:
   - `asyncio.wait_for`, `timeout`, `timeout_at` and `Timeout`;
   - anyio's `fail_after`, `move_on_after`, `fail_at` and `move_on_at`;
   - `asyncio.wait`, `asyncio.as_completed` and anyio's `CancelScope`, when
     given a timeout or a deadline.
 
-  A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has no
-  name to match and is left to the runtime register.
-- **Clause 5.** Every path from a root to a stage site crosses a declaration.
-  That means the coroutine argument of `with_deadline`, or a `with
-  deadline_in_force(None)` block whose contents run there rather than being
-  bound to a name, returned or yielded out of it.
-- **Clause 6.** `None` is declared only in a function that nothing in the
-  tree calls.
+  `getattr` on `asyncio` or `anyio` is refused, since its attribute cannot be
+  read. A deadline built by hand, such as `loop.call_later(t, task.cancel)`,
+  has no name to match and is left to the runtime register.
+- **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
+  use counts as declared when its call reaches a wrapper's coroutine argument
+  through nothing but calls that only create a coroutine: a module-level
+  `async def`, `with_case`, or the wrappers. Anything else on the way may run
+  code at once, outside the declaration.
+- **Clause 6.** `without_deadline` appears only in a function that nothing in
+  the tree calls.
 
 At run time `stage_call` counts every judge call in `UNDECLARED_DEADLINES`,
 and each undeclared one by stage. It logs the first undeclared call of each

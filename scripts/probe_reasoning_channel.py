@@ -79,7 +79,7 @@ from src.eval.dataset import load_tier1
 from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
-from src.db.capture.context import deadline_in_force, with_case, with_deadline
+from src.db.capture.context import with_case, with_deadline, without_deadline
 from src.llm_config import FUNCTION_CALLING, JSON_SCHEMA, get_llm_config
 from src.call_log_run import call_log_run
 
@@ -392,8 +392,7 @@ async def _run() -> None:
     and saying so is what lets an *undeclared* row mean *forgotten* (#435).
     """
     async with call_log_run():
-        with deadline_in_force(None):
-            await main()
+        await without_deadline(main())
 
 
 if __name__ == "__main__":
