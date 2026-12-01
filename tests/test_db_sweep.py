@@ -206,9 +206,9 @@ def test_a_found_record_is_stamped_found_with_its_chain_latency_and_whole_body(f
 
 def test_a_young_404_writes_no_stamp_only_the_look(flavour):
     """
-    The record is not readable immediately — first 200 at 6.84 s on
-    2026-09-05 and at 13.84 s on 2026-12-01 — so a 404 inside the give-up
-    bound is a deferral, never a stamp (#23).
+    The record is not readable immediately — five observations, 6.84 s to
+    13.84 s — so a 404 inside the give-up bound is a deferral, never a stamp
+    (#23).
     """
     endpoint = Endpoint({"gen-young": (404, {"error": {"code": 404}})})
 
@@ -364,6 +364,18 @@ def test_a_full_pass_is_followed_by_another_up_to_the_cap(flavour):
 
     assert len(log.written) == 2
     assert report.fetched == 200
+
+
+def test_an_empty_working_set_is_no_pass_at_all(flavour):
+    """Nothing to fetch is not a pass: no write is attempted and none counted."""
+    log, report = run_sweep(flavour, [], Endpoint({}), passes=3)
+
+    assert log.written == []
+    assert report.passes == 0
+    assert report.line() == (
+        "Enrichment sweep: 0 fetched in 0 passes — 0 found, 0 absent, "
+        "0 unreachable, 0 deferred; 0 writes landed."
+    )
 
 
 def test_a_short_pass_is_the_last(flavour):

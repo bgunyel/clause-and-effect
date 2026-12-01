@@ -215,10 +215,11 @@ def insert_attempt(attempt: LlmAttempt) -> PostgresInsert:
 
 # The give-up bound: how old an attempt must be before a 404 is read as
 # *permanently absent* and a failed fetch as *unreachable* (#23). **Unmeasured,
-# and registered as such**: the generation endpoint's lag was observed once, at
-# 6.84 s (n=1, `docs/eval-reports/2026-09-05-openrouter-body-observations/`),
-# which bounds nothing. 24 hours is deliberately generous so that it is not
-# later cited as a measured window. It is the attempt's **age**, a property of
+# and registered as such**: the generation endpoint's lag has been observed five
+# times, 6.84 s to 13.84 s (design §*The generation record is not readable
+# immediately*), which says nothing about its tail and so bounds nothing. 24
+# hours is deliberately generous so that it is not later cited as a measured
+# window. It is the attempt's **age**, a property of
 # the subject, and never a try count, which would make a row's terminal state a
 # function of how often someone ran the sweep. Spelled as the SQL interval
 # literal it renders to, so a compiled-SQL test reads it.

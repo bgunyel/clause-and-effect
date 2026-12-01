@@ -4,8 +4,9 @@ The enrichment sweep: phase 2 of every OpenRouter attempt row (#436).
 The socket writes an attempt row while the request is in flight, with
 everything the wire carried. What it cannot carry — the routing chain, the
 endpoint's latency, the whole generation record — is at
-``GET /api/v1/generation?id=…``, and **not immediately**: the first 200 came at
-6.84 s on 2026-09-05 and at 13.84 s on 2026-12-01, n=1 each. So the sweep
+``GET /api/v1/generation?id=…``, and **not immediately**: five observations
+put the first 200 between 6.84 s and 13.84 s after the response (design §*The
+generation record is not readable immediately*). So the sweep
 completes rows afterwards, and **never finds new ones**: it reads the working
 set the socket left (:func:`~src.db.repos.statements.pending_enrichment`) and
 asks for each id. A generation whose id was not captured at call time is
