@@ -22,16 +22,19 @@ and no engine, connection or row.
 
 **What the log being off does not avoid is the storage layer's import.** The
 gate the wrappers ask, :func:`src.db.engine.is_enabled`, lives in a module that
-imports SQLAlchemy, so the first call of either wrapper loads it whether the log
-is on or off: 249 modules, ``sqlalchemy`` and ``src.db.*`` among them, measured
-2026-12-01 with ``DB_URL`` empty (#454 review round 3, which found this sentence
-saying the opposite). *Importing* this module loads none of it, which is all the
-deferral below buys. Moving the imports behind the gate would buy nothing in a
-real process: every entry point enters :func:`src.call_log_run.call_log_run`,
-whose enter imports the same engine before any call is made — 250 modules on
-the same measure — so the storage layer is already loaded when the first call
-reads the gate. It would buy something only for a process that calls a wrapper
-without entering the seam, which is a test or a bypass.
+imports SQLAlchemy, so the first call of either wrapper loads the storage layer
+— ``sqlalchemy`` and ``src.db.*`` among it — whether the log is on or off
+(#454 review round 3, which found this sentence saying the opposite). No module
+count is given: one depends on what the process had loaded before the call, and
+two baselines gave four different figures in review round 4. *Importing* this
+module loads none of it, which is all the deferral below buys. Moving the
+imports behind the gate would buy nothing in a real process: every entry point
+enters :func:`src.call_log_run.call_log_run`, whose enter imports the same
+engine before any call is made. Measured 2026-12-01 with ``DB_URL`` empty, with
+``sys.modules`` snapshotted inside ``call_log_run_sync()`` just before the first
+``llm_call_sync``: that call adds one module, ``src.db.capture.recorder``, and
+``sqlalchemy`` was already loaded. It would buy something only for a process
+that calls a wrapper without entering the seam, which is a test or a bypass.
 """
 from __future__ import annotations
 

@@ -5,7 +5,10 @@ The only module on the judge's path or the generator's that reaches
 ``ai_common``'s model layer — ``get_llm``, the import that costs langchain →
 transformers → torch. Not ``ai_common`` as a whole: the judge imports
 ``llm_config.py``, which loads ``ai_common.enums`` (0.14–0.18s and 146
-modules over five runs on 2026-12-01, and no torch). Nor is it the repository's only route to ``get_llm``:
+modules over five runs on 2026-12-01, and no torch — each a fresh
+``uv run python -c``, ``sys.modules`` and ``time.perf_counter()`` read just
+before ``import ai_common.enums`` and just after). Nor is it the repository's
+only route to ``get_llm``:
 ``compliance_agent.py`` and some scripts import ``ai_common`` themselves —
 ``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
 every importer. Keeping it alone here
