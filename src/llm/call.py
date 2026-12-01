@@ -17,7 +17,24 @@ own vocabulary — ``stage``-worded messages, ``JudgeResponseError``,
 
 **The wrapper is behaviour-identical when the log is off.** Nothing above it can
 tell it is here: a failed call is written and then re-raised unchanged, and with
-no ``DB_URL`` not a single line of the storage layer is imported.
+no ``DB_URL`` nothing is built and nothing is written — no run row, so no git,
+and no engine, connection or row.
+
+**What the log being off does not avoid is the storage layer's import.** The
+gate the wrappers ask, :func:`src.db.engine.is_enabled`, lives in a module that
+imports SQLAlchemy, so the first call of either wrapper loads the storage layer
+— ``sqlalchemy`` and ``src.db.*`` among it — whether the log is on or off
+(#454 review round 3, which found this sentence saying the opposite). No module
+count is given: one depends on what the process had loaded before the call, and
+two baselines gave four different figures in review round 4. *Importing* this
+module loads none of it, which is all the deferral below buys. Moving the
+imports behind the gate would buy nothing in a real process: every entry point
+enters :func:`src.call_log_run.call_log_run`, whose enter imports the same
+engine before any call is made. Measured 2026-12-01 with ``DB_URL`` empty, with
+``sys.modules`` snapshotted inside ``call_log_run_sync()`` just before the first
+``llm_call_sync``: that call adds one module, ``src.db.capture.recorder``, and
+``sqlalchemy`` was already loaded. It would buy something only for a process
+that calls a wrapper without entering the seam, which is a test or a bypass.
 """
 from __future__ import annotations
 
@@ -508,6 +525,108 @@ async def llm_call(
         raise
 
     await record(CallStatus.OK, raw=raw)
+    return response
+
+
+def llm_call_sync(
+    runnable: "Runnable[LanguageModelInput, StructuredPayload[_SchemaT]]",
+    prompt: Any,
+    *,
+    model_params: Dict[str, Any],
+    stage: str | None = None,
+    metadata: Dict[str, Any] | None = None,
+) -> LlmResponse[_SchemaT]:
+    """
+    :func:`llm_call` for the synchronous product path (#434).
+
+    **The body is** :func:`llm_call`'s **with the** ``await`` **taken out, and
+    nothing else differs** — ``runnable.invoke`` for ``ainvoke``,
+    :func:`~src.db.capture.recorder.record_call_sync` for ``record_call``.
+    Its properties are named here rather than claimed by reference, because a
+    claim of the form "everything that docstring says holds here" inherits
+    whatever is wrong with the source, and one such sentence did (#454 review
+    round 3). The timer stops before the write. A failed call is written and
+    then re-raised unchanged. The statuses are told apart by the same test,
+    ``isinstance(exc, TimeoutError)`` — which no timeout httpx or openai raises
+    passes, so ``TIMEOUT`` is unreachable on both paths until #383 is fixed.
+    With the log off nothing is built or written, though the storage layer is
+    still imported (module docstring). So does the row: it is
+    built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
+    fresh tally is a real ``seam_matched = 0`` before the socket counts into
+    it, and the deadline and timeout columns are written as that function
+    writes them for the async path.
+
+    **That claim is held by one set of tests, not two.** Every wrapper test in
+    ``tests/test_db_capture.py`` is parametrised over both functions, so a
+    property pinned for one is pinned for the other. Written as two suites, the
+    sync one covered a subset within its first commit: hard-coding the case to
+    ``None``, or reading ``raw`` off a ``None`` payload, survived the full suite
+    here while the async twin's tests caught both (#454 review round 1).
+
+    **Written out twice rather than shared**, as the repositories are
+    (``AsyncCallLog`` / ``SyncCallLog``). A shared body would have to be a
+    generator driven by two trampolines, or the sync path would have to run the
+    async one under ``asyncio.run`` — which the product path cannot do from
+    inside a caller's loop, and which would put the socket's sync-client branch
+    behind an async wrapper it never sees in production. Two bodies that differ
+    by ``await`` and the three names it forces — ``async def record``,
+    ``ainvoke``, ``record_call`` — are cheaper to read than either.
+
+    ``stage`` is ``"generate"`` from :mod:`~src.clause_and_effect.generators`,
+    the one call site (design §Schema, decision of 2026-09-05 on #8). The case
+    is whatever :func:`~src.db.capture.context.current_case` holds — nothing on
+    the product path sets one, so ``case_id`` is null, which design §Schema says
+    is not a gap.
+
+    Returns and raises exactly what :func:`llm_call` does.
+    """
+    # Deferred for the reason `llm_call` gives.
+    from src.db import engine as db_engine
+    from src.db.capture import recorder
+    from src.db.capture.context import call_context, current_case
+    from src.db.models import CallStatus
+
+    enabled = db_engine.is_enabled()
+    context = recorder.new_call_context(stage, current_case()) if enabled else None
+
+    def record(status, *, raw=None, error=None, error_message=None) -> None:
+        if not enabled:
+            return
+        recorder.record_call_sync(
+            recorder.build_call_row(
+                context=context,
+                model_params=model_params,
+                prompt=prompt,
+                status=status,
+                started_at=started_at,
+                call_seconds=call_seconds,
+                raw=raw,
+                error=error,
+                error_message=error_message,
+                metadata=metadata,
+            )
+        )
+
+    started_at = _now()
+    started = time.perf_counter()
+    try:
+        with call_context(context) if enabled else nullcontext():
+            payload = runnable.invoke(prompt)
+    except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
+        call_seconds = time.perf_counter() - started
+        status = CallStatus.TIMEOUT if isinstance(exc, TimeoutError) else CallStatus.TRANSPORT_PROBLEM
+        record(status, error=exc, error_message=str(exc))
+        raise
+    call_seconds = time.perf_counter() - started
+
+    raw = payload.get("raw") if payload else None
+    try:
+        response = require_payload(payload)
+    except LlmResponseError as exc:
+        record(CallStatus.STRUCTURE_PROBLEM, raw=raw, error=exc, error_message=str(exc))
+        raise
+
+    record(CallStatus.OK, raw=raw)
     return response
 
 

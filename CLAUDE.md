@@ -82,9 +82,14 @@ gates on the golden set), `sufficiency/` (the LLM judge). Async throughout.
 
 **`src/llm/`** — the shared model-call tier, beside `config.py` because both the
 product path and the judge reach it: `channels.py` (how a model is asked for a
-schema), `structured.py` (`build_structured_llm` — the repository's only
-`ai_common` touchpoint), `call.py` (`llm_call` — invoke, time, log, unwrap;
-`CallRecord`, `LlmResponse`, `sum_costs`). Everything here encodes a fact about
+schema), `structured.py` (`build_structured_llm` — how the judge and the
+generator build a model, and their only route to `ai_common`'s model layer,
+`get_llm`, the import that costs torch; the judge still loads `ai_common.enums`
+through `llm_config.py`, and `compliance_agent.py` and some scripts import
+`ai_common` directly, which
+`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
+`llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
+`sum_costs`). Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
 over it and holds only the judge's vocabulary — `JudgeResponseError`,
 `StageResponse`, the `stage=` labels.
@@ -102,7 +107,7 @@ Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
 and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
 call `sys.exit` after the block, not inside it. See
 `docs/design/llm-call-log.md` for what is built and what is still specification
-— `llm_call_sync()` and the enrichment sweep do not exist yet.
+— the enrichment sweep does not exist yet.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so

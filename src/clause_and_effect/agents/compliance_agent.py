@@ -44,6 +44,10 @@ class ComplianceAgent:
 
         Returns:
             Dict with answer, citations, and metadata
+
+        Raises:
+            LlmResponseError: from :meth:`Generator.generate`, when the model's
+                reply will not coerce into its schema (#434). Not caught here.
         """
         start_time = time.time()
 

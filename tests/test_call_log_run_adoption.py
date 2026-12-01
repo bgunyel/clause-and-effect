@@ -54,9 +54,11 @@ that reaches models, that nothing calls it again after the block, or that a
 call reached through an import does anything at all — reachability stops at
 the file's edge. The runtime net is ``build_structured_llm``'s warning
 (``src/llm/structured.py``), which a direct ``get_llm`` caller never reaches —
-so for ``main_dev.py`` and the product path, this test is the only net there
-is. This one is worth having beside it because a probe run spends money, and
-commit time is before the spend.
+so for an entry point that builds its models only that way, this test is the
+only net there is (the product path builds through ``build_structured_llm``
+since #434, and ``main_dev.py`` is warned on that path). This one is worth
+having beside it because a probe run spends money, and commit time is before
+the spend.
 
 **A probe that wraps ``send`` says which side of the seam's patch it wants.**
 The seam's patch is installed before ``main()``, so it sits inside any wrapper

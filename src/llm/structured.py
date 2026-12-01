@@ -1,8 +1,17 @@
 """
 Building the structured-output model a call runs on.
 
-The only module in this repository that reaches ``ai_common``, and therefore the
-only one that can cost langchain → transformers → torch. Keeping it alone here
+The only module on the judge's path or the generator's that reaches
+``ai_common``'s model layer — ``get_llm``, the import that costs langchain →
+transformers → torch. Not ``ai_common`` as a whole: the judge imports
+``llm_config.py``, which loads ``ai_common.enums`` (0.14–0.18s and 146
+modules over five runs on 2026-12-01, and no torch — each a fresh
+``uv run python -c``, ``sys.modules`` and ``time.perf_counter()`` read just
+before ``import ai_common.enums`` and just after). Nor is it the repository's
+only route to ``get_llm``:
+``compliance_agent.py`` and some scripts import ``ai_common`` themselves —
+``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
+every importer. Keeping it alone here
 is what lets the judge's dataclasses, every stage's prompt builder and all of
 their tests be imported for free.
 
@@ -24,7 +33,8 @@ either way.
 
 **The channel constants are imported at module scope and that is a change.**
 While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
-because that module imports ``ai_common.enums`` — 0.24s and 195 modules — to
+because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
+measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
 now cost nothing to name where they are used.
 """
@@ -58,15 +68,15 @@ def _warn_outside_the_seam() -> None:
     wrapper — ``git grep "build_structured_llm(" scripts/`` lists them; no
     count is given, because the last one written here was wrong by two (#450
     review round 2) — and ``get_llm`` beneath this is ``ai_common``'s and not
-    ours to edit. **It is not total.** Four sites call ``get_llm`` directly and
-    reach neither this nor the wrapper — ``generator.py`` (the whole sync
-    product path), ``src/main_dev.py``,
+    ours to edit. **It is not total.** Three sites call ``get_llm`` directly and
+    reach neither this nor the wrapper — ``src/main_dev.py``,
     ``src/scripts/gdpr_test_data_generation.py`` and
     ``scripts/probe_three_shape_pool.py`` — so a process that builds its models
-    only there is never warned. ``main_dev.py`` (which drives ``generator.py``)
-    and ``gdpr_test_data_generation.py`` are such processes;
-    ``probe_three_shape_pool`` is not, because it also builds through here and
-    is warned on that path. #12 recorded that blind spot; for entry points the static
+    only there is never warned. ``gdpr_test_data_generation.py`` is such a
+    process. ``main_dev.py`` and ``probe_three_shape_pool`` are not, because
+    each also builds through here and is warned on that path — ``main_dev.py``
+    through ``generator.py``, which has built here since #434 and was the
+    fourth direct site before it. #12 recorded that blind spot; for entry points the static
     net closes it, and for anything else nothing does. It asks :func:`src.call_log_run.entered` — the seam's own
     flag, not the installer's, because a hand-rolled install would satisfy
     ``installed()`` while skipping the run's finish and its report.
