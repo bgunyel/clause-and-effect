@@ -66,6 +66,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
+from functools import partial
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -109,9 +110,23 @@ class AsyncCallLog:
         """Open a run, or notice it is already open. Idempotent by ON CONFLICT."""
         return await self._write(statements.insert_run, run, what="run")
 
-    async def finish_run(self, run_id: uuid.UUID, finished_at: datetime) -> bool:
+    async def finish_run(
+        self,
+        run_id: uuid.UUID,
+        finished_at: datetime,
+        *,
+        seam_matched: int | None,
+        seam_unmatched: int | None,
+    ) -> bool:
         return await self._write(
-            statements.finish_run, run_id, finished_at, what="run.finished_at"
+            partial(
+                statements.finish_run,
+                seam_matched=seam_matched,
+                seam_unmatched=seam_unmatched,
+            ),
+            run_id,
+            finished_at,
+            what="run.finished_at",
         )
 
     async def record_call(self, call: LlmCall) -> bool:
@@ -370,9 +385,23 @@ class SyncCallLog:
     def record_run(self, run: LlmRun) -> bool:
         return self._write(statements.insert_run, run, what="run")
 
-    def finish_run(self, run_id: uuid.UUID, finished_at: datetime) -> bool:
+    def finish_run(
+        self,
+        run_id: uuid.UUID,
+        finished_at: datetime,
+        *,
+        seam_matched: int | None,
+        seam_unmatched: int | None,
+    ) -> bool:
         return self._write(
-            statements.finish_run, run_id, finished_at, what="run.finished_at"
+            partial(
+                statements.finish_run,
+                seam_matched=seam_matched,
+                seam_unmatched=seam_unmatched,
+            ),
+            run_id,
+            finished_at,
+            what="run.finished_at",
         )
 
     def record_call(self, call: LlmCall) -> bool:

@@ -816,6 +816,52 @@ def test_the_sync_client_counts_a_failed_write_and_the_call_goes_on(rows, monkey
     assert LEDGER.failures == {"RuntimeError": 1}
 
 
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_only_a_row_the_repository_wrote_counts_as_written(rows, monkeypatch, client):
+    """
+    ``RUN.attempts_written`` is the exit report's *attempt rows written* (#433),
+    read against ``RUN.seam_matched``. Three matched requests: the repository
+    lands the first, refuses the second (``False``, as ``_write`` returns on a
+    counted failure), and raises on the third. One was written, and the
+    report's gap is two.
+    """
+    outcomes = iter([True, False, RuntimeError("repository defect")])
+
+    def answer():
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def record_async(self, attempt):
+        return answer()
+
+    def record_sync(self, attempt):
+        return answer()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
+    transport = Transport(ok)
+
+    for _ in range(3):
+        if client == "async":
+            asyncio.run(post_async(transport))
+        else:
+            post_sync(transport)
+
+    assert RUN.seam_matched == 3
+    assert RUN.attempts_written == 1
+
+
+def test_the_written_count_is_forgotten_with_the_run(rows):
+    asyncio.run(post_async(Transport(ok)))
+    assert RUN.attempts_written == 1
+
+    reset_run()
+
+    assert RUN.attempts_written == 0
+
+
 def _raise_reader_defect(body):
     raise RuntimeError("reader defect")
 

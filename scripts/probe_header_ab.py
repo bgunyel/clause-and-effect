@@ -65,6 +65,7 @@ from pydantic import BaseModel, Field
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run
 
 logger = logging.getLogger(__name__)
 
@@ -604,5 +605,18 @@ async def main() -> None:
         logger.info("report written to %s", args.out)
 
 
+async def _run() -> None:
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, with
+    the seam's socket patch left off. This probe's own wrapper of ``send``
+    measures whether ``X-OpenRouter-Metadata`` is on the wire and how long the
+    send took, and the patch would sit inside that wrapper: it writes the same
+    header on the baseline arm and awaits a database write inside the timer
+    (``src/call_log_run.py`` has the measurement).
+    """
+    async with call_log_run(capture_attempts=False):
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

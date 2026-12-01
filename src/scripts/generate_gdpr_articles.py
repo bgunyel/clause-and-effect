@@ -39,6 +39,7 @@ from typing import Any, Dict, List
 
 from src.config import get_settings
 from src.clause_and_effect.parsers import GDPRParser
+from src.call_log_run import call_log_run_sync
 
 # The number of articles the GDPR has. Not a heuristic — a known constant, and
 # the single strongest check available on the whole pipeline.
@@ -250,4 +251,8 @@ def main(argv: List[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The exit code leaves after the seam: a `sys.exit` inside it would read as
+    # a run that did not finish.
+    with call_log_run_sync():
+        code = main()
+    sys.exit(code)

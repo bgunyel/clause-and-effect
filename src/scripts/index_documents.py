@@ -56,6 +56,7 @@ from src.clause_and_effect.chunking.chunk_store import (
     list_snapshots,
     read_snapshot,
 )
+from src.call_log_run import call_log_run_sync
 
 _SMOKE_QUERY = "What is the timeline for data deletion requests?"
 
@@ -322,4 +323,8 @@ def _check(
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The exit code leaves after the seam: a `sys.exit` inside it would read as
+    # a run that did not finish.
+    with call_log_run_sync():
+        code = main()
+    sys.exit(code)

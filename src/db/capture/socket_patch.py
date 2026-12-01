@@ -52,9 +52,9 @@ How the patch behaves, in the order #385 fixes for one matched send:
    the original ``send`` exactly as the caller made it, ``stream`` included.
    This is the gate :func:`src.llm.call.llm_call` asks before it builds a
    context, and for the same reason: a fresh clone with no ``DB_URL`` must not
-   run a subprocess to make a model call. The seam (#433) should also install
-   the patch only when the log is enabled; this gate is the backstop that does
-   not depend on its installer. Its own cost is the one :func:`llm_call` pays
+   run a subprocess to make a model call. The seam (:mod:`src.call_log_run`,
+   #433) also installs the patch only when the log is enabled; this gate is the
+   backstop that does not depend on its installer. Its own cost is the one :func:`llm_call` pays
    too: asking imports :mod:`src.db.engine`, and with it SQLAlchemy, once per
    process (0.28 s, measured 2026-11-30).
 1. **Capture predicate.** An exact table with one row, ``openrouter.ai`` +
@@ -126,8 +126,9 @@ decision 9 (*Writes are awaited inline*, Bertan, 2026-08-26) rejected because
 a queue loses rows at exit; #385 then fixed the write inline, before the
 response or the exception reaches the caller.
 
-**Installed only by an explicit call, never on import**, and at most once:
-:func:`install` checks for its own mark on the methods it would wrap, so two
+**Installed only by an explicit call, never on import**, and at most once. The
+one production caller is the entry-point seam, :mod:`src.call_log_run`, which
+every entry point enters. :func:`install` checks for its own mark on the methods it would wrap, so two
 installs leave one wrapping and every attempt is written once.
 
 **The writer opens the run before its first row**, as the recorder does
@@ -534,7 +535,8 @@ async def _write_async(row) -> None:
         log = AsyncCallLog()
         if not RUN.written:
             RUN.written = await log.record_run(RUN.row())
-        await log.record_attempt(row)
+        if await log.record_attempt(row):
+            RUN.count_attempt_written()
     except Exception as exc:  # noqa: BLE001 — the repository's own net, doubled
         _count_failure(exc)
     except BaseException as interrupt:
@@ -552,7 +554,8 @@ def _write_sync(row) -> None:
         log = SyncCallLog()
         if not RUN.written:
             RUN.written = log.record_run(RUN.row())
-        log.record_attempt(row)
+        if log.record_attempt(row):
+            RUN.count_attempt_written()
     except Exception as exc:  # noqa: BLE001
         _count_failure(exc)
     except BaseException as interrupt:

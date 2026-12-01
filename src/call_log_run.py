@@ -1,0 +1,400 @@
+"""
+The entry-point seam: one ``with`` per process that owns the call log's run.
+
+``async with call_log_run()`` for an entry point that runs ``asyncio.run``,
+``with call_log_run_sync()`` for one that does not. Everything the call log
+needs at the edges of a process happens here, and nowhere else (#12, #433):
+
+- **Enter.** :func:`~src.logging_setup.setup_logging` first, because logging is
+  the seam's only output channel and an unconfigured root logger drops INFO.
+  That configures the *process*, not the seam: root at INFO on stdout, so on an
+  entry point that configured no logging of its own — 19 of the 26 before this
+  seam — every library's INFO records reach stdout too, ``httpx``'s line per
+  request among them, beside whatever the entry point prints. Whether the
+  seam should do this is open (#450, open question 1). Then, only when the depth goes from 0 to 1, ``reset_run()`` and
+  ``reset_ledger()`` — on entry and not on exit, so a second lifecycle in one
+  process starts fresh and a test can still read the first one's ledger after
+  the block. Then the warm-up. Then the socket patch is installed **if
+  ``is_enabled()``**, unless the entry point passed ``capture_attempts=False``
+  (below) — never on the warm-up's result, which is ``False`` both
+  for *disabled* and for *enabled but unreachable*, and only the first
+  justifies leaving the patch out: one transient failure at process start
+  would otherwise disable attempt capture for the whole run while the ledger
+  recovered and said nothing. When the log is disabled the seam installs
+  nothing and logs one INFO line saying so, and that is all the seam itself
+  logs: HTTP is the caller's, unmodified. What the logging it configured lets
+  through from other loggers is the paragraph's first point, not this one.
+- **Normal exit.** ``finish_run`` only if the run row was written, stamping
+  ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
+  sweep hook, a no-op until the enrichment sweep (#436) fills it. The counters
+  are null when the patch never went on — opted out, or the install failed —
+  because then nobody counted, and a 0 would say somebody had.
+- **``finally``.** The ledger's line and the seam counters' line — requests
+  matched, passed through, attempt rows written, and how many matched requests
+  have no row, or, when the patch never went on, one line saying the socket was
+  off in place of zeros — then dispose. Not on a disabled log, where nothing can have been
+  attempted: every writer gates on ``is_enabled()``.
+
+**``finish_run`` is the normal path's and never the ``finally``'s.** A run with
+no ``finished_at`` is a run that did not finish (``statements.finish_run``), and
+a ``finally`` would stamp every crashed run as finished, so the query that
+column exists for would return nothing. The report and dispose *are* in the
+``finally``, so a Ctrl-C'd probe still reports and still returns its pooler
+connections. The seam never swallows: the body's exception, ``SystemExit``
+included, is re-raised. So an entry point calls ``sys.exit`` *after* the block,
+or its run reads as unfinished.
+
+**Two context managers, not one that sniffs for a running loop.** The choice is
+the entry point author's, and ``async with`` on the sync one (or ``with`` on the
+async one) fails at the call site. A single name that picked its flavour from
+``asyncio.get_running_loop()`` would make the wrong choice silent. The two
+bodies differ by their ``await``s; the engine-free steps are shared functions.
+The async seam must be *inside* the coroutine ``asyncio.run`` runs, because
+``asyncio.run`` closes the loop before ``atexit`` handlers fire and
+``dispose_async`` needs one.
+
+**The async seam disposes both engines, the sync seam only its own.** The socket
+writes through the engine matching the client it intercepts, so a sync client
+inside an async run builds the sync engine too (:mod:`src.db.capture.socket_patch`
+says why that is accepted); disposing it is a blocking call at exit and costs
+nothing when nothing was built. The converse cannot be done: an async engine
+built inside a sync process was built on a loop of its own that is gone by now.
+
+**Re-entry is a depth counter, not a boolean.** An install-once guard answers
+"has this ever happened"; the seam needs "am I the outermost one right now". A
+flag that is never lowered would make the second *sequential* seam in a process
+— every test that enters it twice — a silent no-op. A nested seam warns, yields
+the outer one's verdict and does nothing else: the outer lifecycle owns the run
+boundary. **No lock**: the seam is entered by ``main()``, not by tasks or
+threads, unlike ``LEDGER`` and ``RUN``'s counters, which every writer in the
+process counts into.
+
+**:func:`entered` is the seam's, not the installer's.** ``socket_patch.installed()``
+answers "is the patch on", which a hand-rolled install satisfies while skipping
+warm-up, ``finish_run`` and the report. ``build_structured_llm`` asks
+:func:`entered`, and it is set whether or not the seam installs.
+
+**The installer never uninstalls; the seam disposes.** After the outermost block
+exits the patch stays live with no engine, and an HTTP call made after it would
+build an engine lazily and leave it undisposed. Nothing runs model calls after
+the seam in production — the seam wraps ``main()`` — and the one place a process
+runs code after the block is the test suite, where ``is_enabled()`` is false and
+the patch writes nothing. The asymmetry is considered, not overlooked.
+
+**The seam's patch is the innermost wrapper of ``send``, which is right for a
+probe that injects and wrong for a probe that measures.** It is installed before
+``main()`` runs, so a probe that patches ``httpx`` for itself wraps *outside* it.
+For a fault injector that is the order wanted: inside the recorder, the log would
+record fabricated failures as real (``probe_retry_visibility``). For a probe whose
+question is the wire it is the wrong one, because the patch has two side effects
+on what such a probe reads: it writes ``X-OpenRouter-Metadata`` into the request,
+and it awaits the attempt row's write before returning. Measured on
+``probe_header_ab``'s baseline arm with the log forced on and the write stubbed to
+sleep 0.5 s (#450, review round 1): the header on the wire, ``True`` against
+``False`` with no patch, and 0.554 s of "wire latency" against 0.000 s. So an
+entry point that measures the wire passes ``capture_attempts=False``: the seam
+does everything else — the run, the report, dispose — and leaves the patch off,
+saying so in one INFO line. A nested seam's argument is ignored, as the rest of a
+nested seam is. It cannot take off a patch an earlier lifecycle in the same
+process installed — the installer never uninstalls — so in that case it warns
+that the patch stays on, and the counters are written because they were taken. Every entry point that patches ``send`` passes the argument
+explicitly, either way, so the order is a decision and not an inheritance;
+``tests/test_call_log_run_adoption.py`` holds that, and pins which two say
+``False``.
+
+**What is left in, stated rather than fixed.** An entry point's own whole-call
+timer — ``probe_a2_panel``'s and ``probe_reasoning_channel``'s per-cell seconds,
+``probe_panel_roster``'s, ``probe_wire_params``' — now includes one attempt-row
+write per request when the log is enabled, as the first two already included the
+call row's through :func:`~src.llm.call.llm_call`. Those columns are
+informational, every cell pays the same write, and opting them out would turn
+the attempt log off for most paid probe runs, which is what it exists to record.
+How long a write takes against the pooler has not been measured: no seamed run
+with ``DB_URL`` set has been made.
+
+**Import cost: stdlib only.** The engine (SQLAlchemy), the repositories, the
+capture context and the socket patch (``httpx``) are imported inside the
+functions that use them, so importing this module — which ``build_structured_llm``
+does to ask :func:`entered` — costs nothing. Guarded by
+``test_importing_a_judge_stage_does_not_load_torch``.
+"""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from typing import AsyncIterator, Iterator
+
+logger = logging.getLogger(__name__)
+
+DISABLED_LINE = "Call log disabled (no DB_URL, or a test run) — capture not installed."
+SOCKET_OFF_LINE = (
+    "Call log seam: the socket patch was not installed, so no request was "
+    "counted and no attempt row written."
+)
+ALREADY_ON_LINE = (
+    "Call log: this entry point measures the wire, but an earlier seam in this "
+    "process installed the socket patch, which cannot be taken off; it stays on "
+    "and attempt rows are written."
+)
+WIRE_LINE = (
+    "Call log: this entry point measures the wire, so the socket patch is left off "
+    "and no llm_attempt row is written."
+)
+
+_DEPTH = 0
+_VERDICT = False
+_ENABLED = False
+_COUNTING = False
+
+
+def entered() -> bool:
+    """Whether a seam is open in this process right now."""
+    return _DEPTH > 0
+
+
+def seam_counters_line() -> str:
+    """
+    The seam counters' line of the exit report: what the socket saw against what
+    landed. A matched request with no attempt row is stated as a number, because
+    a gap a reader has to subtract for is a gap nobody notices.
+    """
+    from src.db.capture.context import RUN
+
+    matched = RUN.seam_matched
+    written = RUN.attempts_written
+    line = (
+        f"Call log seam: {matched} requests matched, "
+        f"{RUN.seam_unmatched} passed through, {written} attempt rows written."
+    )
+    if written < matched:
+        line += f" {matched - written} matched requests have no attempt row."
+    return line
+
+
+def _enter() -> bool:
+    """
+    The engine-free half of entering: logging, then the depth. Returns whether
+    this is the outermost seam. A nested one warns and touches nothing.
+    """
+    global _DEPTH
+    from src import logging_setup
+
+    logging_setup.setup_logging()
+    outermost = _DEPTH == 0
+    if not outermost:
+        logger.warning(
+            "call_log_run() entered inside an open seam; "
+            "the outer one owns the run, and this one does nothing."
+        )
+    _DEPTH += 1
+    return outermost
+
+
+def _open_run() -> bool:
+    """
+    Make the run fresh and say whether the log is enabled. Outermost only.
+
+    The previous lifecycle's verdict and gate are lowered *first*, so that if
+    anything below raises, the ``finally`` that follows acts on this run's
+    state — nothing — and not on the last run's.
+    """
+    global _VERDICT, _ENABLED
+    _VERDICT = _ENABLED = False
+    from src.db import engine as engine_module
+    from src.db.capture.context import reset_run
+    from src.db.repos.ledger import reset_ledger
+
+    reset_run()
+    reset_ledger()
+    _ENABLED = engine_module.is_enabled()
+    return _ENABLED
+
+
+def _install(enabled: bool, capture_attempts: bool) -> None:
+    """
+    Install the socket patch on an enabled log, unless the entry point measures
+    the wire; otherwise say why it is off. Then record whether the patch is on,
+    because only then are the seam counters being taken: a run whose patch never
+    went on writes them as null and reports the socket as off, never as zeros.
+
+    **Whether it is on, not whether this call put it there**, and asked after
+    the ``try``, so a failed install is answered too: an earlier lifecycle in
+    the process may have left the patch on, and then the counters are taken
+    whatever this one did. ``_COUNTING`` is read only on an enabled log, and on
+    that path this is the one place that assigns it, every time — which is why
+    ``_open_run`` does not lower it: a reset nothing can read is a line no test
+    can tell from its absence.
+    """
+    global _COUNTING
+    if not enabled:
+        logger.info(DISABLED_LINE)
+        return
+    try:
+        from src.db.capture import socket_patch
+
+        if capture_attempts:
+            socket_patch.install()
+        elif socket_patch.installed():
+            logger.warning(ALREADY_ON_LINE)
+        else:
+            logger.info(WIRE_LINE)
+    except Exception as exc:  # noqa: BLE001 — the log never raises into a run
+        _failed("installing the socket patch", exc)
+    _COUNTING = _patch_on()
+
+
+def _patch_on() -> bool:
+    """
+    Whether the socket patch is on. ``False`` if even asking fails, which can
+    only follow an install that failed the same way and was logged just above.
+    """
+    try:
+        from src.db.capture import socket_patch
+
+        return socket_patch.installed()
+    except Exception:  # noqa: BLE001 — the log never raises into a run
+        return False
+
+
+def _report() -> None:
+    """
+    The ledger's line and the seam counters' line, at INFO — or, when the patch
+    never went on, the line saying so in place of counters nobody took.
+    """
+    from src.db.repos.ledger import LEDGER
+
+    logger.info(LEDGER.report())
+    logger.info(seam_counters_line() if _COUNTING else SOCKET_OFF_LINE)
+
+
+def _failed(what: str, exc: Exception) -> None:
+    """A step of the seam failed: say so, redacted, and let the run go on."""
+    from src.db.engine import redact
+
+    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, redact(exc))
+
+
+def _finish_fields() -> dict | None:
+    """
+    ``finish_run``'s arguments, or ``None`` when no run row was written. The
+    seam counters are ``None`` — written as null — when the patch never went on.
+    """
+    from src.db.capture.context import RUN
+
+    if not RUN.written:
+        return None
+    return {
+        "run_id": RUN.row().run_id,
+        "finished_at": datetime.now(timezone.utc),
+        "seam_matched": RUN.seam_matched if _COUNTING else None,
+        "seam_unmatched": RUN.seam_unmatched if _COUNTING else None,
+    }
+
+
+def _report_and_dispose_sync() -> None:
+    """
+    The ``finally`` steps both seams share: the report, then the sync engine.
+    Each is guarded alone, so a failing report costs the report and not the
+    dispose after it.
+    """
+    from src.db import engine as engine_module
+
+    for what, step in (
+        ("the exit report", _report),
+        ("disposing the sync engine", engine_module.dispose_sync),
+    ):
+        try:
+            step()
+        except Exception as exc:  # noqa: BLE001 — the log never raises into a run
+            _failed(what, exc)
+
+
+async def _sweep_async() -> None:
+    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+
+
+def _sweep_sync() -> None:
+    """The exit sweep. A no-op until the enrichment sweep (#436) fills it."""
+
+
+@asynccontextmanager
+async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
+    """
+    The seam for an ``asyncio.run`` entry point. Yields the warm-up verdict.
+
+    ``capture_attempts=False`` leaves the socket patch off, for an entry point
+    whose own wrapper of ``send`` measures the wire (module docstring).
+
+    ``True`` means the log connected. ``False`` collapses two states — *disabled*
+    and *enabled but unreachable* — into the one a caller deciding whether to
+    run unlogged cares about: no rows. It is not "unreachable"; the install is
+    gated on ``is_enabled()`` and a ``False`` here does not mean no patch.
+    """
+    global _DEPTH, _VERDICT
+    outermost = _enter()
+    try:
+        if outermost:
+            from src.db import engine as engine_module
+
+            enabled = _open_run()
+            _VERDICT = await engine_module.warm_up_async()
+            _install(enabled, capture_attempts)
+        yield _VERDICT
+        if outermost and _ENABLED:
+            # Only a normal exit reaches here; an exception in the body was
+            # raised at the `yield`. Guarded, so a defect in finishing never
+            # turns a run that succeeded into one that raised.
+            try:
+                fields = _finish_fields()
+                if fields is not None:
+                    from src.db.repos import AsyncCallLog
+
+                    await AsyncCallLog().finish_run(**fields)
+                await _sweep_async()
+            except Exception as exc:  # noqa: BLE001
+                _failed("finishing the run", exc)
+    finally:
+        try:
+            if outermost and _ENABLED:
+                from src.db import engine as engine_module
+
+                _report_and_dispose_sync()
+                try:
+                    await engine_module.dispose_async()
+                except Exception as exc:  # noqa: BLE001
+                    _failed("disposing the async engine", exc)
+        finally:
+            _DEPTH -= 1
+
+
+@contextmanager
+def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
+    """The seam for a synchronous entry point. See :func:`call_log_run`."""
+    global _DEPTH, _VERDICT
+    outermost = _enter()
+    try:
+        if outermost:
+            from src.db import engine as engine_module
+
+            enabled = _open_run()
+            _VERDICT = engine_module.warm_up_sync()
+            _install(enabled, capture_attempts)
+        yield _VERDICT
+        if outermost and _ENABLED:
+            # See `call_log_run`: a normal exit only, and guarded.
+            try:
+                fields = _finish_fields()
+                if fields is not None:
+                    from src.db.repos import SyncCallLog
+
+                    SyncCallLog().finish_run(**fields)
+                _sweep_sync()
+            except Exception as exc:  # noqa: BLE001
+                _failed("finishing the run", exc)
+    finally:
+        try:
+            if outermost and _ENABLED:
+                _report_and_dispose_sync()
+        finally:
+            _DEPTH -= 1

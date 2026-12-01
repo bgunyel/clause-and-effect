@@ -94,11 +94,15 @@ logical call) / `llm_attempt` (per upstream HTTP request). It sits directly unde
 `src/` because both the product and judge paths make model calls. `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
-writes `llm_attempt` — built, though nothing installs it yet. See
+writes `llm_attempt`. **`src/call_log_run.py`** is the entry-point seam —
+`async with call_log_run()` / `with call_log_run_sync()` — which installs that
+patch when the log is enabled — unless the entry point measures the wire and
+passes `capture_attempts=False` — finishes the run and logs the exit report.
+Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
+and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
+call `sys.exit` after the block, not inside it. See
 `docs/design/llm-call-log.md` for what is built and what is still specification
-— `llm_call_sync()`, the seam that installs the patch, a production caller of
-the repositories' `finish_run` and the enrichment sweep do not exist yet, so
-`llm_attempt` is never written and no `llm_run` row is stamped finished.
+— `llm_call_sync()` and the enrichment sweep do not exist yet.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so

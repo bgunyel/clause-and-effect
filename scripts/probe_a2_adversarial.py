@@ -51,6 +51,7 @@ from typing import List
 from scripts.probe_spend import format_spend
 from src.eval.sufficiency.stage_a2 import A2_INSTRUCTIONS, tag_claims
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 # Words that begin a continuation rather than an assertion. A claim opening with
 # one is very likely a fragment sheared off the sentence before it.
@@ -299,5 +300,11 @@ async def main() -> None:
     print(format_spend(responses))
 
 
+async def _run() -> None:
+    """``main()`` inside the call-log seam, which must open inside the loop."""
+    async with call_log_run():
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

@@ -25,24 +25,29 @@ timestamp instead of one per row.
 Output goes to **stdout** by default, not the `StreamHandler` default of stderr.
 For the callers that take the default the report *is* the product rather than a
 diagnostic sidecar, and it was on stdout when it was `print`; moving it would
-silently change what a redirect captures. Seven callers take it: the five probe
-scripts, `src.scripts.index_documents`, and `migrations/env.py`.
+silently change what a redirect captures. Every entry point but one takes it,
+through the call-log seam (:mod:`src.call_log_run`, #433), which calls this on
+entry because logging is the only channel its exit report has;
+`migrations/env.py` calls it directly.
+
+**So the seam configures logging for entry points that never asked for it.** 19
+of the 26 configured none before #433 and `print` their report. For them the
+seam's call puts the root logger at INFO on stdout, and every library's INFO
+records land beside the printed report — `httpx`'s line per request among them,
+measured, with the log disabled as much as enabled — so a redirect of such a
+report collects them too. Whether the seam should configure logging at all is
+open (#450, open question 1). Those entry points are not evidence either way
+about the stdout default.
 
 **The default holds only while the logger carries the report.** `score_retrieval`
-is the eighth caller, the only one whose product is *not* the log, and the reason
-`stream` is a parameter: it prints its report to stdout by hand and logs nothing
+is the one caller whose product is *not* the log, and the reason `stream` is a
+parameter: it prints its report to stdout by hand and logs nothing
 but a run banner and progress, so a logger on stdout would interleave diagnostics
 into the file a redirect of that report writes. It asks for `sys.stderr`, which
 is where those two lines already were, and the split survives becoming logging. A
 script whose report goes *through* the logger must not pass this — two streams
-would cut such a report in half.
-
-The count is of `setup_logging` callers, not of scripts. Eleven others under
-`scripts/` — the `probe_a1_*` and `probe_a2_*` families, `probe_panel_roster`,
-`probe_reasoning_channel` — print everything and call nothing here. They are not
-evidence either way about the default; they have not been brought to the rule
-yet. (`probe_spend` is in neither count: it is a shared helper the probes import,
-not an entry point.)
+would cut such a report in half. It calls this *before* entering the seam,
+because the first call's stream is the one that stays.
 """
 import logging
 import sys

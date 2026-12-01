@@ -894,10 +894,13 @@ def test_importing_a_judge_stage_does_not_load_torch():
         "import src.eval.sufficiency.stage_a\n"
         "import src.eval.sufficiency.stage_b\n"
         "import src.eval.sufficiency.stage_c\n"
-        # The socket patch (#432) is to be imported by the entry-point seam
-        # (#433) on every run; its storage imports are deferred into the
+        # The socket patch (#432) is imported by the entry-point seam (#433) on
+        # every enabled run; its storage imports are deferred into the
         # functions that write.
         "import src.db.capture.socket_patch\n"
+        # The seam itself, which every entry point imports and
+        # `build_structured_llm` asks on every build.
+        "import src.call_log_run\n"
         "loaded = [m for m in ('torch', 'langchain_core') if m in sys.modules]\n"
         "print(','.join(loaded))\n"
     )
