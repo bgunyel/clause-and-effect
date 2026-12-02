@@ -24,6 +24,19 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   nothing and logs one INFO line saying so, and that is all the seam itself
   logs: HTTP is the caller's, unmodified. What the logging it configured lets
   through from other loggers is the paragraph's first point, not this one.
+- **Entering never raises past logging** (#451). Setting up the run — the
+  storage layer's imports, the resets, ``is_enabled()`` and the settings it reads — is
+  guarded the way every exit step is: on a failure the seam warns once, naming
+  the step, yields ``False`` with nothing warmed up or installed, and does
+  nothing at exit. No disabled line: a log that could not be opened was not
+  switched off. Before #451 the failure propagated before ``main()`` ran, so an
+  entry point that never calls a model — ``generate_chunks``, ``golden_qa`` —
+  failed on a storage layer it does not use. The warm-up is not guarded here,
+  because it cannot raise once the run is open: its one step outside its own
+  ``try`` is ``is_enabled()``, which has just answered, on settings that are
+  ``lru_cache``'d. ``setup_logging()`` is not guarded either, and that is a
+  choice: it is not the call log, it imports nothing but the standard library,
+  and it configures the channel a warning about its own failure would go out on.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
@@ -230,7 +243,8 @@ def _open_run() -> bool:
 
     The previous lifecycle's verdict and gate are lowered *first*, so that if
     anything below raises, the ``finally`` that follows acts on this run's
-    state — nothing — and not on the last run's.
+    state — nothing — and not on the last run's. It does raise, into
+    :func:`_set_up_run`, which is the only caller and the guard (#451).
     """
     global _VERDICT, _ENABLED, _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
     _VERDICT = _ENABLED = False
@@ -244,6 +258,26 @@ def _open_run() -> bool:
     reset_forgotten()
     _ENABLED = engine_module.is_enabled()
     return _ENABLED
+
+
+def _set_up_run() -> bool:
+    """
+    :func:`_open_run`, guarded: whether the run was set up (#451). On ``False``
+    the seam warns once, naming the step, and yields ``False`` with nothing
+    warmed up or installed, and its exit does nothing, because ``_ENABLED`` was
+    lowered before anything that could raise.
+
+    **Labelled "setting up", not "opening", though #451 suggested the latter**:
+    elsewhere *opening the run* is writing its ``llm_run`` row (the recorder,
+    ``pin_read``), which this step never does, and a warning that said so would
+    send a reader to the database for a fault in an import.
+    """
+    try:
+        _open_run()
+    except Exception as exc:  # noqa: BLE001 — the log never raises into a run
+        _failed("setting up the run", exc)
+        return False
+    return True
 
 
 def _install(enabled: bool, capture_attempts: bool) -> None:
@@ -335,11 +369,28 @@ def _report() -> None:
     logger.info(UNDECLARED_DEADLINES.report())
 
 
-def _failed(what: str, exc: Exception) -> None:
-    """A step of the seam failed: say so, redacted, and let the run go on."""
-    from src.db.engine import redact
+WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 
-    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, redact(exc))
+
+def _failed(what: str, exc: Exception) -> None:
+    """
+    A step of the seam failed: say so, redacted, and let the run go on.
+
+    **Never raises, and so imports the redactor inside a guard** (#451). The
+    redactor is ``src.db.engine``'s, and the failure being reported can be that
+    module failing to import; unguarded, the warning would raise out of the
+    ``except`` that called it. Then the message is withheld, for
+    :func:`~src.db.engine.redact`'s own reason when it cannot read settings:
+    a message that may quote ``DB_URL`` cannot be let through unredacted. The
+    step and the exception's class are still named.
+    """
+    try:
+        from src.db.engine import redact
+
+        detail = redact(exc)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        detail = WITHHELD_NO_REDACTOR
+    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, detail)
 
 
 def _finish_fields() -> dict | None:
@@ -423,12 +474,11 @@ async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
     global _DEPTH, _VERDICT
     outermost = _enter()
     try:
-        if outermost:
+        if outermost and _set_up_run():
             from src.db import engine as engine_module
 
-            enabled = _open_run()
             _VERDICT = await engine_module.warm_up_async()
-            _install(enabled, capture_attempts)
+            _install(_ENABLED, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # Only a normal exit reaches here; an exception in the body was
@@ -469,12 +519,11 @@ def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
     global _DEPTH, _VERDICT
     outermost = _enter()
     try:
-        if outermost:
+        if outermost and _set_up_run():
             from src.db import engine as engine_module
 
-            enabled = _open_run()
             _VERDICT = engine_module.warm_up_sync()
-            _install(enabled, capture_attempts)
+            _install(_ENABLED, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # See `call_log_run`: a normal exit only, and guarded.

@@ -1003,12 +1003,18 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
-def test_a_seam_whose_entry_raises_does_not_act_on_the_last_run(
-    enabled, events, monkeypatch, flavour
+def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_run(
+    enabled, events, monkeypatch, caplog, flavour
 ):
     """
-    After an enabled lifecycle, a second one whose gate raises must not report
-    and dispose on the first one's state: the gate is lowered before it is asked.
+    A gate that raises is a call-log failure, and the call log never raises
+    into a run (#451): the body runs, the verdict is ``False``, and one warning
+    names the step. Before #451 this test pinned the raise.
+
+    After an enabled lifecycle, the second one must not warm up, finish,
+    sweep, report or dispose on the first one's state: the gate is lowered
+    before it is asked. And no disabled line — a log that could not be opened
+    is not one that was switched off.
     """
     run_seam(flavour)
     events.clear()
@@ -1018,10 +1024,85 @@ def test_a_seam_whose_entry_raises_does_not_act_on_the_last_run(
 
     monkeypatch.setattr(engine_module, "is_enabled", broken_gate)
 
-    with pytest.raises(RuntimeError):
-        run_seam(flavour)
+    def body():
+        events.append("body")
+        assert seam.entered()
 
-    assert events == ["setup_logging"]
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        verdict = run_seam(flavour, body)
+
+    assert verdict is False
+    assert events == ["setup_logging", "body"]
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("WARNING", "Call log: setting up the run failed (RuntimeError: settings defect)."),
+    ]
+    assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
+    events, monkeypatch, caplog, flavour
+):
+    """
+    The case #451 was filed for: an entry point that makes no model call —
+    ``generate_chunks``, ``golden_qa`` — must not depend on the storage layer
+    importing. ``None`` in ``sys.modules`` makes the import raise, as a broken
+    module would. HTTP is left exactly as it was.
+    """
+    import sys
+
+    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
+
+    def body():
+        events.append("body")
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        verdict = run_seam(flavour, body)
+
+    assert verdict is False
+    assert events == ["setup_logging", "body"]
+    assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+    assert httpx.Client.send is ORIGINAL_SYNC_SEND
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        (
+            "WARNING",
+            "Call log: setting up the run failed (ModuleNotFoundError: "
+            "import of src.db.repos.ledger halted; None in sys.modules).",
+        ),
+    ]
+    assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
+    events, monkeypatch, caplog, flavour
+):
+    """
+    The guard's own warning redacts through ``src.db.engine``, so a storage
+    layer that cannot import can take the redactor down with it (#451). The
+    warning still names the step and the exception's class, and withholds the
+    message, which may quote ``DB_URL`` and cannot be redacted (#449's reason).
+    """
+    import sys
+
+    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
+    monkeypatch.setitem(sys.modules, "src.db.engine", None)
+
+    def body():
+        events.append("body")
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        verdict = run_seam(flavour, body)
+
+    assert verdict is False
+    assert events == ["setup_logging", "body"]
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        (
+            "WARNING",
+            "Call log: setting up the run failed (ModuleNotFoundError: "
+            "<message withheld: the redactor could not be loaded>).",
+        ),
+    ]
     assert not seam.entered()
 
 
