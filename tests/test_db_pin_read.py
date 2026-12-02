@@ -1084,6 +1084,63 @@ def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
         ))
 
 
+# The binding rule's equality case (#442). Deliberately **not** registered
+# numerals: the pre-registration argues that (1 − t)ⁿ never equals the level at
+# its own, so the case is reachable only through the parameters, and these are
+# written as literals to reach it. At t = 1/2 and α = 1/4, m 1, j 0, the level
+# is 1/4, and (1 − 1/2)² is exactly 1/4: the binding n is 2, and zero failures
+# of 2 have a CDF at t of 1/4, which is not below it.
+EQUALITY = dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 4), m=1, j=0, n=2)
+
+
+def test_a_declared_n_at_the_binding_rules_equality_is_refused():
+    """
+    Accepted before #442, and then zero failures at n read FAILED: k* was 0,
+    so the early stop could never fire. A declaration no outcome can pass.
+    """
+    with pytest.raises(ValueError, match="binding rule's equality"):
+        pr.validate_declaration(declaration(**EQUALITY))
+
+
+def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch):
+    """
+    The second check, behind the declaration's: unreachable through a
+    validated declaration, so it is reached by handing the walk k* = 0.
+    Without it the walk runs, ``len(unserved) == 0`` never holds after an
+    append, and the early stop is silently switched off.
+    """
+    monkeypatch.setattr(pr, "k_star", lambda n, tolerance, at: 0)
+
+    with pytest.raises(ValueError, match="k\\* is 0"):
+        read(cell())
+
+
+@pytest.mark.parametrize(
+    "row, numeral, tolerance, m, j",
+    [
+        ("| 1 | 29 | 59 |", "29", TEN, 1, 0),
+        ("| 1 | 29 | 59 |", "59", FIVE, 1, 0),
+        ("| 29 | 61 | 125 |", "61", TEN, 29, 0),
+        ("| 29 | 61 | 125 |", "125", FIVE, 29, 0),
+        ("| 12 | 53 | 107 |", "107", FIVE, 12, 0),
+        ("| 1 | 36 | 67 | 72 | 138 |", "36", TEN, 1, 1),
+        ("| 1 | 36 | 67 | 72 | 138 |", "67", TEN, 29, 1),
+        ("| 1 | 36 | 67 | 72 | 138 |", "72", FIVE, 1, 1),
+        ("| 1 | 36 | 67 | 72 | 138 |", "138", FIVE, 29, 1),
+    ],
+)
+def test_zero_failures_clear_rule_in_at_every_registered_n(row, numeral, tolerance, m, j):
+    """
+    The equality refusal never fires at a registered n: the pre-registration's
+    *"Equality never occurs"*, held at every n its tables register, so #442
+    refuses no declaration accepted before it at a registered value.
+    """
+    cites("Equality never occurs")
+    n = int(registered(row, numeral))
+
+    assert pr.bound_below(0, n, tolerance, pr.level(ALPHA, m=m, j=j)) is True
+
+
 # --------------------------------------------------------------------------
 # The positive control (§7, §8)
 # --------------------------------------------------------------------------

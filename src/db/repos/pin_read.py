@@ -114,7 +114,18 @@ def bound_below(k: int, n: int, tolerance: object, at: Fraction) -> bool:
 def binding_n(tolerance: object, at: Fraction) -> int:
     """
     **The smallest n with (1 − t)ⁿ ≤ level**, the binding rule as the re-test
-    reserve amendment last wrote it. At that n zero failures clear rule-in.
+    reserve amendment last wrote it. At that n zero failures clear rule-in,
+    **except at equality**.
+
+    Zero failures in n clear rule-in exactly when (1 − t)ⁿ < level, strictly
+    (:func:`bound_below`), so at (1 − t)ⁿ = level this n is one that zero
+    failures cannot pass: t = 1/2 at a level of 1/4 gives n = 2, and 0 of 2
+    reads FAILED (#442). The "≤" is kept anyway, because it is the registered
+    wording, and the Bonferroni amendment shows equality never occurs at the
+    registered numerals (it would need 3 to divide 10ⁿ at 10%, or 19 to divide
+    20ⁿ⁻¹ at 5%). Writing "<" here would amend the pre-registration. The case
+    is reachable only through the parameters, so it is refused where a
+    declaration is validated, :func:`validate_declaration`, and not here.
     """
     t = _probability(tolerance, what="tolerance")
     n, survival = 0, Fraction(1)
@@ -130,6 +141,11 @@ def k_star(n: int, tolerance: object, at: Fraction) -> int:
     upper bound on k non-served attempts of n + k, at the level the share is
     read at, is at or above t. A forced run stops at the non-served attempt
     that brings it there.
+
+    It is 0 when zero failures at n do not clear rule-in, the binding rule's
+    equality case of :func:`binding_n`, and the early stop then never fires.
+    :func:`validate_declaration` refuses such an n, and :func:`shape_pin_read`
+    refuses a k\\* below 1 before its walk (#442).
     """
     k = 0
     while bound_below(k, n + k, tolerance, at):
@@ -407,7 +423,9 @@ class PinDeclaration:
     - ``m``: R1's named count for the ``(model, channel)``. ``j``: the reserve
       slot, 0 at a cell's first evaluation.
     - ``n``: R2's declared n. Refused unless it is the binding rule's n for the
-      level above, so a mis-declared n is the caller's error and never a read.
+      level above, so a mis-declared n is the caller's error and never a read,
+      and refused at the binding rule's equality, where zero failures at n do
+      not clear rule-in (:func:`binding_n`, #442).
     - ``case_list``: the whole case list, in list order. ``cases``: the pinned
       tree's cases, from :func:`src.eval.pinned.load_pinned_cases`. The list
       must name exactly the tree's cases, so every id resolves only there.
@@ -490,6 +508,14 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     rule is R2 broken, a case list longer than the tree or naming a case the
     tree lacks is a case resolved against something else, and a list shorter
     than n is the case-list amendment's stop rule.
+
+    A declared n *on* the binding rule is refused too when zero failures at it
+    do not clear rule-in, which is the rule's equality case, (1 − t)ⁿ equal to
+    the level (:func:`binding_n`). Accepted, it is a declaration no outcome can
+    pass: zero failures at n read FAILED, k\\* is 0, and the early stop never
+    fires (#442). It is decided on :func:`bound_below` and not on
+    :func:`k_star`, so this refusal and the walk's own k\\* check stand
+    independently.
     """
     if not isinstance(declaration, PinDeclaration):
         raise ValueError(f"not a PinDeclaration: {declaration!r}")
@@ -504,6 +530,11 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     if d.n != binding:
         raise ValueError(
             f"declared n {d.n} is not the binding rule's n {binding} at this tolerance and level"
+        )
+    if not bound_below(0, d.n, d.tolerance, at):
+        raise ValueError(
+            f"declared n {d.n} is the binding rule's equality case: (1 − t)ⁿ equals the level "
+            f"{at}, so zero failures at n do not clear rule-in and no outcome can pass"
         )
     require_pinned_cases(d.cases)
     if isinstance(d.case_list, (str, bytes)) or not all(isinstance(c, str) for c in d.case_list):
@@ -1145,6 +1176,15 @@ def shape_pin_read(
 
     # 3. The walk.
     kstar = k_star(d.n, tolerance, at)
+    if kstar < 1:
+        # Behind validate_declaration's equality refusal, and unreachable
+        # through it (#442). At k* = 0 the early stop below, which compares
+        # the count *after* an append, can never fire, and a run would go on
+        # past every non-served attempt with nothing saying so.
+        raise ValueError(
+            f"k* is {kstar} at n {d.n}: zero failures at n do not clear rule-in, "
+            "so the early stop could never fire"
+        )
     counted: list[_Attempt] = []
     read: list[_Attempt] = []
     unserved: list[_Attempt] = []

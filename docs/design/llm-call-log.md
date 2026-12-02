@@ -2072,7 +2072,8 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   reserve slot j, R2's n, the case list and its registered sha256 arrive in a
   `PinDeclaration`, built by whoever runs acquisition. The level α/(m·2ʲ), the binding n, k\* and the
   rule-out run are computed from them. A declared n that is not the binding
-  rule's n, a float tolerance, a case list that does not name exactly the
+  rule's n, or that is but sits at the rule's equality, where (1 − t)ⁿ equals
+  the level and zero failures at n cannot rule in (#442), a float tolerance, a case list that does not name exactly the
   pinned tree's cases or does not reproduce its declared digest, and an n
   beyond the list (the stop rule) are all refused with `ValueError` before any
   query. So is a cause's reach that is not a non-empty set of
