@@ -2077,11 +2077,12 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   digest, and an n beyond the list (the stop rule) are all refused with
   `ValueError` before any query. So is a declared n at the binding rule's
   equality, where (1 − t)ⁿ equals the level and zero failures at n cannot rule
-  in (#442), and the walk refuses a k\* below 1 as a second check behind it.
-  So is a cause's reach that is not a non-empty set of
+  in (#442); at those numerals no n is admissible, since every other n is off
+  the rule. So is a cause's reach that is not a non-empty set of
   `(channel, provider)` pairs, each name canonicalised as the cell's is,
   because a reach that missed its cell on spelling would leave a pass standing
-  that the cause should lapse.
+  that the cause should lapse. Behind the equality refusal, the read refuses a
+  k\* below 1 before it touches a row, as a second check.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions

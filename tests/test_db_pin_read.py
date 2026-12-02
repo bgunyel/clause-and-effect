@@ -14,9 +14,11 @@ verbatim. So a numeral here is a literal *read from* the pre-registration, and
 an amendment that moves it turns the test red instead of leaving a stale copy
 green. The code under test takes every one of them as a parameter.
 
-**One exception, by design:** ``EQUALITY``, the binding rule's equality case
-(#442). It is reachable only off the registered numerals, so its tolerance and
-α are free-standing literals, and they are not the pre-registration's.
+**One exception, by design:** ``EQUALITIES``, the binding rule's equality case
+(#442). It is reachable only off the registered numerals, so its tolerances and
+α's are free-standing literals, and they are not the pre-registration's. Every
+test that needs the equality case reads it from there, and no other test writes
+a free-standing tolerance.
 """
 from __future__ import annotations
 
@@ -81,31 +83,46 @@ FIVE = registered("`expected_panel_size`; otherwise 5%.", "5%")
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "row, numeral, tolerance, m",
-    [
-        ("| 1 | 29 | 59 |", "29", TEN, 1),
-        ("| 1 | 29 | 59 |", "59", FIVE, 1),
-        ("| 29 | 61 | 125 |", "61", TEN, 29),
-        ("| 29 | 61 | 125 |", "125", FIVE, 29),
-        ("| 12 | 53 | 107 |", "107", FIVE, 12),
-    ],
-)
-def test_the_binding_n_is_the_registered_tables_n(row, numeral, tolerance, m):
+# Every n the registered tables give, as (row, numeral, tolerance, m, j): the
+# Bonferroni amendment's table (j = 0, by m) and the re-test reserve
+# amendment's (by j, at m = 1 and m = 29), whose j = 0 row repeats the first
+# table's m = 1 and m = 29 rows and is read here as written, not deduplicated.
+# 26 entries. The re-test rows are read at α/(m·2ʲ), not α/m (#413).
+REGISTERED_N = [
+    ("| 1 | 29 | 59 |", "29", TEN, 1, 0),
+    ("| 1 | 29 | 59 |", "59", FIVE, 1, 0),
+    ("| 2 | 36 | 72 |", "36", TEN, 2, 0),
+    ("| 2 | 36 | 72 |", "72", FIVE, 2, 0),
+    ("| 12 | 53 | 107 |", "53", TEN, 12, 0),
+    ("| 12 | 53 | 107 |", "107", FIVE, 12, 0),
+    ("| 15 | 55 | 112 |", "55", TEN, 15, 0),
+    ("| 15 | 55 | 112 |", "112", FIVE, 15, 0),
+    ("| 29 | 61 | 125 |", "61", TEN, 29, 0),
+    ("| 29 | 61 | 125 |", "125", FIVE, 29, 0),
+    ("| 0 (first test) | 29 | 61 | 59 | 125 |", "29", TEN, 1, 0),
+    ("| 0 (first test) | 29 | 61 | 59 | 125 |", "61", TEN, 29, 0),
+    ("| 0 (first test) | 29 | 61 | 59 | 125 |", "59", FIVE, 1, 0),
+    ("| 0 (first test) | 29 | 61 | 59 | 125 |", "125", FIVE, 29, 0),
+    ("| 1 | 36 | 67 | 72 | 138 |", "36", TEN, 1, 1),
+    ("| 1 | 36 | 67 | 72 | 138 |", "67", TEN, 29, 1),
+    ("| 1 | 36 | 67 | 72 | 138 |", "72", FIVE, 1, 1),
+    ("| 1 | 36 | 67 | 72 | 138 |", "138", FIVE, 29, 1),
+    ("| 2 | 42 | 74 | 86 | 152 |", "42", TEN, 1, 2),
+    ("| 2 | 42 | 74 | 86 | 152 |", "74", TEN, 29, 2),
+    ("| 2 | 42 | 74 | 86 | 152 |", "86", FIVE, 1, 2),
+    ("| 2 | 42 | 74 | 86 | 152 |", "152", FIVE, 29, 2),
+    ("| 3 | 49 | 81 | 99 | 165 |", "49", TEN, 1, 3),
+    ("| 3 | 49 | 81 | 99 | 165 |", "81", TEN, 29, 3),
+    ("| 3 | 49 | 81 | 99 | 165 |", "99", FIVE, 1, 3),
+    ("| 3 | 49 | 81 | 99 | 165 |", "165", FIVE, 29, 3),
+]
+
+
+@pytest.mark.parametrize("row, numeral, tolerance, m, j", REGISTERED_N)
+def test_the_binding_n_is_the_registered_tables_n(row, numeral, tolerance, m, j):
     expected = registered(row, numeral)
 
-    assert pr.binding_n(tolerance, pr.level(ALPHA, m=m, j=0)) == expected
-
-
-@pytest.mark.parametrize(
-    "numeral, tolerance, m",
-    [("36", TEN, 1), ("67", TEN, 29), ("72", FIVE, 1), ("138", FIVE, 29)],
-)
-def test_a_re_tests_n_is_read_at_the_reserve_level(numeral, tolerance, m):
-    """The re-test reserve amendment's j = 1 row: α/(m·2ʲ), not α/m (#413)."""
-    expected = registered("| 1 | 36 | 67 | 72 | 138 |", numeral)
-
-    assert pr.binding_n(tolerance, pr.level(ALPHA, m=m, j=1)) == expected
+    assert pr.binding_n(tolerance, pr.level(ALPHA, m=m, j=j)) == expected
 
 
 def test_the_share_bound_clears_on_no_non_served_attempt_and_not_on_one():
@@ -198,6 +215,17 @@ PINNED = PinnedCases(
 CASES_SHA256 = "3514b8848430f43104f66cf07dd920abf63178c0d8e54a1b808dcea842b720f6"
 # The same over CASES[:10], `seq 1 10`.
 CASES_10_SHA256 = "a67ddc05bce2971cf5b0ec7066691b4d432b8740e174758e08f63fb7d603f1b2"
+# The largest n the registered tables give (t = 5%, m = 29, j = 3), and a case
+# list and tree that long, so a declaration at every registered n can be
+# validated without the stop rule refusing it. Its digest is a literal taken as
+# CASES_SHA256's was, over `seq 1 165`.
+LONGEST_N = int(registered("| 3 | 49 | 81 | 99 | 165 |", "165"))
+LONG_CASES = tuple(f"gdpr_art{i}_case1" for i in range(1, LONGEST_N + 1))
+LONG_PINNED = PinnedCases(
+    tree="f" * 40,
+    cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in LONG_CASES}),
+)
+LONG_CASES_SHA256 = "07b45f773930bc8cede773e972627d6c21380f095b72ec83dac526f58c13f1c7"
 # m = 1 at 10%: the registered n.
 N = int(registered("| 1 | 29 | 59 |", "29"))
 FORCED_PIN = {"only": [VENICE], "allow_fallbacks": False, "require_parameters": True}
@@ -1091,19 +1119,39 @@ def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
 # The binding rule's equality case (#442). Deliberately **not** registered
 # numerals: the pre-registration argues that (1 − t)ⁿ never equals the level at
 # its own, so the case is reachable only through the parameters, and these are
-# written as literals to reach it. At t = 1/2 and α = 1/4, m 1, j 0, the level
-# is 1/4, and (1 − 1/2)² is exactly 1/4: the binding n is 2, and zero failures
-# of 2 have a CDF at t of 1/4, which is not below it.
-EQUALITY = dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 4), m=1, j=0, n=2)
+# written as literals to reach it. Each lands (1 − t)ⁿ exactly on α/(m·2ʲ), and
+# each tells one input of the level, or t and n, apart from the first: a
+# refusal that read its level without the reserve slot, without m, or that
+# read α for the level, accepts at least one of them (#479 round 1, W1).
+EQUALITIES = [
+    # t 1/2, level α = 1/4: (1/2)² = 1/4, n 2.
+    pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 4), m=1, j=0, n=2), id="j0-m1"),
+    # The reserve slot: α/2¹ = 1/4, so the level is 1/4 only if j is read.
+    pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 2), m=1, j=1, n=2), id="j1"),
+    # m: α/2 = 1/4, so the level is 1/4 only if m is read.
+    pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 2), m=2, j=0, n=2), id="m2"),
+    # Another t and another n: (1/4)³ = 1/64.
+    pytest.param(dict(tolerance=Fraction(3, 4), alpha=Fraction(1, 64), m=1, j=0, n=3), id="t3/4-n3"),
+]
 
 
-def test_a_declared_n_at_the_binding_rules_equality_is_refused():
+@pytest.mark.parametrize("numerals", EQUALITIES)
+def test_a_declared_n_at_the_binding_rules_equality_is_refused(numerals):
     """
     Accepted before #442, and then zero failures at n read FAILED: k* was 0,
-    so the early stop could never fire. A declaration no outcome can pass.
+    so the early stop could never fire. A declaration no outcome can pass, at
+    numerals where no other n is admissible either.
     """
-    with pytest.raises(ValueError, match="binding rule's equality"):
-        pr.validate_declaration(declaration(**EQUALITY))
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"is the binding rule's equality case: .*so zero failures at n do not clear "
+            r"rule-in and no outcome can pass\. No declared n is admissible at this "
+            r"tolerance, alpha, m and j, since every other n is off the binding rule: "
+            r"the way out is numerals off equality, which is an amendment, not a different n$"
+        ),
+    ):
+        pr.validate_declaration(declaration(**numerals))
 
 
 def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch):
@@ -1115,34 +1163,37 @@ def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch):
     """
     monkeypatch.setattr(pr, "k_star", lambda n, tolerance, at: 0)
 
-    with pytest.raises(ValueError, match="k\\* is 0"):
-        read(cell())
+    def no_ancestry(ancestor, descendant):
+        pytest.fail("ancestry was called before the k* refusal")
+
+    # A row that cannot be built: refused first, or this raises TypeError.
+    with pytest.raises(
+        ValueError,
+        match=r"^k\* is 0 at n 29: zero failures at n do not clear rule-in, so the early stop could never fire$",
+    ):
+        pr.shape_pin_read(
+            [()], (), declaration=declaration(re_test_cause=CAUSE), regime=pr.Regime.FORCED,
+            ancestry=no_ancestry,
+        )
 
 
-@pytest.mark.parametrize(
-    "row, numeral, tolerance, m, j",
-    [
-        ("| 1 | 29 | 59 |", "29", TEN, 1, 0),
-        ("| 1 | 29 | 59 |", "59", FIVE, 1, 0),
-        ("| 29 | 61 | 125 |", "61", TEN, 29, 0),
-        ("| 29 | 61 | 125 |", "125", FIVE, 29, 0),
-        ("| 12 | 53 | 107 |", "107", FIVE, 12, 0),
-        ("| 1 | 36 | 67 | 72 | 138 |", "36", TEN, 1, 1),
-        ("| 1 | 36 | 67 | 72 | 138 |", "67", TEN, 29, 1),
-        ("| 1 | 36 | 67 | 72 | 138 |", "72", FIVE, 1, 1),
-        ("| 1 | 36 | 67 | 72 | 138 |", "138", FIVE, 29, 1),
-    ],
-)
-def test_zero_failures_clear_rule_in_at_every_registered_n(row, numeral, tolerance, m, j):
+@pytest.mark.parametrize("row, numeral, tolerance, m, j", REGISTERED_N)
+def test_a_declaration_at_every_registered_n_is_accepted(row, numeral, tolerance, m, j):
     """
     The equality refusal never fires at a registered n: the pre-registration's
-    *"Equality never occurs"*, held at every n its tables register, so #442
-    refuses no declaration accepted before it at a registered value.
+    *"Equality never occurs"*, held through :func:`validate_declaration` at
+    every n its tables register, so #442 refuses no declaration accepted
+    before it at a registered value.
     """
     cites("Equality never occurs")
     n = int(registered(row, numeral))
 
-    assert pr.bound_below(0, n, tolerance, pr.level(ALPHA, m=m, j=j)) is True
+    accepted = pr.validate_declaration(declaration(
+        tolerance=tolerance, m=m, j=j, n=n,
+        case_list=LONG_CASES, case_list_sha256=LONG_CASES_SHA256, cases=LONG_PINNED,
+    ))
+
+    assert (accepted.tolerance, accepted.m, accepted.j, accepted.n) == (tolerance, m, j, n)
 
 
 # --------------------------------------------------------------------------
@@ -1686,19 +1737,23 @@ def test_a_pinned_pools_offer_is_not_organic_exposure():
     assert result.outcome is pr.Outcome.NOT_IN_POOL
 
 
-def test_the_binding_rule_s_bound_is_inclusive():
+@pytest.mark.parametrize("numerals", EQUALITIES)
+def test_the_binding_rule_s_bound_is_inclusive(numerals):
     """
     *The smallest n with (1 − t)ⁿ ≤ level.* At every registered value equality
     never occurs (the Bonferroni amendment proves it), so these values are
-    synthetic and chosen to land on it: (1/2)² = 1/4 exactly. No tolerance of
-    the pre-registration is copied here.
+    ``EQUALITIES``, synthetic and chosen to land on it. No tolerance of the
+    pre-registration is copied here.
     """
-    assert pr.binding_n(Fraction(1, 2), Fraction(1, 4)) == 2
+    e = numerals
+    assert pr.binding_n(e["tolerance"], pr.level(e["alpha"], m=e["m"], j=e["j"])) == e["n"]
 
 
-def test_a_bound_equal_to_the_tolerance_is_not_below_it():
-    """§2's *below*: at k = 0 of 2 and t = 1/2 the CDF is 1/4, so at level 1/4 the bound is t."""
-    assert pr.bound_below(0, 2, Fraction(1, 2), Fraction(1, 4)) is False
+@pytest.mark.parametrize("numerals", EQUALITIES)
+def test_a_bound_equal_to_the_tolerance_is_not_below_it(numerals):
+    """§2's *below*: at k = 0 of n the CDF at t equals the level, so the bound is t, not below it."""
+    e = numerals
+    assert pr.bound_below(0, e["n"], e["tolerance"], pr.level(e["alpha"], m=e["m"], j=e["j"])) is False
 
 
 def test_all_failures_never_bound_below_any_tolerance():

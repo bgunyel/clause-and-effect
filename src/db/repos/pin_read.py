@@ -124,8 +124,7 @@ def binding_n(tolerance: object, at: Fraction) -> int:
     wording, and the Bonferroni amendment argues that at the registered
     numerals *"Equality never occurs"* (cited, not restated, as this module
     restates none of them). Writing "<" here would amend the pre-registration.
-    The case
-    is reachable only through the parameters, so it is refused where a
+    The case is reachable only through the parameters, so it is refused where a
     declaration is validated, :func:`validate_declaration`, and not here.
     """
     t = _probability(tolerance, what="tolerance")
@@ -143,10 +142,12 @@ def k_star(n: int, tolerance: object, at: Fraction) -> int:
     read at, is at or above t. A forced run stops at the non-served attempt
     that brings it there.
 
-    It is 0 when zero failures at n do not clear rule-in, the binding rule's
-    equality case of :func:`binding_n`, and the early stop then never fires.
-    :func:`validate_declaration` refuses such an n, and :func:`shape_pin_read`
-    refuses a k\\* below 1 before its walk (#442).
+    It is 0 whenever zero failures at n do not clear rule-in: at every n short
+    of the binding n, and at the binding n itself in the rule's equality case
+    (:func:`binding_n`). The early stop then never fires.
+    :func:`validate_declaration` refuses both, the first as an n off the
+    binding rule and the second as its equality case, and
+    :func:`shape_pin_read` refuses a k\\* below 1 before it reads a row (#442).
     """
     k = 0
     while bound_below(k, n + k, tolerance, at):
@@ -515,8 +516,8 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     the level (:func:`binding_n`). Accepted, it is a declaration no outcome can
     pass: zero failures at n read FAILED, k\\* is 0, and the early stop never
     fires (#442). It is decided on :func:`bound_below` and not on
-    :func:`k_star`, so this refusal and the walk's own k\\* check stand
-    independently.
+    :func:`k_star`, so this refusal and :func:`shape_pin_read`'s own k\\*
+    check stand independently.
     """
     if not isinstance(declaration, PinDeclaration):
         raise ValueError(f"not a PinDeclaration: {declaration!r}")
@@ -535,7 +536,10 @@ def validate_declaration(declaration: PinDeclaration) -> PinDeclaration:
     if not bound_below(0, d.n, d.tolerance, at):
         raise ValueError(
             f"declared n {d.n} is the binding rule's equality case: (1 − t)ⁿ equals the level "
-            f"{at}, so zero failures at n do not clear rule-in and no outcome can pass"
+            f"{at}, so zero failures at n do not clear rule-in and no outcome can pass. "
+            "No declared n is admissible at this tolerance, alpha, m and j, since every "
+            "other n is off the binding rule: the way out is numerals off equality, which "
+            "is an amendment, not a different n"
         )
     require_pinned_cases(d.cases)
     if isinstance(d.case_list, (str, bytes)) or not all(isinstance(c, str) for c in d.case_list):
@@ -1127,6 +1131,18 @@ def shape_pin_read(
         raise ValueError("after_organic_rule_in describes a forced acquisition, not an organic read")
     tolerance = _probability(d.tolerance, what="tolerance")
     at = level(d.alpha, m=d.m, j=d.j)
+    kstar = k_star(d.n, tolerance, at)
+    if kstar < 1:
+        # Behind validate_declaration's equality refusal, and unreachable
+        # through it (#442). At k* = 0 the walk's early stop, which compares
+        # the count *after* an append, can never fire, and a run would go on
+        # past every non-served attempt with nothing saying so. Refused on the
+        # declaration's own numerals, before a row is built or ``ancestry`` is
+        # called on one (#479 round 1, N3).
+        raise ValueError(
+            f"k* is {kstar} at n {d.n}: zero failures at n do not clear rule-in, "
+            "so the early stop could never fire"
+        )
     rows = [_Attempt(*row) for row in attempt_rows]
     position = {a.attempt_id: i for i, a in enumerate(rows)}
     last_seq = _last_seqs(rows)
@@ -1175,17 +1191,7 @@ def shape_pin_read(
     else:
         cell = [a for a, kind, _ in family if kind is _Routing.ORGANIC and a.served_provider == d.provider]
 
-    # 3. The walk.
-    kstar = k_star(d.n, tolerance, at)
-    if kstar < 1:
-        # Behind validate_declaration's equality refusal, and unreachable
-        # through it (#442). At k* = 0 the early stop below, which compares
-        # the count *after* an append, can never fire, and a run would go on
-        # past every non-served attempt with nothing saying so.
-        raise ValueError(
-            f"k* is {kstar} at n {d.n}: zero failures at n do not clear rule-in, "
-            "so the early stop could never fire"
-        )
+    # 3. The walk, on the k* refused above when below 1.
     counted: list[_Attempt] = []
     read: list[_Attempt] = []
     unserved: list[_Attempt] = []
