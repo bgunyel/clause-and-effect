@@ -1873,3 +1873,81 @@ def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog):
         "provider": "Baidu", "model": HDR_1_PERMASLUG, "selected": True,
     }
     assert "pool carries its own 'model' key" in caplog.text
+
+
+# --------------------------------------------------------------------------
+# A gate that raises, and a request the client refuses (#449)
+# --------------------------------------------------------------------------
+
+
+def _a_raising_gate():
+    raise RuntimeError("settings defect")
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_raising_gate_costs_an_unmatched_request_nothing(rows, monkeypatch, client):
+    """
+    Round 2's item 3: the gate was asked before ``capture()``, so a raising
+    gate counted every request — Qdrant's included — as a lost attempt.
+    Capture is asked first now, and an unmatched request has no row to lose.
+    """
+    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    if client == "async":
+        response = asyncio.run(post_async(transport, url=GROQ))
+    else:
+        response = post_sync(transport, url=GROQ)
+
+    assert response.status_code == 200
+    assert LEDGER.failed == 0
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_raising_gate_on_a_matched_request_is_counted_under_its_own_label(
+    rows, monkeypatch, caplog, client,
+):
+    """The row is lost and counted, under ``gate`` rather than ``attempt``; the request is not."""
+    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    transport = Transport(ok)
+
+    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+        if client == "async":
+            response = asyncio.run(post_async(transport))
+        else:
+            response = post_sync(transport)
+
+    assert response.status_code == 200
+    assert "x-openrouter-metadata" not in transport.seen[0].headers
+    assert rows == []
+    assert LEDGER.failures == {"RuntimeError": 1}
+    assert "Call log write failed (gate)" in caplog.text
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_request_a_closed_client_refuses_is_no_attempt(rows, client):
+    """
+    Round 5's item 3: ``Cannot send a request, as the client has been closed``
+    is raised before any transport. It was recorded as a matched no-response
+    attempt, which inflates R-g's *no response* for a request OpenRouter never
+    received. It passes through now, uncounted, and still raises.
+    """
+    transport = Transport(ok)
+
+    async def run_async():
+        client = httpx.AsyncClient(transport=transport.async_())
+        await client.aclose()
+        await client.post(COMPLETIONS, content=b"{}")
+
+    def run_sync():
+        client = httpx.Client(transport=transport.sync())
+        client.close()
+        client.post(COMPLETIONS, content=b"{}")
+
+    with pytest.raises(RuntimeError, match="client has been closed"):
+        asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert rows == []
+    assert transport.seen == []
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)

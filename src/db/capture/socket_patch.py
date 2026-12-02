@@ -56,7 +56,13 @@ How the patch behaves, in the order #385 fixes for one matched send:
    #433) also installs the patch only when the log is enabled; this gate is the
    backstop that does not depend on its installer. Its own cost is the one :func:`llm_call` pays
    too: asking imports :mod:`src.db.engine`, and with it SQLAlchemy, once per
-   process (0.28 s, measured 2026-11-30).
+   process (0.28 s, measured 2026-11-30). The capture predicate is *evaluated*
+   before the gate — a dict lookup, and the reason is a gate that raises: its
+   loss is counted under ``gate`` only for a request that had a row to lose
+   (:func:`_begin`, #449) — but nothing is counted until the gate has said yes.
+   A client that is already closed is passed straight through before any of
+   this: httpx refuses it before any transport, so it is no attempt and is
+   not counted as one (#449).
 1. **Capture predicate.** An exact table with one row, ``openrouter.ai`` +
    ``/api/v1/chat/completions``, the host compared by ``url.host`` equality —
    never a substring, so ``openrouter.ai.evil.com`` is not OpenRouter — and no
@@ -416,11 +422,29 @@ def _begin(request: httpx.Request) -> _Pending | None:
 
     Returns ``None`` — and counts the failure — if the bookkeeping itself
     raises, so that a defect here costs the row and never the request.
+
+    **Capture is asked before the gate, and a gate that raises is counted under
+    a label of its own** (#449). Asked the other way round, a raising gate
+    counted every request in the process — Qdrant's included — as a lost
+    ``attempt``. Now a matched request's loss is counted under ``gate``, because
+    its row is what was lost. An unmatched request has no row to lose, so its
+    loss is logged at debug and not counted. That is not a silent failure: the seam asks the same
+    gate, unguarded, before it installs this patch, so a gate that raises
+    fails the entry point before any request is made. The gate still comes
+    before any *count*, so a disabled log counts nothing, matched or not.
     """
     try:
-        if not _log_enabled():
-            return None
         llm_server = capture(request)
+        try:
+            enabled = _log_enabled()
+        except Exception as exc:  # noqa: BLE001 — counted, never raised on a judged call
+            if llm_server is not None:
+                _count_failure(exc, what="gate")
+            else:
+                logger.debug("Call log gate raised on an unmatched request: %s", type(exc).__name__)
+            return None
+        if not enabled:
+            return None
         if llm_server is None:
             RUN.count_unmatched()
             return None
@@ -515,13 +539,15 @@ def _finish(
         return None
 
 
-def _count_failure(exc: BaseException) -> None:
+def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     """
     Count one lost attempt in ``LEDGER``, under the repository's own label.
 
     ``"attempt"``, the label ``record_attempt`` logs under, so a row lost
     before the repository and a row lost inside it carry one label in the log.
-    (``LEDGER.report()`` groups by exception type and shows no label at all.)
+    The one other label is ``"gate"``, for a row lost because the log's gate
+    raised (:func:`_begin`). (``LEDGER.report()`` groups by exception type and
+    shows no label at all.)
     **Guarded itself**, because every safety net in this module calls it: the
     target and the redaction read settings, and a settings failure here would
     otherwise escape the net it sits in, into a judged call. If counting fails,
@@ -531,7 +557,7 @@ def _count_failure(exc: BaseException) -> None:
         from src.db import engine as engine_module
         from src.db.repos.ledger import LEDGER
 
-        LEDGER.record_failed(exc, what="attempt", where=engine_module.safe_target())
+        LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
     except Exception:  # noqa: BLE001
         logger.exception(
             "Call log: an attempt was lost (%s) and could not be counted.",
@@ -615,6 +641,9 @@ def _record_sync(pending: _Pending, request, response, *, error, body_read) -> N
 
 def _wrap_async(original):
     async def send(self, request, *, stream=False, **kwargs):
+        if self.is_closed:
+            # Refused before any transport (#449): no attempt, so not counted.
+            return await original(self, request, stream=stream, **kwargs)
         pending = _begin(request)
         if pending is None:
             return await original(self, request, stream=stream, **kwargs)
@@ -644,6 +673,9 @@ def _wrap_async(original):
 
 def _wrap_sync(original):
     def send(self, request, *, stream=False, **kwargs):
+        if self.is_closed:
+            # Refused before any transport (#449): no attempt, so not counted.
+            return original(self, request, stream=stream, **kwargs)
         pending = _begin(request)
         if pending is None:
             return original(self, request, stream=stream, **kwargs)
