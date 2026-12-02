@@ -58,9 +58,12 @@ class PinnedCases:
     **Built only by** :func:`load_pinned_cases` (#444). A git tree hash is
     already a digest of its blobs, and the loader reads text from that tree's
     blobs and nowhere else, so ``tree`` attests ``cases`` exactly when nothing
-    but the loader can pair the two. Anything else that builds one raises
-    ``TypeError``: the direct constructor, and ``dataclasses.replace`` with a
-    changed ``tree`` or ``cases``, which builds through ``__init__`` too. The
+    but the loader can pair the two. Everything else that pairs them raises
+    ``TypeError``: the direct constructor, and ``dataclasses.replace`` or
+    ``copy.replace`` with a changed ``tree`` or ``cases``, which build
+    through ``__init__`` too. ``copy.copy`` does not call ``__init__`` and is
+    not refused, but its copy holds the same tree and the same text, so it
+    pairs nothing new. The
     guard is the ``_loader`` init-only argument, which must be the
     module-private ``_LOADER``. An init-only variable is not a field, so
     ``replace`` does not copy it, and its default of ``None`` is refused here.
@@ -131,7 +134,7 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
             blobs.append((name, sha))
     cases: dict[str, PinnedCase] = {}
     built_by: dict[str, str] = {}
-    for _name, sha in sorted(blobs):
+    for file_name, sha in sorted(blobs):
         blob = _git(repo, "cat-file", "blob", sha)
         if blob.returncode != 0:
             raise ValueError(f"cannot read blob {sha} of tree {tree}")
@@ -157,14 +160,14 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
                 if case_id in cases:
                     raise ValueError(
                         f"{case_id} at tree {tree} is built by both {built_by[case_id]} "
-                        f"and {_name}: their article_numbers build one id"
+                        f"and {file_name}: their article_numbers build one id"
                     )
-                built_by[case_id] = _name
+                built_by[case_id] = file_name
                 cases[case_id] = PinnedCase(case_id=case_id, **fields)
         except KeyError as exc:
-            raise ValueError(f"{_name} at tree {tree} is not a case file: missing {exc}") from exc
+            raise ValueError(f"{file_name} at tree {tree} is not a case file: missing {exc}") from exc
         except TypeError as exc:
-            raise ValueError(f"{_name} at tree {tree} is not a case file: {exc}") from exc
+            raise ValueError(f"{file_name} at tree {tree} is not a case file: {exc}") from exc
     return PinnedCases(tree=tree, cases=MappingProxyType(cases), _loader=_LOADER)
 
 

@@ -1,6 +1,10 @@
 """
 The pin read, the positive control, the acceptable set and failure rate against
-difficulty (#430). Nothing here connects to a database.
+difficulty (#430). Nothing here connects to a database. The pinned case
+fixtures are real git trees, built in a throwaway directory while this module
+is imported and read back through ``load_pinned_cases``, because the loader is
+the only constructor of ``PinnedCases`` and only a real tree attests its text
+(#444). So the suite runs ``git``, and a loader defect breaks its collection.
 
 Seam 2 of #427, as for the descriptive reads: **the statement** is compiled
 against the Postgres dialect and asserted as literal SQL, and **the shaping** is
@@ -241,7 +245,7 @@ def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
         return pinned_module.load_pinned_cases(tree, repo=repo)
 
 
-def pinned_cases_built_by_hand_for_a_test(case_ids) -> PinnedCases:
+def pinned_cases_built_by_hand_for_a_test(case_ids: tuple[str, ...]) -> PinnedCases:
     """
     A ``PinnedCases`` no tree holds, past the loader's guard. **Test-only**,
     and used only where :func:`pinned_tree` cannot reach: a set of ids whose

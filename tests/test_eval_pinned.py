@@ -32,7 +32,7 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def article(number: int, quotes: list[str]) -> str:
+def article(number: int | str, quotes: list[str]) -> str:
     return json.dumps(
         {
             "article_number": number,
@@ -197,11 +197,6 @@ def test_an_article_number_as_the_golden_set_writes_it_names_the_same_case(repo)
 # --------------------------------------------------------------------------
 
 
-def numbered(number, quote: str) -> str:
-    """A case file whose ``article_number`` is written exactly as given."""
-    return json.dumps({"article_number": number, "test_cases": [{"question": "q", "answer": "a", "supporting_quote": quote}]})
-
-
 @pytest.mark.parametrize(
     "first, second",
     [
@@ -215,7 +210,7 @@ def test_two_files_that_build_one_case_id_are_refused_naming_the_id_and_both_fil
     An int 5 and a string "5" build the same id. Before #444 the second file
     sorted overwrote the first, and the difficulty read counted the wrong quote.
     """
-    _, tree = commit_tier1(repo, {first: numbered(5, "FIRST quote"), second: numbered("5", "SECOND")})
+    _, tree = commit_tier1(repo, {first: article(5, ["FIRST quote"]), second: article("5", ["SECOND"])})
 
     with pytest.raises(ValueError) as refused:
         pinned.load_pinned_cases(tree, repo=repo)
