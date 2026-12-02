@@ -1134,14 +1134,16 @@ def shape_pin_read(
     kstar = k_star(d.n, tolerance, at)
     if kstar < 1:
         # Behind validate_declaration's equality refusal, and unreachable
-        # through it (#442). At k* = 0 the walk's early stop, which compares
-        # the count *after* an append, can never fire, and a run would go on
-        # past every non-served attempt with nothing saying so. Refused on the
-        # declaration's own numerals, before a row is built or ``ancestry`` is
-        # called on one (#479 round 1, N3).
+        # through it (#442). At k* = 0 zero failures at n do not clear
+        # rule-in, so no read, forced or organic, can rule in. A forced run
+        # also loses its early stop, which compares the count *after* an
+        # append and so can never fire at 0: the run would go on past every
+        # non-served attempt with nothing saying so. Refused in both regimes,
+        # on the declaration's own numerals, before a row is built or
+        # ``ancestry`` is called on one (#479 round 1, N3; round 2, W3, N7).
         raise ValueError(
             f"k* is {kstar} at n {d.n}: zero failures at n do not clear rule-in, "
-            "so the early stop could never fire"
+            "so no read can rule in, and a forced run's early stop could never fire"
         )
     rows = [_Attempt(*row) for row in attempt_rows]
     position = {a.attempt_id: i for i, a in enumerate(rows)}

@@ -14,11 +14,13 @@ verbatim. So a numeral here is a literal *read from* the pre-registration, and
 an amendment that moves it turns the test red instead of leaving a stale copy
 green. The code under test takes every one of them as a parameter.
 
-**One exception, by design:** ``EQUALITIES``, the binding rule's equality case
-(#442). It is reachable only off the registered numerals, so its tolerances and
-α's are free-standing literals, and they are not the pre-registration's. Every
-test that needs the equality case reads it from there, and no other test writes
-a free-standing tolerance.
+**Two exceptions, by design.** ``EQUALITIES``, the binding rule's equality
+case (#442), is reachable only off the registered numerals, so its tolerances
+and α's are free-standing exact literals, and they are not the
+pre-registration's. Every test that needs the equality case reads it from
+there. And the floats ``0.1`` and ``0.05`` in the tests of the float refusal
+are written to be refused, never compared against. No other test writes a
+free-standing tolerance or α.
 """
 from __future__ import annotations
 
@@ -1155,12 +1157,15 @@ def test_a_declared_n_at_the_binding_rules_equality_is_refused(numerals):
         pr.validate_declaration(declaration(**numerals))
 
 
-def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch):
+@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
+def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch, regime):
     """
     The second check, behind the declaration's: unreachable through a
-    validated declaration, so it is reached by handing the walk k* = 0.
-    Without it the walk runs, ``len(unserved) == 0`` never holds after an
-    append, and the early stop is silently switched off.
+    validated declaration, so it is reached by handing the read k* = 0. At 0
+    no read can rule in, in either regime, and a forced walk would also run
+    with ``len(unserved) == 0`` never holding after an append, its early stop
+    silently switched off. Driven in both regimes, since the reason holds in
+    both (#479 round 2, W3).
     """
     monkeypatch.setattr(pr, "k_star", lambda n, tolerance, at: 0)
 
@@ -1170,10 +1175,13 @@ def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch):
     # A row that cannot be built: refused first, or this raises TypeError.
     with pytest.raises(
         ValueError,
-        match=r"^k\* is 0 at n 29: zero failures at n do not clear rule-in, so the early stop could never fire$",
+        match=(
+            r"^k\* is 0 at n 29: zero failures at n do not clear rule-in, so no read can rule in, "
+            r"and a forced run's early stop could never fire$"
+        ),
     ):
         pr.shape_pin_read(
-            [()], (), declaration=declaration(re_test_cause=CAUSE), regime=pr.Regime.FORCED,
+            [()], (), declaration=declaration(re_test_cause=CAUSE), regime=regime,
             ancestry=no_ancestry,
         )
 
@@ -2029,6 +2037,19 @@ def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled):
 
     with pytest.raises(ValueError, match="tuples"):
         resolve(flavour().pin_read(declaration=bad, regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ancestry))
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
+
+
+@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
+def test_a_declaration_at_the_binding_rules_equality_is_refused_before_any_query(flavour, enabled, regime):
+    """
+    The equality refusal is the repository's, before it reads a row, and not
+    a query followed by a refused shaping (#479 round 2, N9).
+    """
+    at_equality = declaration(**EQUALITIES[0].values[0])
+
+    with pytest.raises(ValueError, match="binding rule's equality case"):
+        resolve(flavour().pin_read(declaration=at_equality, regime=regime, run_ids=[RUN], ancestry=ancestry))
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 

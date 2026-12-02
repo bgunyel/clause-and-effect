@@ -2082,7 +2082,7 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `(channel, provider)` pairs, each name canonicalised as the cell's is,
   because a reach that missed its cell on spelling would leave a pass standing
   that the cause should lapse. Behind the equality refusal, the read refuses a
-  k\* below 1 before it touches a row, as a second check.
+  k\* below 1 in either regime before it touches a row, as a second check.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions
