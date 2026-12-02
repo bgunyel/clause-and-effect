@@ -11,7 +11,9 @@ calls at import (``init``, ``add`` and ``write-tree`` per tree, then the
 loader's ``cat-file -t``, ``ls-tree`` and a ``cat-file`` per file of 40, 165
 and 2), measured at 0.50-0.51 s CPU, children included, over six builds on
 2026-12-02 (#483 round 1, N3). Building them lazily would move that cost to
-the first test that reads them, which nearly every full run reaches.
+the first test that reads them, and every full run reaches one: the shared
+``declaration()`` defaults to ``PINNED``, and a ``parametrize`` reads it at
+collection, so only a ``-k`` run that selects none of this module would gain.
 
 Seam 2 of #427, as for the descriptive reads: **the statement** is compiled
 against the Postgres dialect and asserted as literal SQL, and **the shaping** is
