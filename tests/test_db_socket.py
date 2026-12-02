@@ -1891,6 +1891,7 @@ def test_a_raising_gate_costs_an_unmatched_request_nothing(rows, monkeypatch, cl
     gate counted every request — Qdrant's included — as a lost attempt.
     Capture is asked first now, and an unmatched request has no row to lose.
     """
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
     monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
     transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
 
@@ -2020,3 +2021,44 @@ def test_an_openrouter_attempt_at_the_smallint_bounds_is_kept(rows, attempt):
     asyncio.run(post_async(Transport(lambda r: replay(wire, body=body))))
 
     assert rows[0].openrouter_attempt == attempt
+
+
+def test_an_install_under_a_wrapper_that_hides_ours_wraps_again(rows):
+    """
+    The residual ``_carries_mark`` states, pinned so that it is a decision and
+    not a gap: a wrapper with neither our mark nor ``__wrapped__`` hides the
+    patch, a second install wraps again, and a request writes two rows. If
+    this goes green-to-red, the install learned to see through such a wrapper,
+    and the docstring's rejection should be revisited with it.
+    """
+    original = httpx.Client.send
+
+    def opaque(self, request, **kwargs):
+        return original(self, request, **kwargs)
+
+    httpx.Client.send = opaque  # restored by `rows`' monkeypatch
+
+    socket_patch.install()
+    post_sync(Transport(ok))
+
+    assert len(rows) == 2
+    assert RUN.seam_matched == 2
+
+
+def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeypatch, caplog):
+    """No row lost, so no ``LEDGER`` count — but not silent: one warning per process."""
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    with caplog.at_level("WARNING", logger="src.db.capture.socket_patch"):
+        post_sync(transport, url=GROQ)
+        post_sync(transport, url=GROQ)
+
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.getMessage() for r in warned] == [
+        "Call log gate raised on a request the socket does not capture "
+        "(RuntimeError: settings defect); it passes through uncounted, and "
+        "further ones are logged at debug.",
+    ]
+    assert LEDGER.failed == 0

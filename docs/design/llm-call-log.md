@@ -868,8 +868,11 @@ the same way, with `read()` and `close()`. A caller that asked for
 `stream=True` reads the body itself, so its attempt row carries what the
 headers say (`http_status`, `generation_id_header`) and no body column. Those
 nulls are *not read*, not *not reported*, and nothing on the row marks it as
-streamed; its `request_seconds` is the time to the headers. No caller streams
-today, and a streaming caller is the trigger for a marker column
+streamed; its `request_seconds` is the time to the headers. The generation
+endpoint holds most of what the body carried, under `generation_id_header`,
+though the sweep reads `generation_id` only, and whether it falls back is
+[#467](https://github.com/bgunyel/clause-and-effect/issues/467)'s. No caller
+streams today, and a streaming caller is the trigger for a marker column
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 
 Whether OpenRouter sends the headers before the body on a non-streamed
@@ -1455,10 +1458,15 @@ self-detecting at the join in a way a wrong provider name never is. A disagreeme
 shows up as two columns differing, which is queryable without new vocabulary.
 
 **The `endpoints` column's shape is not fixed, and that is deliberate.** The
-permaslug is hoisted to a sibling key **only when it is constant across the
-entries**; when it is not, the entries keep their own `model` key and the sibling
-is absent. A reader tells the two apart by whether the sibling is there, so the
-anomaly is carried in the data. It is not an `assert` — nothing in the call log
+permaslug is hoisted to a sibling key **only when every entry carries the same
+string**; when they do not — two spellings, or an entry whose `model` is
+absent, `null` or not a string — the entries keep their own `model` key and the
+sibling is absent. A reader tells the two apart by whether the sibling is
+there, so the anomaly is carried in the data. One shape defeats that reading:
+a pool that carries a `model` key of its own keeps it, nothing is hoisted over
+it, and it reads exactly like a hoisted permaslug. Never observed; the socket
+warns when it writes one, and the trade is stated in `socket_patch.pool_of`
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts the writes that landed
 and did not and the reads that ran and did not (#440), how the log itself fared,
 and would acquire a second meaning with an opposite remedy. The socket names the model and the
@@ -2206,7 +2214,9 @@ Decided here, and flagged on the pull request rather than settled silently:
   nothing anyway, is declined.
 - **The hoisted permaslug's key is `model`**, the key the pool entries carry
   it under. It is defined once, as `response.HOISTED_PERMASLUG`, which the
-  socket writes with and the pin read imports (#432).
+  socket writes with and the pin read imports (#432). A pool-level key of the
+  same name reads as a hoisted permaslug; the socket warns when it writes one
+  ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 - **Which tokenizer measures *quote token count*** is not named by the
   pre-registration. The difficulty read takes a `count_tokens` callable and
   chooses none.
@@ -2642,8 +2652,8 @@ OpenRouter bodies, and none against live OpenRouter. It was mutation-swept in
 review on #432's pull request, and the mutants that survived there were filed
 as [#449](https://github.com/bgunyel/clause-and-effect/issues/449). Each is
 now pinned by a test in `tests/test_db_socket.py` or `tests/test_db_capture.py`,
-mutation-checked against the mutant it names. The entry-point seam's statements were checked against the code at the
-commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
+mutation-checked against the mutant it names. The entry-point seam's
+statements were checked against the code at the commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
 the repository and engine boundary, and by the static
 `tests/test_call_log_run_adoption.py`; no seamed run has been observed live.
 `llm_call_sync()` and the generator's one call were checked against the code

@@ -153,7 +153,10 @@ def _less_writes(call_seconds: float, write_seconds: float) -> float:
     and the difference is never negative — unless a tally is charged after the
     timer stopped, or by two overlapping writes, neither of which any caller
     does today. A negative duration would be a value the column cannot mean,
-    so it is clamped and the excess warned about rather than written.
+    so it is clamped and the excess warned about rather than written. The 0 is
+    not a measurement — the call's own seconds are unknown once the tally
+    exceeds them — and null would say so honestly, but ``call_seconds`` is
+    ``NOT NULL``; the warning is what marks the row.
     """
     if write_seconds <= call_seconds:
         return call_seconds - write_seconds

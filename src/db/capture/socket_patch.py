@@ -59,7 +59,8 @@ How the patch behaves, in the order #385 fixes for one matched send:
    process (0.28 s, measured 2026-11-30). The capture predicate is *evaluated*
    before the gate — a dict lookup, and the reason is a gate that raises: its
    loss is counted under ``gate`` only for a request that had a row to lose
-   (:func:`_begin`, #449) — but nothing is counted until the gate has said yes.
+   (:func:`_begin`, #449) — but neither seam counter, ``seam_matched`` nor
+   ``seam_unmatched``, moves until the gate has said yes.
    A client that is already closed is passed straight through before any of
    this: httpx refuses it before any transport, so it is no attempt and is
    not counted as one (#449).
@@ -379,7 +380,7 @@ def pool_of(body: Any) -> dict | None:
         return pool
     slugs = [e.get(wire.HOISTED_PERMASLUG) for e in available]
     strings = sorted({s for s in slugs if isinstance(s, str)})
-    without = sum(1 for e in available if not isinstance(e.get(wire.HOISTED_PERMASLUG), str))
+    without = sum(1 for s in slugs if not isinstance(s, str))
     if len(strings) != 1 or without:
         said = []
         if len(strings) > 1:
@@ -403,7 +404,7 @@ def pool_of(body: Any) -> dict | None:
 _SMALLINT = range(-32768, 32768)
 
 
-def _smallint(value: int | None, what: str) -> int | None:
+def _smallint(value: int | None) -> int | None:
     """
     ``value``, or ``None`` with a warning when ``SMALLINT`` cannot hold it.
 
@@ -416,7 +417,9 @@ def _smallint(value: int | None, what: str) -> int | None:
     """
     if value is None or value in _SMALLINT:
         return value
-    logger.warning("%s %d is outside SMALLINT; the column is left null.", what, value)
+    logger.warning(
+        "openrouter_metadata.attempt %d is outside SMALLINT; the column is left null.", value
+    )
     return None
 
 
@@ -460,6 +463,32 @@ def _inject(request: httpx.Request) -> bool:
     )
 
 
+# Whether an unmatched request's raising gate has been warned about yet.
+_unmatched_gate_warned = False
+
+
+def _say_unmatched_gate_failed(exc: Exception) -> None:
+    """
+    Warn the first time the gate raises on an unmatched request; debug after.
+
+    No ``LEDGER`` count: no row was lost, and the ledger's ``failed`` is read
+    as lost writes. Never silent all the same, because this patch is a
+    backstop that must not depend on its installer having asked the gate
+    first. Once per process, since every unmatched request — Qdrant's — would
+    otherwise repeat it.
+    """
+    global _unmatched_gate_warned
+    if _unmatched_gate_warned:
+        logger.debug("Call log gate raised on an unmatched request: %s", type(exc).__name__)
+        return
+    _unmatched_gate_warned = True
+    logger.warning(
+        "Call log gate raised on a request the socket does not capture (%s: %s); "
+        "it passes through uncounted, and further ones are logged at debug.",
+        type(exc).__name__, exc,
+    )
+
+
 def _begin(request: httpx.Request) -> _Pending | None:
     """
     Steps 0-4: gate, classify, count, mutate, read. ``None`` means pass through.
@@ -471,11 +500,13 @@ def _begin(request: httpx.Request) -> _Pending | None:
     a label of its own** (#449). Asked the other way round, a raising gate
     counted every request in the process — Qdrant's included — as a lost
     ``attempt``. Now a matched request's loss is counted under ``gate``, because
-    its row is what was lost. An unmatched request has no row to lose, so its
-    loss is logged at debug and not counted. That is not a silent failure: the seam asks the same
-    gate, unguarded, before it installs this patch, so a gate that raises
-    fails the entry point before any request is made. The gate still comes
-    before any *count*, so a disabled log counts nothing, matched or not.
+    its row is what was lost. An unmatched request has no row to lose, so it is
+    not counted; the first one is warned about and the rest are logged at debug
+    (:func:`_say_unmatched_gate_failed`). Under the seam it cannot happen at
+    all: the seam asks the same gate, unguarded, before it installs this
+    patch, so a gate that raises fails the entry point first. The gate still comes
+    before either seam counter, so a disabled log counts nothing, matched or
+    not.
     """
     try:
         llm_server = capture(request)
@@ -485,7 +516,7 @@ def _begin(request: httpx.Request) -> _Pending | None:
             if llm_server is not None:
                 _count_failure(exc, what="gate")
             else:
-                logger.debug("Call log gate raised on an unmatched request: %s", type(exc).__name__)
+                _say_unmatched_gate_failed(exc)
             return None
         if not enabled:
             return None
@@ -569,9 +600,7 @@ def _finish(
         row.model_alias = wire.model_of_body(body)
         row.system_fingerprint = wire.system_fingerprint_of_body(body)
         row.endpoints = pool_of(body)
-        row.openrouter_attempt = _smallint(
-            wire.openrouter_attempt_of_body(body), "openrouter_metadata.attempt"
-        )
+        row.openrouter_attempt = _smallint(wire.openrouter_attempt_of_body(body))
         row.cost = wire.cost_of_body(body)
         row.prompt_tokens = wire.prompt_tokens_of_body(body)
         row.completion_tokens = wire.completion_tokens_of_body(body)
@@ -587,9 +616,9 @@ def _finish(
 
 def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     """
-    Count one lost attempt in ``LEDGER``, under the repository's own label.
+    Count one lost attempt row in ``LEDGER``, under ``what``.
 
-    ``"attempt"``, the label ``record_attempt`` logs under, so a row lost
+    ``"attempt"`` by default, the label ``record_attempt`` logs under, so a row lost
     before the repository and a row lost inside it carry one label in the log.
     The one other label is ``"gate"``, for a row lost because the log's gate
     raised (:func:`_begin`). (``LEDGER.report()`` groups by exception type and
@@ -749,6 +778,11 @@ def _wrap_sync(original):
     return send
 
 
+# How far down a ``__wrapped__`` chain :func:`_carries_mark` looks. Any real
+# stack of wrappers is a handful deep; the bound exists only to end a cycle.
+_MAX_WRAPPED_DEPTH = 64
+
+
 def _carries_mark(send) -> bool:
     """
     Whether this patch is anywhere in ``send``'s ``__wrapped__`` chain.
@@ -757,11 +791,23 @@ def _carries_mark(send) -> bool:
     names what it wraps through ``__wrapped__`` but does not copy our
     attributes would otherwise read as unwrapped, and a second install would
     wrap again — two rows per request, ``SUM(cost)`` doubled.
-    ``functools.wraps`` copies both, so it was never the case; one that sets
-    neither cannot be seen through, and is not. The walk is bounded, because
-    a ``__wrapped__`` cycle is a foreign defect this must not hang on.
+    ``functools.wraps`` copies both, so it was never the case.
+
+    **A wrapper that sets neither cannot be seen through, and is not**: under
+    one, a second install wraps again and writes two rows per request, and
+    ``test_an_install_under_a_wrapper_that_hides_ours_wraps_again`` pins that
+    residual. **Rejected: a marker on the ``httpx`` client classes**, which
+    would see through any wrapper. It outlives the method it describes:
+    whatever restores ``send`` — a test's ``monkeypatch``, a foreign wrapper
+    that unwinds — leaves the class saying *installed* over an unwrapped
+    method, and every later install is skipped. That direction is silent
+    under-capture, the failure ``llm_run.seam_*`` exists to expose, while a
+    double wrap shows as every attempt written twice. No such wrapper exists
+    here: the one probe that wraps ``send`` runs with the patch off. The
+    walk is bounded, because a ``__wrapped__`` cycle is a foreign defect this
+    must not hang on.
     """
-    for _ in range(64):
+    for _ in range(_MAX_WRAPPED_DEPTH):
         if hasattr(send, _MARK):
             return True
         send = getattr(send, "__wrapped__", None)

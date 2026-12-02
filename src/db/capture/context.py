@@ -677,8 +677,10 @@ class RunRegistry:
     the loop blocked. It happens at most once per process, for the length of
     one build, and only in a process that sends through both clients, which
     none does today (``socket_patch``, *The writer follows the client*). Not
-    fixed: building off the loop would need ``to_thread`` here, and the sync
-    path cannot await it.
+    fixed. Building off the loop would need ``to_thread`` here, which the sync
+    path cannot await. Building eagerly at the seam's entry would remove the
+    race, but it would also make every seamed process pay for git, including
+    one that never calls a model, and that is the point of building lazily.
     """
 
     def __init__(self) -> None:
