@@ -258,10 +258,16 @@ def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
     # Held to what it was given (#483 round 1, N2): a tree missing files, as
     # under a git `core.excludesFile` that ignores *.json (#484), reads back
     # fewer cases, and every test built on it would fail without naming why.
+    # The message counts each way it can differ, so the hint about ignored
+    # files is offered only beside a missing case (#483 round 2).
     read_back = {c: v.supporting_quote for c, v in loaded.cases.items()}
+    missing = quotes.keys() - read_back.keys()
     assert read_back == quotes, (
-        f"pinned_tree read back {len(read_back)} of the {len(quotes)} cases it "
-        f"committed to tree {tree}: is git ignoring the files it wrote?"
+        f"pinned_tree read tree {tree} back unlike what it committed: "
+        f"{len(missing)} of {len(quotes)} cases missing"
+        + (" (is git ignoring the files it wrote?)" if missing else "")
+        + f", {len(read_back.keys() - quotes.keys())} extra, "
+        f"{sum(read_back[c] != q for c, q in quotes.items() if c in read_back)} with other text"
     )
     return loaded
 

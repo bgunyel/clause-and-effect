@@ -69,17 +69,34 @@ class PinnedCases:
     ``replace`` does not copy it, and its default of ``None`` is refused here.
     A field holding the sentinel was the rejected design: ``replace`` would
     copy it along and hand back an accepted object holding another tree or
-    other text. :func:`src.db.repos.pin_read.require_pinned_cases` is
-    therefore an ``isinstance`` check, and every read that takes ``cases``
-    goes through it.
+    other text.
 
-    The standard is a mistake, not an adversary: passing ``_LOADER`` by hand
-    or ``object.__setattr__`` gets past it, and is not meant to be stopped.
+    **Nor can it be subclassed**: defining a subclass raises ``TypeError``
+    (#483 round 2, G2). A subclass that overrode ``__post_init__`` would build
+    from any tree and any text and still be an instance of this class. It is
+    the test double a later suite would reach for, and the pin-read suite
+    needed one in this change. Refusing it here keeps the whole guard in the
+    class, so :func:`src.db.repos.pin_read.require_pinned_cases` stays an
+    ``isinstance`` check, and every read that takes ``cases`` goes through
+    it. An exact-type check at the read was the other way to close it, and it
+    was rejected because the subclass would still build and be passed around,
+    and the guard would then live in two places.
+
+    The standard is a mistake, not an adversary, and three deliberate routes
+    get past it and are not meant to be stopped: passing ``_LOADER`` by hand,
+    ``object.__setattr__`` on a loaded set, and ``object.__new__``, which
+    returns an instance holding no tree and no text at all.
     """
 
     tree: str
     cases: Mapping[str, PinnedCase]
     _loader: InitVar[object] = None
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        raise TypeError(
+            "PinnedCases cannot be subclassed: a subclass could build from any "
+            "tree and any text and still pass as one read by load_pinned_cases"
+        )
 
     def __post_init__(self, _loader: object) -> None:
         if _loader is not _LOADER:

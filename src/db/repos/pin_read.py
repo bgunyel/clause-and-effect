@@ -594,7 +594,9 @@ def require_pinned_cases(cases: Any) -> Any:
     An ``isinstance`` check is enough because ``PinnedCases`` cannot be built
     except by :func:`src.eval.pinned.load_pinned_cases`: its constructor, and
     ``dataclasses.replace`` through it, raise ``TypeError`` without the
-    loader's private sentinel (#444). So an instance here is one whose
+    loader's private sentinel (#444), and defining a subclass raises too
+    (#483 round 2). The deliberate routes the class names as not stopped
+    are the exception. So an instance here is one whose
     ``tree`` attests its text, and the guard this function enforces lives in
     the class.
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -197,6 +198,22 @@ def test_an_article_number_as_the_golden_set_writes_it_names_the_same_case(repo)
 # A repeated case id, and the loader as the sole constructor (#444)
 # --------------------------------------------------------------------------
 
+# The refusals' whole messages, as literals: a fragment would let the rest
+# change unread, and the rest says what to do instead (#483 round 2, N5).
+ONLY_BY_THE_LOADER = (
+    "PinnedCases is built only by load_pinned_cases, so that its tree "
+    "attests its text; read the tree instead of building one"
+)
+NO_SUBCLASS = (
+    "PinnedCases cannot be subclassed: a subclass could build from any "
+    "tree and any text and still pass as one read by load_pinned_cases"
+)
+
+
+def whole(message: str) -> str:
+    """A ``pytest.raises`` pattern that matches ``message`` and nothing longer."""
+    return f"^{re.escape(message)}$"
+
 
 @pytest.mark.parametrize(
     "first, second",
@@ -216,10 +233,12 @@ def test_two_files_that_build_one_case_id_are_refused_naming_the_id_and_both_fil
     with pytest.raises(ValueError) as refused:
         pinned.load_pinned_cases(tree, repo=repo)
 
-    message = str(refused.value)
-    assert "gdpr_art5_case1" in message
-    assert first in message
-    assert second in message
+    # Whole, so the files cannot swap: the earlier in name order is named
+    # first (#483 round 2, N5).
+    assert str(refused.value) == (
+        f"gdpr_art5_case1 at tree {tree} is built by both {first} "
+        f"and {second}: their article_numbers build one id"
+    )
 
 
 @pytest.mark.parametrize(
@@ -235,8 +254,19 @@ def test_the_loader_is_the_only_constructor(loader):
     """``tree`` attests ``cases`` only if nothing else can pair the two."""
     case = pinned.PinnedCase("gdpr_art5_case1", "q", "a", "working-copy text")
 
-    with pytest.raises(TypeError, match="only by load_pinned_cases"):
+    with pytest.raises(TypeError, match=whole(ONLY_BY_THE_LOADER)):
         pinned.PinnedCases(tree="f" * 40, cases={"gdpr_art5_case1": case}, **loader)
+
+
+def test_a_subclass_cannot_be_defined():
+    """
+    A subclass that skipped the guard would build from any tree and any text
+    and still pass ``require_pinned_cases``'s ``isinstance`` (#483 round 2, G2).
+    """
+    with pytest.raises(TypeError, match=whole(NO_SUBCLASS)):
+        class TestDouble(pinned.PinnedCases):
+            def __post_init__(self, _loader: object) -> None:
+                pass
 
 
 @pytest.mark.parametrize("replace", [dataclasses.replace, copy.replace], ids=["dataclasses", "copy"])
@@ -256,7 +286,7 @@ def test_replace_cannot_repoint_a_loaded_set_at_another_tree_or_other_text(repo,
         "nothing": {},
     }[change]
 
-    with pytest.raises(TypeError, match="only by load_pinned_cases"):
+    with pytest.raises(TypeError, match=whole(ONLY_BY_THE_LOADER)):
         replace(loaded, **changes)
 
 
