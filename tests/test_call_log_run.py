@@ -1041,13 +1041,15 @@ def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_ru
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
-    events, monkeypatch, caplog, flavour
+    enabled, events, monkeypatch, caplog, flavour
 ):
     """
     The case #451 was filed for: an entry point that makes no model call —
     ``generate_chunks``, ``golden_qa`` — must not depend on the storage layer
     importing. ``None`` in ``sys.modules`` makes the import raise, as a broken
-    module would. HTTP is left exactly as it was.
+    module would. HTTP is left exactly as it was, and on an enabled log, so
+    that the absence of ``warm_up`` from the events is evidence and not the
+    disabled log's own short cut.
     """
     import sys
 
@@ -1075,7 +1077,7 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
-    events, monkeypatch, caplog, flavour
+    enabled, events, monkeypatch, caplog, flavour
 ):
     """
     The guard's own warning redacts through ``src.db.engine``, so a storage
@@ -1085,6 +1087,11 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     """
     import sys
 
+    # Two modules, because each breaks one thing. The ledger fails the set-up.
+    # ``src.db.engine`` fails only the redactor's import: the set-up's own
+    # ``from src.db import engine`` is answered from the package's attribute
+    # and never consults ``sys.modules`` — which is also why the ledger is
+    # needed, since this one alone fails nothing.
     monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
     monkeypatch.setitem(sys.modules, "src.db.engine", None)
 
@@ -1104,6 +1111,27 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
         ),
     ]
     assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ledger_that_cannot_import_still_leaves_the_run_fresh(
+    enabled, events, monkeypatch, flavour
+):
+    """
+    An earlier lifecycle can leave the socket patch on, and the patch writes
+    under ``RUN``; so a set-up that fails at the ledger must already have reset
+    the run, or the body's attempts land under the last lifecycle's run row
+    (#451's review). The body reads ``RUN`` as the patch would.
+    """
+    import sys
+
+    run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
+    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
+
+    seen = []
+    run_seam(flavour, lambda: seen.append((RUN.written, RUN.seam_matched)))
+
+    assert seen == [(False, 0)]
 
 
 # --------------------------------------------------------------------------

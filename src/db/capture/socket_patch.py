@@ -536,9 +536,12 @@ def _begin(request: httpx.Request) -> _Pending | None:
     ``attempt``. Now a matched request's loss is counted under ``gate``, because
     its row is what was lost. An unmatched request has no row to lose, so it is
     not counted; the first one is warned about and the rest are logged at debug
-    (:func:`_say_unmatched_gate_failed`). Under the seam it cannot happen at
-    all: the seam asks the same gate, unguarded, before it installs this
-    patch, so a gate that raises fails the entry point first. The gate still comes
+    (:func:`_say_unmatched_gate_failed`). Under the seam it can happen only
+    in a process that entered the seam before: the seam asks the same gate
+    before it installs this patch, and since #451 a gate that raises there is
+    warned about and leaves the patch off rather than failing the entry point,
+    so the patch is on only if an earlier lifecycle installed it, and the
+    installer never uninstalls. The gate still comes
     before either seam counter, so a disabled log counts nothing, matched or
     not.
     """

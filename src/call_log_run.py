@@ -32,7 +32,7 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   switched off. Before #451 the failure propagated before ``main()`` ran, so an
   entry point that never calls a model — ``generate_chunks``, ``golden_qa`` —
   failed on a storage layer it does not use. The warm-up is not guarded here,
-  because it cannot raise once the run is open: its one step outside its own
+  because it cannot raise once the run is set up: its one step outside its own
   ``try`` is ``is_enabled()``, which has just answered, on settings that are
   ``lru_cache``'d. ``setup_logging()`` is not guarded either, and that is a
   choice: it is not the call log, it imports nothing but the standard library,
@@ -173,6 +173,8 @@ WIRE_LINE = (
     "and no llm_attempt row is written."
 )
 
+WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
+
 _DEPTH = 0
 _VERDICT = False
 _ENABLED = False
@@ -237,43 +239,40 @@ def _enter() -> bool:
     return outermost
 
 
-def _open_run() -> bool:
-    """
-    Make the run fresh and say whether the log is enabled. Outermost only.
-
-    The previous lifecycle's verdict and gate are lowered *first*, so that if
-    anything below raises, the ``finally`` that follows acts on this run's
-    state — nothing — and not on the last run's. It does raise, into
-    :func:`_set_up_run`, which is the only caller and the guard (#451).
-    """
-    global _VERDICT, _ENABLED, _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
-    _VERDICT = _ENABLED = False
-    _BEFORE_SWEEP = _PASSED_BEFORE_SWEEP = None
-    from src.db import engine as engine_module
-    from src.db.capture.context import reset_run, reset_forgotten
-    from src.db.repos.ledger import reset_ledger
-
-    reset_run()
-    reset_ledger()
-    reset_forgotten()
-    _ENABLED = engine_module.is_enabled()
-    return _ENABLED
-
-
 def _set_up_run() -> bool:
     """
-    :func:`_open_run`, guarded: whether the run was set up (#451). On ``False``
-    the seam warns once, naming the step, and yields ``False`` with nothing
-    warmed up or installed, and its exit does nothing, because ``_ENABLED`` was
-    lowered before anything that could raise.
+    Make the run fresh and read the gate, guarded: whether the run was set up
+    (#451). Outermost only. On ``False`` the seam warns once, naming the step,
+    and yields ``False`` with nothing warmed up or installed, and its exit does
+    nothing.
+
+    The previous lifecycle's verdict and gate are lowered *first*, outside the
+    ``try``, so that whatever below raises, the ``finally`` that follows acts on
+    this run's state — nothing — and not on the last run's. Each register is
+    reset right after its own import, not after all three, so a ledger that
+    cannot import still leaves ``RUN`` fresh: an earlier lifecycle in the
+    process may have left the socket patch on, and it would otherwise go on
+    writing attempt rows under that lifecycle's run (#451's review).
 
     **Labelled "setting up", not "opening", though #451 suggested the latter**:
     elsewhere *opening the run* is writing its ``llm_run`` row (the recorder,
     ``pin_read``), which this step never does, and a warning that said so would
     send a reader to the database for a fault in an import.
     """
+    global _VERDICT, _ENABLED, _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
+    _VERDICT = _ENABLED = False
+    _BEFORE_SWEEP = _PASSED_BEFORE_SWEEP = None
     try:
-        _open_run()
+        from src.db.capture.context import reset_run, reset_forgotten
+
+        reset_run()
+        reset_forgotten()
+        from src.db.repos.ledger import reset_ledger
+
+        reset_ledger()
+        from src.db import engine as engine_module
+
+        _ENABLED = engine_module.is_enabled()
     except Exception as exc:  # noqa: BLE001 — the log never raises into a run
         _failed("setting up the run", exc)
         return False
@@ -292,7 +291,7 @@ def _install(enabled: bool, capture_attempts: bool) -> None:
     the process may have left the patch on, and then the counters are taken
     whatever this one did. ``_COUNTING`` is read only on an enabled log, and on
     that path this is the one place that assigns it, every time — which is why
-    ``_open_run`` does not lower it: a reset nothing can read is a line no test
+    ``_set_up_run`` does not lower it: a reset nothing can read is a line no test
     can tell from its absence.
     """
     global _COUNTING
@@ -367,9 +366,6 @@ def _report() -> None:
     logger.info(seam_counters_line(_PASSED_BEFORE_SWEEP) if _COUNTING else SOCKET_OFF_LINE)
     logger.info(UNATTRIBUTED.report())
     logger.info(UNDECLARED_DEADLINES.report())
-
-
-WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 
 
 def _failed(what: str, exc: Exception) -> None:

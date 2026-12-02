@@ -688,7 +688,12 @@ standard library.
 
 - **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
   `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
-  starts fresh; then the warm-up; then `socket_patch.install()` **if
+  starts fresh, and the gate `is_enabled()` is read. That set-up is guarded
+  (#451): if an import, a reset or the gate raises, the seam logs one warning,
+  *Call log: setting up the run failed (…)*, yields `False`, warms up and
+  installs nothing and does nothing at exit — and the body runs, so an entry
+  point that never calls a model does not depend on the storage layer
+  importing. Then the warm-up; then `socket_patch.install()` **if
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit
   inside that wrapper, writing the metadata header and awaiting the attempt
