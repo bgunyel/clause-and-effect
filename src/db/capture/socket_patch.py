@@ -91,6 +91,19 @@ How the patch behaves, in the order #385 fixes for one matched send:
    way to see headers when the body read raises: httpx closes the response and
    re-raises, so the ``Response`` never reaches a plain wrapper (#385, *Headers
    on a raised body read*). Only public API is used.
+
+   **A caller that asked for ``stream=True`` gets a row of headers only.**
+   The caller reads the body, so the socket cannot: ``cost``, the tokens, the
+   served provider and every other body column are null on that row although
+   the stream carried them, and ``request_seconds`` is the time to the
+   headers, not to the last byte. That bends *null means the provider did
+   not report it*, and nothing on the row says it was streamed — a reader
+   cannot tell it from a body that reported nothing. **Stated rather than
+   fixed (#449)**: no caller streams today. The generation endpoint holds
+   most of what the body carried, under ``generation_id_header`` — though
+   the enrichment sweep reads ``generation_id`` only, and whether it falls
+   back to the header's is #467's. A streaming caller is the trigger for a
+   marker column.
 6. **Parse, write the row inline, then return — or re-raise with a bare
    ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
    outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is
@@ -152,6 +165,16 @@ builds both engines, against :mod:`src.db.engine`'s *only one is ever built*.
 No such caller exists: ``openrouter`` builds the client its caller's method
 calls for, and the judge path calls ``ainvoke``. It is accepted rather than
 guarded, because the alternative is dropping that request's row.
+
+**The async writer assumes one event loop per process**, the precondition
+:mod:`src.db.engine` states for the judge path, and the socket extends it to
+bare requests (#449). A process that sends through ``httpx.AsyncClient``
+under two separate ``asyncio.run`` calls writes the second loop's attempts
+through a pool holding connections of the first, closed, loop. Those rows are
+lost and counted, never raised. No entry point does this: each is one
+``asyncio.run(main())`` inside the seam. *Not measured* — there was no live
+asyncpg where it was found. Tying the writer to the running loop is the fix
+if an entry point ever needs two.
 
 Import cost: ``httpx`` (0.08 s) and the stdlib-only capture modules. The models
 and repositories — SQLAlchemy — are imported inside the functions that write,
