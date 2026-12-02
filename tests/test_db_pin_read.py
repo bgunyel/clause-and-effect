@@ -27,7 +27,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import json
 import logging
+import re
+import subprocess
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -43,6 +47,7 @@ from sqlalchemy.dialects import postgresql
 from src.db import engine as engine_module
 from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, reset_ledger
 from src.db.repos import pin_read as pr
+from src.eval import pinned as pinned_module
 from src.eval.pinned import PinnedCase, PinnedCases
 
 PREREGISTRATION = (
@@ -205,11 +210,53 @@ def ancestry(ancestor: str, descendant: str) -> bool:
     return HISTORY.index(ancestor) <= HISTORY.index(descendant)
 
 
+def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
+    """
+    ``quotes``, keyed by case id, committed to a throwaway git tree and read
+    back through :func:`src.eval.pinned.load_pinned_cases`.
+
+    The loader is the only constructor of ``PinnedCases`` (#444), so a fixture
+    is a real tree whose hash attests its text. Each case id is
+    ``gdpr_art<N>_case<i>`` and an article's positions run 1, 2, … in the
+    order given, because that is the only way a tree can name it; a set of ids
+    no tree can hold is refused here rather than built.
+    """
+    articles: dict[str, list[str]] = {}
+    for case_id, quote in quotes.items():
+        number, position = re.fullmatch(r"gdpr_art(\d+)_case(\d+)", case_id).groups()
+        articles.setdefault(number, []).append(quote)
+        assert int(position) == len(articles[number]), f"no tree holds {case_id} as given"
+    with tempfile.TemporaryDirectory() as directory:
+        repo = Path(directory)
+        for number, article_quotes in articles.items():
+            cases = [{"question": "q", "answer": "a", "supporting_quote": q} for q in article_quotes]
+            (repo / f"article_{number}_test_cases.json").write_text(
+                json.dumps({"article_number": number, "test_cases": cases}), encoding="utf-8"
+            )
+        for args in (["init", "-q"], ["add", "-A"]):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        tree = subprocess.run(
+            ["git", "write-tree"], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        return pinned_module.load_pinned_cases(tree, repo=repo)
+
+
+def pinned_cases_built_by_hand_for_a_test(case_ids) -> PinnedCases:
+    """
+    A ``PinnedCases`` no tree holds, past the loader's guard. **Test-only**,
+    and used only where :func:`pinned_tree` cannot reach: a set of ids whose
+    positions skip, as a registered draw's do. It reaches for the loader's
+    private sentinel, which the guard does not try to stop (#444).
+    """
+    return PinnedCases(
+        tree="f" * 40,
+        cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in case_ids}),
+        _loader=pinned_module._LOADER,
+    )
+
+
 CASES = tuple(f"gdpr_art{i}_case1" for i in range(1, 41))
-PINNED = PinnedCases(
-    tree="f" * 40,
-    cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in CASES}),
-)
+PINNED = pinned_tree({c: "a quote" for c in CASES})
 # The digest a declaration carries for CASES: its ids joined with "\n" and no
 # trailing newline, as the pre-registration takes its own. A literal, taken
 # outside Python with `printf '%s' "$(printf 'gdpr_art%s_case1\n' $(seq 1 40))"
@@ -224,10 +271,7 @@ CASES_10_SHA256 = "a67ddc05bce2971cf5b0ec7066691b4d432b8740e174758e08f63fb7d603f
 # CASES_SHA256's was, over `seq 1 165`.
 LONGEST_N = int(registered("| 3 | 49 | 81 | 99 | 165 |", "165"))
 LONG_CASES = tuple(f"gdpr_art{i}_case1" for i in range(1, LONGEST_N + 1))
-LONG_PINNED = PinnedCases(
-    tree="f" * 40,
-    cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in LONG_CASES}),
-)
+LONG_PINNED = pinned_tree({c: "a quote" for c in LONG_CASES})
 LONG_CASES_SHA256 = "07b45f773930bc8cede773e972627d6c21380f095b72ec83dac526f58c13f1c7"
 # m = 1 at 10%: the registered n.
 N = int(registered("| 1 | 29 | 59 |", "29"))
@@ -1109,7 +1153,7 @@ def test_a_malformed_declaration_is_refused(fields, message):
 
 
 def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
-    short = PinnedCases(tree="f" * 40, cases=MappingProxyType({c: PINNED.cases[c] for c in CASES[:10]}))
+    short = pinned_tree({c: "a quote" for c in CASES[:10]})
 
     with pytest.raises(ValueError, match="stop rule"):
         pr.validate_declaration(declaration(
@@ -1383,15 +1427,10 @@ def test_a_forced_and_an_organic_read_of_one_cell_are_two_reads_of_it():
 # --------------------------------------------------------------------------
 
 
-QUOTES = PinnedCases(
-    tree="e" * 40,
-    cases=MappingProxyType(
-        {
-            "gdpr_art5_case1": PinnedCase("gdpr_art5_case1", "q", "a", "one two three"),
-            "gdpr_art6_case1": PinnedCase("gdpr_art6_case1", "q", "a", "one"),
-        }
-    ),
-)
+QUOTES = pinned_tree({"gdpr_art5_case1": "one two three", "gdpr_art6_case1": "one"})
+# QUOTES's tree, a literal taken outside Python: the two files `pinned_tree`
+# writes, hashed with `git hash-object -w` and joined with `git mktree`.
+QUOTES_TREE = "1ce8e5ebfd52e0a8ea6ec5c5551f74c93eaec684"
 
 
 def words(quote: str) -> int:
@@ -1436,7 +1475,7 @@ def test_failures_are_pooled_across_providers_per_case_in_difficulty_order():
         pr.DifficultyPoint(case_id="gdpr_art6_case1", quote_tokens=1, n_served=1, n_failed=0),
         pr.DifficultyPoint(case_id="gdpr_art5_case1", quote_tokens=3, n_served=2, n_failed=1),
     )
-    assert result.tree == "e" * 40
+    assert result.tree == QUOTES_TREE
 
 
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
@@ -2280,10 +2319,9 @@ def test_the_case_list_digest_reproduces_a_digest_the_pre_registration_registers
     formula itself. A trailing newline, another join or another encoding
     would each refuse the registered draw at its registered digest.
     """
-    pinned = PinnedCases(
-        tree="f" * 40,
-        cases=MappingProxyType({c: PinnedCase(c, "q", "a", "a quote") for c in REGISTERED_DRAW}),
-    )
+    # Hand-built: the draw names gdpr_art6_case2 without gdpr_art6_case1, and
+    # the case list must name exactly the tree's cases, so no tree holds it.
+    pinned = pinned_cases_built_by_hand_for_a_test(REGISTERED_DRAW)
 
     declared = pr.validate_declaration(
         declaration(case_list=REGISTERED_DRAW, case_list_sha256=REGISTERED_DRAW_SHA256, cases=pinned)

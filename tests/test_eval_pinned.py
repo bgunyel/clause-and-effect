@@ -10,6 +10,7 @@ pinned tree out of this repository's object store.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from pathlib import Path
@@ -189,3 +190,73 @@ def test_an_article_number_as_the_golden_set_writes_it_names_the_same_case(repo)
     _, tree = commit_tier1(repo, {"article_05_test_cases.json": as_text})
 
     assert list(pinned.load_pinned_cases(tree, repo=repo).cases) == ["gdpr_art5_case1"]
+
+
+# --------------------------------------------------------------------------
+# A repeated case id, and the loader as the sole constructor (#444)
+# --------------------------------------------------------------------------
+
+
+def numbered(number, quote: str) -> str:
+    """A case file whose ``article_number`` is written exactly as given."""
+    return json.dumps({"article_number": number, "test_cases": [{"question": "q", "answer": "a", "supporting_quote": quote}]})
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("article_05_test_cases.json", "article_5_test_cases.json"),
+        # Names that share nothing: the id comes from the number inside, not the file.
+        ("article_alpha_test_cases.json", "article_omega_test_cases.json"),
+    ],
+)
+def test_two_files_that_build_one_case_id_are_refused_naming_the_id_and_both_files(repo, first, second):
+    """
+    An int 5 and a string "5" build the same id. Before #444 the second file
+    sorted overwrote the first, and the difficulty read counted the wrong quote.
+    """
+    _, tree = commit_tier1(repo, {first: numbered(5, "FIRST quote"), second: numbered("5", "SECOND")})
+
+    with pytest.raises(ValueError) as refused:
+        pinned.load_pinned_cases(tree, repo=repo)
+
+    message = str(refused.value)
+    assert "gdpr_art5_case1" in message
+    assert first in message
+    assert second in message
+
+
+def test_the_loader_is_the_only_constructor():
+    """``tree`` attests ``cases`` only if nothing else can pair the two."""
+    case = pinned.PinnedCase("gdpr_art5_case1", "q", "a", "working-copy text")
+
+    with pytest.raises(TypeError, match="only by load_pinned_cases"):
+        pinned.PinnedCases(tree="f" * 40, cases={"gdpr_art5_case1": case})
+
+
+@pytest.mark.parametrize("change", ["tree", "cases"])
+def test_replace_cannot_repoint_a_loaded_set_at_another_tree_or_other_text(repo, change):
+    """
+    ``dataclasses.replace`` builds through ``__init__``, so a guard that only
+    copied a field along would hand back an accepted object with a different
+    tree or different text.
+    """
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+    other = {
+        "tree": "f" * 40,
+        "cases": {"gdpr_art5_case1": pinned.PinnedCase("gdpr_art5_case1", "q1", "a1", "edited")},
+    }[change]
+
+    with pytest.raises(TypeError, match="only by load_pinned_cases"):
+        dataclasses.replace(loaded, **{change: other})
+
+
+def test_a_loaded_set_is_accepted_by_the_reads(repo):
+    """The control for the refusals above: what the loader returns still passes."""
+    from src.db.repos.pin_read import require_pinned_cases
+
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+
+    assert require_pinned_cases(loaded) is loaded
