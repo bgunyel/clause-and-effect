@@ -24,6 +24,31 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   nothing and logs one INFO line saying so, and that is all the seam itself
   logs: HTTP is the caller's, unmodified. What the logging it configured lets
   through from other loggers is the paragraph's first point, not this one.
+- **Entering never raises past logging** (#451). Setting up the run — the
+  storage layer's imports, the resets, ``is_enabled()`` and the settings it reads — is
+  guarded the way every exit step is: on a failure the seam warns once, naming
+  the step, yields ``False`` with nothing warmed up or installed, and does
+  nothing at exit. No disabled line: a log that could not be set up was not
+  switched off. Before #451 the failure propagated before ``main()`` ran, so an
+  entry point that never calls a model — ``generate_chunks``, ``golden_qa`` —
+  failed on a storage layer it does not use. **The trade, for an entry point
+  that does call a model** (#451's review, round 1): the failure is moved, not
+  removed. ``llm_call`` and ``llm_call_sync`` import the same storage layer and
+  ask the same gate, unguarded, so the body's first model call raises what
+  entering used to — after the body has done whatever work comes before it,
+  where before #451 nothing had run. Guarding the wrappers is #491's, and
+  the yielded ``False`` is no way round it until then: it is also what every
+  clone with no ``DB_URL`` gets, and the seam exposes nothing that tells the
+  two apart, so an entry point that refused on it would refuse every unlogged
+  run, not only a broken one (#451's review round 2). ``test_a_body_that_calls_a_model_still_raises_at_the_call``
+  pins the raise, and #491 flips it. The warm-up is not guarded here, because it cannot
+  raise once the run is set up: the one step outside its own ``try`` that can
+  is ``is_enabled()``, which has just answered, on settings that are
+  ``lru_cache``'d; the rest are a clock, arithmetic and a log line whose
+  target, ``safe_target()``, never raises. ``setup_logging()`` is not guarded
+  either, and that is a choice: it is not the call log, it imports nothing but
+  the standard library, and it configures the channel a warning about its own
+  failure would go out on.
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
@@ -51,7 +76,21 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   attempted: every row writer gates on ``is_enabled()``. The two registers do
   not — ``stage_call`` counts whether or not a row will be written — but with
   no row written their counts describe no row, and the warning ``stage_call``
-  logs on each stage's first is what a disabled run shows.
+  logs on each stage's first is what a disabled run shows. Nor after a set-up
+  that failed (#451), where nothing can have been written either, by another
+  route: a storage layer that cannot import fails each writer's own import of
+  it, and a gate that raises fails each writer's own gate — the wrappers raise
+  at the call (the trade above), and a socket patch an earlier lifecycle left
+  on passes the request through untouched, counting a matched one's lost row
+  and warning once. The one exception is a reset that raised, and the resets
+  are in-memory counters: then the gate was never asked, and on an enabled log
+  the body's model calls, and a patch an earlier lifecycle left on, write rows
+  that no exit finishes or reports — under the earlier lifecycle's run row,
+  already finished, if the reset that raised was ``reset_run`` (review round
+  3, N13) — through an engine they build and no exit
+  disposes, so its pool is held until the process ends. Accepted rather than
+  acted on, because acting on a partial set-up would mean an exit that guesses
+  which steps ran.
 
 **``finish_run`` is the normal path's and never the ``finally``'s.** A run with
 no ``finished_at`` is a run that did not finish (``statements.finish_run``), and
@@ -160,6 +199,11 @@ WIRE_LINE = (
     "and no llm_attempt row is written."
 )
 
+WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
+WITHHELD_NO_REDACTOR_MODULE = (
+    "<message withheld: the redactor could not be loaded>; the import named {name}"
+)
+
 _DEPTH = 0
 _VERDICT = False
 _ENABLED = False
@@ -224,26 +268,51 @@ def _enter() -> bool:
     return outermost
 
 
-def _open_run() -> bool:
+def _set_up_run() -> bool:
     """
-    Make the run fresh and say whether the log is enabled. Outermost only.
+    Make the run fresh and read the gate, guarded: whether the run was set up
+    (#451). Outermost only. On ``False`` the seam warns once, naming the step,
+    and yields ``False`` with nothing warmed up or installed, and its exit does
+    nothing.
 
-    The previous lifecycle's verdict and gate are lowered *first*, so that if
-    anything below raises, the ``finally`` that follows acts on this run's
-    state — nothing — and not on the last run's.
+    The previous lifecycle's verdict and gate are lowered *first*, outside the
+    ``try``, so that whatever below raises, the first import included, the
+    ``finally`` that follows acts on this run's state — nothing — and not on the
+    last run's. The registers are reset as soon as their module has imported,
+    each before the next step is tried: ``RUN`` and the two forgotten-context
+    registers before the ledger is imported, the ledger before the gate is
+    asked. Each is still counted into after a later step fails. An earlier
+    lifecycle may have left the socket patch on, and it writes attempt rows
+    under ``RUN`` and counts a raising gate into the ledger; ``stage_call``
+    counts into the forgotten registers whether or not a row is written. A
+    stale ``RUN`` would put this run's attempts under the last run's row, and a
+    stale ledger or forgotten register swallows the first-of-its-kind warning,
+    which is all a failed set-up shows of either (#451's self-review, and
+    review round 1).
+
+    **Labelled "setting up", not "opening", though #451 suggested the latter**:
+    elsewhere *opening the run* is writing its ``llm_run`` row (the recorder,
+    ``pin_read``), which this step never does, and a warning that said so would
+    send a reader to the database for a fault in an import.
     """
     global _VERDICT, _ENABLED, _BEFORE_SWEEP, _PASSED_BEFORE_SWEEP
     _VERDICT = _ENABLED = False
     _BEFORE_SWEEP = _PASSED_BEFORE_SWEEP = None
-    from src.db import engine as engine_module
-    from src.db.capture.context import reset_run, reset_forgotten
-    from src.db.repos.ledger import reset_ledger
+    try:
+        from src.db.capture.context import reset_run, reset_forgotten
 
-    reset_run()
-    reset_ledger()
-    reset_forgotten()
-    _ENABLED = engine_module.is_enabled()
-    return _ENABLED
+        reset_run()
+        reset_forgotten()
+        from src.db.repos.ledger import reset_ledger
+
+        reset_ledger()
+        from src.db import engine as engine_module
+
+        _ENABLED = engine_module.is_enabled()
+    except Exception as exc:  # noqa: BLE001 — the log never raises into a run
+        _failed("setting up the run", exc)
+        return False
+    return True
 
 
 def _install(enabled: bool, capture_attempts: bool) -> None:
@@ -258,7 +327,7 @@ def _install(enabled: bool, capture_attempts: bool) -> None:
     the process may have left the patch on, and then the counters are taken
     whatever this one did. ``_COUNTING`` is read only on an enabled log, and on
     that path this is the one place that assigns it, every time — which is why
-    ``_open_run`` does not lower it: a reset nothing can read is a line no test
+    ``_set_up_run`` does not lower it: a reset nothing can read is a line no test
     can tell from its absence.
     """
     global _COUNTING
@@ -336,10 +405,32 @@ def _report() -> None:
 
 
 def _failed(what: str, exc: Exception) -> None:
-    """A step of the seam failed: say so, redacted, and let the run go on."""
-    from src.db.engine import redact
+    """
+    A step of the seam failed: say so, redacted, and let the run go on.
 
-    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, redact(exc))
+    **Never raises, and so imports the redactor inside a guard** (#451). The
+    redactor is ``src.db.engine``'s, and the failure being reported can be that
+    module failing to import; unguarded, the warning would raise out of the
+    ``except`` that called it. Then the message is withheld, for
+    :func:`~src.db.engine.redact`'s own reason when it cannot read settings:
+    a message that may quote ``DB_URL`` cannot be let through unredacted. The
+    step and the exception's class are still named, and for an ``ImportError``
+    so is ``exc.name`` (#451's review round 1, N4), worded as the module the
+    failing import named, because that is all it is: the module that could
+    not load for a ``ModuleNotFoundError``, but for ``from m import x`` with no
+    ``x`` it is ``m``, which loaded (review round 3, N12). That is #451's own
+    case, it is a module's name and cannot quote the URL, and without it the
+    warning says an import failed
+    and not which.
+    """
+    try:
+        from src.db.engine import redact
+
+        detail = redact(exc)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+        detail = WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+    logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, detail)
 
 
 def _finish_fields() -> dict | None:
@@ -415,20 +506,22 @@ async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
     ``capture_attempts=False`` leaves the socket patch off, for an entry point
     whose own wrapper of ``send`` measures the wire (module docstring).
 
-    ``True`` means the log connected. ``False`` collapses two states — *disabled*
-    and *enabled but unreachable* — into the one a caller deciding whether to
-    run unlogged cares about: no rows. It is not "unreachable"; the install is
-    gated on ``is_enabled()`` and a ``False`` here does not mean no patch.
+    ``True`` means the log connected. ``False`` collapses three states —
+    *disabled*, *enabled but unreachable*, and *not set up* (#451: the storage
+    layer did not import, or the gate raised) — into the one a caller deciding
+    whether to run unlogged cares about: no rows, but for the one case the
+    module docstring's ``finally`` paragraph names. It is not "unreachable";
+    the install is gated on ``is_enabled()`` and a ``False`` here does not mean
+    no patch.
     """
     global _DEPTH, _VERDICT
     outermost = _enter()
     try:
-        if outermost:
+        if outermost and _set_up_run():
             from src.db import engine as engine_module
 
-            enabled = _open_run()
             _VERDICT = await engine_module.warm_up_async()
-            _install(enabled, capture_attempts)
+            _install(_ENABLED, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # Only a normal exit reaches here; an exception in the body was
@@ -469,12 +562,11 @@ def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
     global _DEPTH, _VERDICT
     outermost = _enter()
     try:
-        if outermost:
+        if outermost and _set_up_run():
             from src.db import engine as engine_module
 
-            enabled = _open_run()
             _VERDICT = engine_module.warm_up_sync()
-            _install(enabled, capture_attempts)
+            _install(_ENABLED, capture_attempts)
         yield _VERDICT
         if outermost and _ENABLED:
             # See `call_log_run`: a normal exit only, and guarded.
