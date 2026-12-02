@@ -1121,8 +1121,8 @@ def test_a_declared_n_beyond_the_case_list_is_the_stop_rule():
 # its own, so the case is reachable only through the parameters, and these are
 # written as literals to reach it. Each lands (1 − t)ⁿ exactly on α/(m·2ʲ), and
 # each tells one input of the level, or t and n, apart from the first: a
-# refusal that read its level without the reserve slot, without m, or that
-# read α for the level, accepts at least one of them (#479 round 1, W1).
+# refusal that read its level without the reserve slot, without m, read α for
+# the level, or read a fixed t, accepts at least one of them (#479 round 1, W1).
 EQUALITIES = [
     # t 1/2, level α = 1/4: (1/2)² = 1/4, n 2.
     pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 4), m=1, j=0, n=2), id="j0-m1"),
@@ -1130,8 +1130,9 @@ EQUALITIES = [
     pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 2), m=1, j=1, n=2), id="j1"),
     # m: α/2 = 1/4, so the level is 1/4 only if m is read.
     pytest.param(dict(tolerance=Fraction(1, 2), alpha=Fraction(1, 2), m=2, j=0, n=2), id="m2"),
-    # Another t and another n: (1/4)³ = 1/64.
-    pytest.param(dict(tolerance=Fraction(3, 4), alpha=Fraction(1, 64), m=1, j=0, n=3), id="t3/4-n3"),
+    # Another t and another n: (3/4)³ = 27/64. t is below 1/2, so a refusal
+    # that read t = 1/2 in its place, (1/2)³ = 8/64, would accept it.
+    pytest.param(dict(tolerance=Fraction(1, 4), alpha=Fraction(27, 64), m=1, j=0, n=3), id="t1/4-n3"),
 ]
 
 
