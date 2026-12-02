@@ -24,7 +24,10 @@ clauses take ``Exception``, because a tuple of named types was narrower than
 test asserts on the error itself because a ``parametrize`` over no entry points
 skips: an enumeration that found nothing would otherwise read as nothing wrong.
 The floor tests fail beside it, naming the same error, and do not skip, for the
-same reason. ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
+same reason. Every other computation over the trees at import is held to the
+same "never": ``_read_the_tree`` is the one function that computes anything at
+import, and ``SEND_PATCHERS`` reports a file it cannot read as an error too
+(#494 review round 4, N11). ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
 recorded trade of #444's, so a git-less ``pytest tests/`` still stops there.
 
 **Which seam is derived too**: a file that calls ``asyncio.run`` runs a loop and
@@ -75,19 +78,40 @@ sys``).
 **The boundary is a rule, not a list** (#494 review round 3, G4). Three
 rounds of review each found a spelling the classifier read as sync, and each
 was added to a list of what it still could not read, which claimed to be closed
-over a set that is not. So the boundary is stated instead. The classifier
-reads every name above **wherever the file spells it whole**: as a name, an
-attribute, an imported name (aliased or not, relative or not), or a string
-that is a dotted name or a ``module:attr`` path ending in it. What falls outside
-is outside by that rule and not by oversight: a name the file never spells
-whole (``"run_" + "forever"``, an object reached through another object as in
-``vars(sys)["modules"]``), code held in a string (``exec``), and a loop library
-not named here. That is CLAUDE.md's stopping rule for these guards — an
-evasion earns a rule only if it is a shape an agent would plausibly write by
-accident, and these are written only on purpose. ``LOOP_SHAPES`` pins the
-trades, and pins the measured evasions as ``UNREADABLE:`` rows, as examples
-of the boundary and not as the boundary: the next one found is covered by the
-rule whether or not it gets a row.
+over a set that is not. So the boundary is stated instead, and stated per
+kind of name, because the spellings read differ by kind and a rule that
+said "every name, every spelling" was itself untrue of the code (round 4,
+G5). The classifier reads a name **where the file spells it whole**, in these
+forms and no others:
+
+- a loop name or an importer (``run_until_complete``, ``run_forever``,
+  ``Runner``, ``import_module``, ``__import__``): as a name or attribute in an
+  expression, an imported name (aliased or not, relative or not), or a string
+  that is the name or a dotted or ``module:attr`` name ending in it;
+- asyncio's ``run``: as an attribute rooted at ``asyncio`` anywhere but the call
+  ``asyncio.run(...)``, or a dotted or ``module:attr`` string that starts at
+  ``asyncio`` and ends in ``run``;
+- ``asyncio`` and its submodules: as a name or attribute used as an object, a
+  dunder reached on one, an aliased ``import``, or any absolute
+  ``from asyncio`` import;
+- ``sys.modules``: as that attribute, ``from sys import modules``, or ``sys``
+  imported under an alias;
+- ``anyio``, ``trio`` and ``uvloop``: as an import.
+
+A string naming ``asyncio``, a submodule or ``sys.modules`` is deliberately
+**not** read: ``logging.getLogger("asyncio")`` is how a probe quiets asyncio's
+logging, and reading the string would refuse it. Nor is the bare string
+``"run"``, an argparse choice far more often than a loop. Everything else is
+outside by this rule and not by oversight: a name reached only through a
+string of that kind (``pkgutil.resolve_name("asyncio").run``), through another
+object (``getattr(sys, "modules")``, ``vars(sys)["modules"]``), or built at
+run time (``"run_" + "forever"``); code held in a string (``exec``); and a
+loop library not named here. That is CLAUDE.md's stopping rule for these
+guards — an evasion earns a rule only if it is a shape an agent would
+plausibly write by accident, and these are written only on purpose.
+``LOOP_SHAPES`` pins the trades, and pins measured evasions as
+``UNREADABLE:`` rows, as examples of the boundary and not as the boundary:
+the next one found is covered by the rule whether or not it gets a row.
 
 **There is no exemption list, and there will not be one.** Every entry point
 adopts the seam, which costs a third of a second where it is unnecessary: no
@@ -157,13 +181,18 @@ after each widening #494's review asked for. **The trade**: a file that has ``"s
 ``send=`` keyword for an unrelated reason, assigns to some other object's
 ``send``, or defines a ``send`` method of its own is asked to state
 ``capture_attempts=`` too. That costs one keyword and never a permission.
-**The boundary is the loop rule's**: ``send`` is read wherever the file spells
-it whole, as an attribute in an assignment target, a ``send=`` keyword, a
-``send`` defined anywhere in a class body, its ``if``, ``try`` and ``with``
-blocks included, or a string that is ``"send"`` or a dotted
-name ending in it; a name built at run time (``"se" + "nd"``) is outside, by
-that rule. ``SEND_SHAPES`` pins the trade, and pins the measured evasion as an
-example and not as the boundary.
+**The boundary is stated the same way**: ``send`` is read where the file spells
+it whole, in these forms and no others — an attribute named ``send`` bound by
+any statement (``=``, annotated, augmented, a ``for`` or ``with ... as``
+target), on any receiver; a ``send=`` keyword; any binding of the name
+``send`` in a class body (``def``, ``class``, assignment, ``for``,
+``with ... as``, ``except ... as``, ``import``, a walrus, a ``match``
+capture), in its ``if``, ``try`` and ``with`` blocks too, never in a nested
+definition or a comprehension, whose names are their own; and a string that
+is ``"send"`` or ends in ``".send"``, whatever precedes it, so the literal part
+of ``f"{base}.send"`` is read. A name built at run time
+(``"se" + "nd"``) is outside, by that rule. ``SEND_SHAPES`` pins the trades,
+and pins the measured evasion as an example and not as the boundary.
 """
 import ast
 import asyncio
@@ -511,36 +540,44 @@ def _seams_entered(tree: ast.Module) -> list[tuple[str, str, ast.AST]]:
     return found
 
 
-def _assignment_targets(node: ast.AST) -> list[ast.AST]:
-    if isinstance(node, ast.Assign):
-        return node.targets
-    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-        return [node.target]
-    return []
-
-
 def _names_send(value: object) -> bool:
     return isinstance(value, str) and (value == "send" or value.endswith(".send"))
 
 
+def _binds_send(node: ast.AST) -> bool:
+    """Whether ``node`` binds the name ``send``, by any statement that binds a name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == "send"
+    if isinstance(node, ast.Name):
+        return node.id == "send" and isinstance(node.ctx, ast.Store)
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name.split(".")[0]) == "send"
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name == "send"
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == "send"
+    return False
+
+
+# A comprehension's names are its own, as a nested definition's are.
+_OWN_SCOPES = (*_DEFINITIONS, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
 def _defines_send(body: list[ast.stmt]) -> bool:
     """
-    Whether a class body defines ``send``, by ``def`` or by assignment,
-    anywhere in it: under an ``if``, ``try`` or ``with`` too, since those run
-    when the class body does (#495's second shape). Not inside a nested
-    definition, whose body is not the class's.
+    Whether a class body binds ``send``, by any binding: ``def``, ``class``,
+    assignment, ``for``, ``with ... as``, ``except ... as``, ``import``, a
+    walrus, a ``match`` capture (#494 review round 4, G5). Anywhere in the
+    body, under an ``if``, ``try`` or ``with`` too, since those run when the
+    class body does (#495's second shape); never inside a nested definition or
+    a comprehension, whose names are not the class's.
     """
     stack = list(body)
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "send":
+        if _binds_send(node):
             return True
-        if any(
-            isinstance(part, ast.Name) and part.id == "send"
-            for target in _assignment_targets(node) for part in ast.walk(target)
-        ):
-            return True
-        if not isinstance(node, _DEFINITIONS):
+        if not isinstance(node, _OWN_SCOPES):
             stack.extend(ast.iter_child_nodes(node))
     return False
 
@@ -548,7 +585,7 @@ def _defines_send(body: list[ast.stmt]) -> bool:
 def _send_writes(tree: ast.Module) -> list[str]:
     """
     Every place the file may write a ``send`` attribute, by line, for the
-    failure to name: an assignment to an
+    failure to name: any binding of an
     attribute named ``send``, on any receiver however spelled; a string
     anywhere that is ``"send"`` or ends in ``".send"`` (``setattr``,
     ``patch.object``, the dotted ``mock.patch("httpx.AsyncClient.send")``, a
@@ -558,10 +595,10 @@ def _send_writes(tree: ast.Module) -> list[str]:
     """
     writes = []
     for node in ast.walk(tree):
-        for target in _assignment_targets(node):
-            for part in ast.walk(target):
-                if isinstance(part, ast.Attribute) and part.attr == "send":
-                    writes.append((node.lineno, f"an assignment to `{ast.unparse(part)}`"))
+        # Any statement that binds an attribute named `send` stores to it: `=`,
+        # annotated, augmented, a `for` or `with ... as` target, any receiver.
+        if isinstance(node, ast.Attribute) and node.attr == "send" and isinstance(node.ctx, ast.Store):
+            writes.append((node.lineno, f"an assignment to `{ast.unparse(node)}`"))
         if isinstance(node, ast.Constant) and _names_send(node.value):
             writes.append((node.lineno, f"the string {node.value!r}"))
         if isinstance(node, ast.keyword) and node.arg == "send":
@@ -591,7 +628,37 @@ def _choices(tree: ast.Module) -> set[object]:
     return {_capture_attempts(call) for _, _, call in _seams_entered(tree)}
 
 
-TREES, ENUMERATION_ERRORS = _enumerate(REPO_ROOT)
+def _send_patchers(trees: dict[str, ast.Module]) -> tuple[list[str], list[str]]:
+    """
+    ``(the files that may write send, errors)``. Runs at import, like the
+    enumeration, so it never raises either: ``_send_writes`` builds its texts
+    with ``ast.unparse``, which recurses, and a target the parser accepts can
+    be deep enough to exceed the recursion limit (#494 review round 4, N11).
+    """
+    patchers, errors = [], []
+    for path, tree in trees.items():
+        try:
+            if _patches_send(tree):
+                patchers.append(path)
+        except Exception as error:
+            errors.append(f"{path}: {type(error).__name__} while reading its writes to `send`: {error}")
+    return patchers, errors
+
+
+def _read_the_tree(
+    root: Path, lister: Callable[[Path], list[str]] = _git_ls_files,
+) -> tuple[dict[str, ast.Module], list[str], list[str]]:
+    """
+    ``(trees, send patchers, errors)``: everything this module computes at
+    import, in one place, so that "never raises at import" is a property of one
+    function and a test can drive it.
+    """
+    trees, errors = _enumerate(root, lister)
+    patchers, send_errors = _send_patchers(trees)
+    return trees, patchers, errors + send_errors
+
+
+TREES, SEND_PATCHERS, ENUMERATION_ERRORS = _read_the_tree(REPO_ROOT)
 ENTRY_POINTS = list(TREES)
 
 
@@ -695,6 +762,27 @@ def test_a_lister_that_raises_anything_is_reported(tmp_path):
     assert errors == [
         "`git ls-files` could not run: UnicodeDecodeError: 'utf-8' codec can't decode "
         "byte 0xe9 in position 0: invalid continuation byte",
+    ]
+
+
+def test_a_file_whose_send_writes_cannot_be_read_is_reported(tmp_path):
+    """
+    N11 of #494's review: a ``….send = 1`` target 1,000 attributes deep parses,
+    and then ``ast.unparse`` raises ``RecursionError``. At import that was a
+    collection error, which ``79aaf8a`` did not have; it is an error string now.
+    """
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "deep.py").write_text(
+        "x" + ".a" * 1_000 + ".send = 1\nif __name__ == '__main__':\n    main()\n",
+    )
+
+    trees, patchers, errors = _read_the_tree(tmp_path, lambda root: ["scripts/deep.py"])
+
+    assert list(trees) == ["scripts/deep.py"]
+    assert patchers == []
+    assert errors == [
+        "scripts/deep.py: RecursionError while reading its writes to `send`: "
+        "maximum recursion depth exceeded",
     ]
 
 
@@ -1130,6 +1218,12 @@ LOOP_SHAPES = {
         "import sys as s\ns.modules['asyncio'].run(f())\n",
         "unrecognised",
     ),
+    # N10 of #494's review: a relative import of a local module named asyncio
+    # is not asyncio, so it is not read as `from asyncio`.
+    "a local module named asyncio, imported relatively": (
+        "from .asyncio import Semaphore\nSemaphore()\n",
+        "sync",
+    ),
     # Not from asyncio, which the `from asyncio` rule reads on its own: this
     # row is the only one that reaches the aliased-name rule by itself.
     "a loop name from-imported under an alias": (
@@ -1144,6 +1238,21 @@ LOOP_SHAPES = {
     # as sync, by the rule the docstring states — a name not spelled whole in
     # the file, code held in a string, or a library not named. The next
     # evasion found is covered by that rule whether or not it gets a row.
+    # The deliberate non-read: a string naming asyncio is not read, because
+    # this is how a probe quiets asyncio's logging (round 4, G5).
+    "a logger named asyncio beside asyncio.run": (
+        "import asyncio, logging\nlogging.getLogger('asyncio').setLevel(logging.WARNING)\n"
+        "async def f():\n    pass\nasyncio.run(f())\n",
+        "loop",
+    ),
+    "UNREADABLE: asyncio reached through a string naming it": (
+        "import pkgutil\npkgutil.resolve_name('asyncio').run(f())\n",
+        "sync",
+    ),
+    "UNREADABLE: sys.modules reached through getattr on sys": (
+        "import sys\ngetattr(sys, 'modules')['asyncio'].run(f())\n",
+        "sync",
+    ),
     "UNREADABLE: a loop library not named here": (
         "import curio\ncurio.run(f)\n",
         "sync",
@@ -1253,6 +1362,20 @@ SEND_SHAPES = {
         "import httpx\nhttpx.Client.send += wrapped\n",
         True,
     ),
+    # G5's sweep: every statement that binds an attribute, not only `=`.
+    "a for target": (
+        "import httpx\nfor httpx.Client.send in [wrapped]:\n    pass\n",
+        True,
+    ),
+    "a with-as target": (
+        "import httpx\nwith wrapping() as httpx.AsyncClient.send:\n    main()\n",
+        True,
+    ),
+    # The guard: deleting `send` is not writing it.
+    "a del of send": (
+        "import httpx\ndel httpx.Client.send\n",
+        False,
+    ),
     "one target of a tuple assignment": (
         "import httpx\nhttpx.Client.send, other = wrapped, None\n",
         True,
@@ -1318,6 +1441,56 @@ SEND_SHAPES = {
         "    except ImportError:\n        send = wrapped\n",
         True,
     ),
+    # G5 of #494's review: the class body binds `send` by any binding, not
+    # only by `def` and assignment.
+    "a class body that binds send by from-import": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    from wrappers import timed_send as send\n",
+        True,
+    ),
+    "a class body that binds send in a for": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    for send in [wrapped]:\n        pass\n",
+        True,
+    ),
+    "a class body that binds send by walrus": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    (send := wrapped)\n",
+        True,
+    ),
+    "a class body that binds send by with-as": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    with wrapping() as send:\n        pass\n",
+        True,
+    ),
+    "a class body that binds send by except-as": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    try:\n        pass\n    except Exception as send:\n        pass\n",
+        True,
+    ),
+    "a class body that binds send by a match capture": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    match wrapped:\n        case send:\n            pass\n",
+        True,
+    ),
+    "a class body that binds send by a match star": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    match wrapped:\n"
+        "        case [*send]:\n            pass\n",
+        True,
+    ),
+    "a class body that binds send by a match mapping rest": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    match wrapped:\n"
+        "        case {**send}:\n            pass\n",
+        True,
+    ),
+    "a class body that binds send by a dotted import": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    import send.helpers\n",
+        True,
+    ),
+    # The guard: reading `send` in a class body is not binding it.
+    "a class body that reads a send it does not bind": (
+        "class Mailer:\n    handler = send\n",
+        False,
+    ),
+    # The guard: a comprehension's variable is the comprehension's, not the class's.
+    "a comprehension variable named send in a class body": (
+        "class Mailer:\n    names = [send for send in ('a', 'b')]\n",
+        False,
+    ),
     # The guard: a `send` local to one of the class's methods is not the class's.
     "a send local to a method is not the class's": (
         "class Mailer:\n    def deliver(self):\n        send = print\n        send('x')\n",
@@ -1328,6 +1501,10 @@ SEND_SHAPES = {
         True,
     ),
     # The guard on the string rule: a word that merely contains send is not one.
+    "the literal part of an f-string target": (
+        "from unittest import mock\nwith mock.patch(f'{base}.send'):\n    main()\n",
+        True,
+    ),
     "prose that mentions send": (
         "\"\"\"Times each send.\"\"\"\nimport logging\n"
         "logging.getLogger(__name__).info('sending %s', 'resend')\n",
@@ -1378,9 +1555,6 @@ SEND_SHAPES = {
 def test_a_write_to_send_is_found_by_any_spelling_that_names_it(shape):
     source, expected = SEND_SHAPES[shape]
     assert _patches_send(ast.parse(source)) is expected
-
-
-SEND_PATCHERS = [path for path, tree in TREES.items() if _patches_send(tree)]
 
 
 def test_the_send_patchers_are_found():
