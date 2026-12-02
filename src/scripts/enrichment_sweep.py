@@ -31,8 +31,9 @@ which the sweep's line names, or when the call log counted a failure during
 the sweep that the sweep does not account for. That last is the one a report
 cannot show: the repository answers a working set it could not read with
 ``[]``, the same answer as *nothing pending*, so a sweep over an unreadable log
-ends with nothing stopped. The ledger counted it, and the seam's exit report
-prints the ledger's line (#436's review round 2, F6).
+ends with nothing stopped. The ledger counted it — as a failed read since
+#440, so the command counts read failures with write failures — and the seam's
+exit report prints the ledger's line (#436's review round 2, F6).
 
 **A set-aside row does not fail the command** (review round 3, C9). The
 ledger counts its refused write, as it must count every write that did not
@@ -82,9 +83,12 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
         )
         return 1
 
-    failed_before = LEDGER.failed
+    # Reads too (#440): the working set's read is booked as a read, and its
+    # failure answers ``[]`` — the same as nothing pending — so the ledger's
+    # read count is the only place it shows.
+    failed_before = LEDGER.failed + LEDGER.reads_failed
     report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
-    unaccounted = LEDGER.failed - failed_before - report.set_aside
+    unaccounted = LEDGER.failed + LEDGER.reads_failed - failed_before - report.set_aside
     if unaccounted > 0:
         logger.warning(
             "Enrichment sweep: the call log counted %d failure(s) during the sweep "

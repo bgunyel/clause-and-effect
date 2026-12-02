@@ -20,6 +20,7 @@ was there.
 """
 import asyncio
 import inspect
+import logging
 import uuid
 from decimal import Decimal
 from enum import Enum
@@ -947,6 +948,18 @@ READ_METHODS = [
     ("identity_floor", {}),
 ]
 
+# Each read's name in its failure warning, written out (#478's review round 1,
+# F2): a read that passed another read's name, or none, would say so here.
+READ_LABELS = {
+    "attempts_per_call": "attempts per call",
+    "bypass_by_entry_point": "bypass count",
+    "true_cost_per_run": "true cost per run",
+    "joint_refusal": "joint refusal",
+    "provider_variance": "provider variance",
+    "generation_id_agreement": "generation-id agreement",
+    "identity_floor": "identity floor",
+}
+
 
 @pytest.fixture(autouse=True)
 def _clean_ledger():
@@ -1039,17 +1052,18 @@ def test_no_read_reaches_a_database_under_pytest(flavour, method, kwargs):
     did not run must not look like a read that found nothing.
     """
     assert resolve(getattr(flavour(), method)(**kwargs)) is None
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 @pytest.mark.parametrize("method, kwargs", READ_METHODS)
 def test_a_failed_read_is_none_and_counted_never_raised_or_empty(
-    flavour, enabled, monkeypatch, method, kwargs
+    flavour, enabled, monkeypatch, caplog, method, kwargs
 ):
     """
     A zero bypass count must mean *nothing bypassed*, never *the database was
     down* (#7 §7). So a failed read returns ``None``, which no shaped result
-    is, and counts itself in ``LEDGER``.
+    is, and counts itself in ``LEDGER`` — as a read, never as a write (#440),
+    and says so as a read.
     """
     def explode():
         raise OSError("connection refused")
@@ -1057,8 +1071,14 @@ def test_a_failed_read_is_none_and_counted_never_raised_or_empty(
     monkeypatch.setattr(engine_module, "get_sync_engine", explode)
     monkeypatch.setattr(engine_module, "get_async_engine", explode)
 
-    assert resolve(getattr(flavour(), method)(**kwargs)) is None
-    assert LEDGER.failed == 1
+    with caplog.at_level(logging.WARNING):
+        assert resolve(getattr(flavour(), method)(**kwargs)) is None
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Call log read failed ({READ_LABELS[method]}) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
+        "Further failures of this kind are counted, not logged."
+    ]
+    assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 
 def test_a_read_executes_its_statement_and_returns_the_shaped_rows(
@@ -1070,6 +1090,8 @@ def test_a_read_executes_its_statement_and_returns_the_shaped_rows(
 
     assert floor == reads.IdentityFloor(by_status={}, n_identified=3, n_no_response=1)
     assert len(connection.executed) == 1
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
     assert "FROM llm_attempt GROUP BY llm_attempt.http_status" in sql(connection.executed[0])
 
 
@@ -1115,13 +1137,13 @@ def test_a_row_the_shaping_cannot_read_fails_the_read_and_never_the_caller(
     answering(monkeypatch, flavour, [[(200, 0)]])
 
     assert resolve(flavour().identity_floor()) is None
-    assert LEDGER.failed == 1
+    assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
 
 def test_a_server_that_is_not_a_name_raises_to_the_caller_before_any_query(flavour, enabled):
     with pytest.raises(ValueError, match="llm_server is not a string"):
         resolve(flavour().attempts_per_call(llm_server=None))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_a_server_given_as_an_enum_member_reaches_the_shaping_as_its_value(
@@ -1139,7 +1161,7 @@ def test_an_empty_candidate_set_raises_to_the_caller_before_any_query(flavour, e
     """A caller's bug, raised where it was made, not absorbed as a failed read."""
     with pytest.raises(ValueError, match="empty candidate set"):
         resolve(flavour().joint_refusal(candidate_sets={MINIMAX: [()]}))
-    assert LEDGER.attempted == 0
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 def test_a_read_takes_one_snapshot_for_all_of_its_statements(flavour, enabled, monkeypatch):

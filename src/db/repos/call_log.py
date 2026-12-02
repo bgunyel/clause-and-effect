@@ -20,9 +20,15 @@ ignore it, which is the common case and the reason the return type is a plain
 ``bool``.
 
 The acceptance reads (#429) return their shaped result, or ``None`` when the
-read did not run, and count a failure in the same ledger. That is the ledger
-:meth:`pending_enrichment` already reports to, so a read that fails shows in
-the run's ledger line as a write that did not land. The exception is every read
+read did not run, and count themselves in the same ledger **as reads**: a read
+that ran through :meth:`~src.db.repos.ledger.WriteLedger.record_read`, one that
+failed through :meth:`~src.db.repos.ledger.WriteLedger.record_read_failed`,
+whose first warning of a kind says *read*. So do the sweep's two working-set
+reads, :meth:`pending_enrichment` and :meth:`newest_pending`. Until #440 a
+failed read was booked as a failed write, and a process that only read
+reported a write lost that was never attempted; a read now never moves a write
+count, and the run's line reports the two apart. A read skipped because the
+log is disabled books nothing. The exception to *nothing raises* is every read
 that takes a parameter: ``attempts_per_call`` raises ``ValueError`` on an
 ``llm_server`` that is not a name, ``joint_refusal`` on a malformed candidate
 set, and the reads of #430 (:mod:`src.db.repos.pin_read`) on a malformed
@@ -197,7 +203,8 @@ class AsyncCallLog:
 
         An empty list is also the correct answer when there is nothing pending,
         and the two are not distinguished — a sweep that cannot reach the
-        database has nothing to do either way, and the ledger records the miss.
+        database has nothing to do either way, and the ledger records the miss
+        as a failed read (#440), which the standalone command's exit code reads.
         """
         if not engine_module.is_enabled():
             return []
@@ -205,28 +212,34 @@ class AsyncCallLog:
             statement = statements.pending_enrichment(llm_server, limit=limit)
             async with engine_module.get_async_engine().connect() as conn:
                 result = await conn.execute(statement)
-                return [tuple(row) for row in result.all()]
+                rows = [tuple(row) for row in result.all()]
         except Exception as exc:
-            LEDGER.record_failed(
+            LEDGER.record_read_failed(
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        LEDGER.record_read()
+        return rows
 
     async def newest_pending(self, llm_server: str) -> str | None:
         """
         The newest pending attempt's generation id
         (:func:`~src.db.repos.statements.newest_pending`), or ``None`` when
-        there is none or the read failed, which the ledger counts.
+        there is none or the read failed, which the ledger counts as a read.
         """
         if not engine_module.is_enabled():
             return None
         try:
             statement = statements.newest_pending(llm_server)
             async with engine_module.get_async_engine().connect() as conn:
-                return (await conn.execute(statement)).scalar()
+                newest = (await conn.execute(statement)).scalar()
         except Exception as exc:
-            LEDGER.record_failed(exc, what="newest pending", where=engine_module.safe_target())
+            LEDGER.record_read_failed(
+                exc, what="newest pending", where=engine_module.safe_target()
+            )
             return None
+        LEDGER.record_read()
+        return newest
 
     async def enrich_attempts(
         self, writes: Sequence[statements.EnrichmentWrite]
@@ -454,10 +467,12 @@ class AsyncCallLog:
                 for statement in build():
                     result = await conn.execute(statement)
                     row_sets.append([tuple(row) for row in result.all()])
-            return shape(*row_sets)
+            shaped = shape(*row_sets)
         except Exception as exc:
-            LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+            LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        LEDGER.record_read()
+        return shaped
 
     async def _write(self, build: Callable[..., Executable], *args: Any, what: str) -> bool:
         """
@@ -529,12 +544,14 @@ class SyncCallLog:
         try:
             statement = statements.pending_enrichment(llm_server, limit=limit)
             with engine_module.get_sync_engine().connect() as conn:
-                return [tuple(row) for row in conn.execute(statement).all()]
+                rows = [tuple(row) for row in conn.execute(statement).all()]
         except Exception as exc:
-            LEDGER.record_failed(
+            LEDGER.record_read_failed(
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        LEDGER.record_read()
+        return rows
 
     def newest_pending(self, llm_server: str) -> str | None:
         """See :meth:`AsyncCallLog.newest_pending`."""
@@ -543,10 +560,14 @@ class SyncCallLog:
         try:
             statement = statements.newest_pending(llm_server)
             with engine_module.get_sync_engine().connect() as conn:
-                return conn.execute(statement).scalar()
+                newest = conn.execute(statement).scalar()
         except Exception as exc:
-            LEDGER.record_failed(exc, what="newest pending", where=engine_module.safe_target())
+            LEDGER.record_read_failed(
+                exc, what="newest pending", where=engine_module.safe_target()
+            )
             return None
+        LEDGER.record_read()
+        return newest
 
     def enrich_attempts(
         self, writes: Sequence[statements.EnrichmentWrite]
@@ -729,10 +750,12 @@ class SyncCallLog:
                 conn.execution_options(**ONE_SNAPSHOT)
                 for statement in build():
                     row_sets.append([tuple(row) for row in conn.execute(statement).all()])
-            return shape(*row_sets)
+            shaped = shape(*row_sets)
         except Exception as exc:
-            LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+            LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        LEDGER.record_read()
+        return shaped
 
     def _write(self, build: Callable[..., Executable], *args: Any, what: str) -> bool:
         """See :meth:`AsyncCallLog._write` for why this takes a builder."""
