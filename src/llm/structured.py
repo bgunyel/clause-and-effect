@@ -36,7 +36,8 @@ While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
 because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
 measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
-now cost nothing to name where they are used.
+now cost nothing to name where they are used. :mod:`src.llm.attribution`, the
+other module-scope import here (#25), imports nothing either.
 """
 from __future__ import annotations
 

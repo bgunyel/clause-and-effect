@@ -22,6 +22,7 @@ rather than with itself.
 import ast
 import asyncio
 import json
+import os
 import socket
 from pathlib import Path
 
@@ -136,54 +137,172 @@ def test_the_async_client_sends_this_projects_attribution(wire):
 
 
 # --- every call site passes the one definition --------------------------------
+#
+# **What the guard reads.** Every ``*.py`` under the repository except hidden
+# directories (``.venv``, ``.git``, ``.claude`` and the worktrees in it,
+# ``.github``), the top-level ``tests/``, and ``scripts/probe_*.py`` — the one
+# exemption :mod:`src.llm.attribution` states. In each file, a *site* is any
+# reference to ``get_llm``, not only a call: the name itself, any name an
+# ``import ... get_llm as x`` binds, and any attribute ``.get_llm``. So
+# ``build_model(...)`` after ``from ai_common import get_llm as build_model``,
+# ``partial(get_llm, ...)`` and ``ai_common.llm.get_llm(...)`` are all sites,
+# and a reference that is not a call with both keywords fails. Round 1 of #487
+# measured the first two, and a non-probe ``scripts/`` file, surviving green
+# under the previous guard, which matched a callee spelled ``get_llm`` under
+# ``src/`` only.
+#
+# **The trade.** ``partial(get_llm, app_url=APP_URL, app_title=APP_TITLE)``
+# would attribute correctly, and it is refused anyway: it is not a call, and
+# following a partial to the call it ends in is what a static check cannot do.
+# Nothing here writes one; write the call out instead.
+#
+# **What it cannot read**, by design: a name spelled at run time
+# (``getattr(ai_common, "get_llm")``), and a request to openrouter.ai written
+# by hand. Neither is a shape anyone here writes; the second is what
+# ``test_nothing_else_builds_an_openrouter_model`` narrows to the libraries.
 
-#: The `get_llm` call sites under `src/`, written out. A new one turns
-#: `test_the_get_llm_call_sites_are_the_known_ones` red, so whoever adds it
-#: decides whether it may build an OpenRouter model. `scripts/probe_*.py` are
-#: outside `src/` and deliberately unchanged: each is a dated measurement.
+#: The files that reference `get_llm`, written out. A new one turns
+#: `test_the_get_llm_sites_are_the_known_ones` red, so whoever adds it decides
+#: whether it may build an OpenRouter model.
 GET_LLM_SITES = {
     "src/llm/structured.py",
     "src/main_dev.py",
     "src/scripts/gdpr_test_data_generation.py",
 }
 
-
-def _get_llm_calls() -> dict[str, list[ast.Call]]:
-    calls: dict[str, list[ast.Call]] = {}
-    for path in sorted((ROOT / "src").rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
-            if name == "get_llm":
-                calls.setdefault(str(path.relative_to(ROOT)), []).append(node)
-    return calls
+#: Each keyword → the one name it must pass, bound only by the import of it.
+ATTRIBUTION = {"app_url": "APP_URL", "app_title": "APP_TITLE"}
 
 
-def _imports_from_attribution(path: str) -> set[str]:
-    tree = ast.parse((ROOT / path).read_text())
-    return {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module == "src.llm.attribution"
-        for alias in node.names
+def _exempt(rel: Path) -> bool:
+    return rel.parent == Path("scripts") and rel.name.startswith("probe_")
+
+
+def _python_files() -> list[Path]:
+    files = []
+    for directory, dirnames, filenames in os.walk(ROOT):
+        here = Path(directory)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not (here == ROOT and d == "tests")
+        )
+        for name in sorted(filenames):
+            rel = (here / name).relative_to(ROOT)
+            if name.endswith(".py") and not _exempt(rel):
+                files.append(rel)
+    return files
+
+
+def _get_llm_references(tree: ast.AST) -> list[tuple[ast.AST, ast.Call | None]]:
+    """Every reference to ``get_llm`` in ``tree``, each paired with the call
+    it is the callee of, or ``None`` when it is not one."""
+    names = {"get_llm"}
+    references: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "get_llm":
+                    names.add(alias.asname or alias.name)
+                elif alias.name == "*" and (node.module or "").startswith("ai_common"):
+                    # Binds `get_llm` with no name in the file to find it by.
+                    references.append(node)
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Name) and node.id in names) or (
+            isinstance(node, ast.Attribute) and node.attr == "get_llm"
+        ):
+            references.append(node)
+    callee_of = {
+        id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)
     }
+    return [(ref, callee_of.get(id(ref))) for ref in references]
 
 
-def test_the_get_llm_call_sites_are_the_known_ones():
-    assert set(_get_llm_calls()) == GET_LLM_SITES
+def _sites() -> dict[str, tuple[ast.AST, list[tuple[ast.AST, ast.Call | None]]]]:
+    sites = {}
+    for rel in _python_files():
+        tree = ast.parse((ROOT / rel).read_text(), filename=str(rel))
+        references = _get_llm_references(tree)
+        if references:
+            sites[rel.as_posix()] = (tree, references)
+    return sites
+
+
+def _bindings(tree: ast.AST, name: str) -> list[str]:
+    """Every statement in ``tree`` that binds ``name``, as text."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if (alias.asname or alias.name.split(".")[0]) == name:
+                    found.append(ast.unparse(node))
+        elif isinstance(node, ast.Name) and node.id == name and not isinstance(
+            node.ctx, ast.Load
+        ):
+            found.append(f"line {node.lineno}: {name} rebound")
+        elif isinstance(node, ast.arg) and node.arg == name:
+            found.append(f"line {node.lineno}: {name} is a parameter")
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) and node.name == name:
+            found.append(f"line {node.lineno}: {name} is a definition")
+        elif isinstance(node, ast.ExceptHandler) and node.name == name:
+            found.append(f"line {node.lineno}: {name} is an exception")
+    return found
+
+
+def test_the_guard_reads_scripts_but_not_the_probes():
+    walked = {rel.as_posix() for rel in _python_files()}
+
+    assert "scripts/score_retrieval.py" in walked
+    assert "src/llm/structured.py" in walked
+    assert "scripts/probe_three_shape_pool.py" not in walked
+    assert not any(p.startswith(("tests/", ".")) for p in walked)
+
+
+def test_the_get_llm_sites_are_the_known_ones():
+    assert set(_sites()) == GET_LLM_SITES
 
 
 @pytest.mark.parametrize("path", sorted(GET_LLM_SITES))
-def test_every_get_llm_call_passes_the_one_definition(path):
-    calls = _get_llm_calls()[path]
-    assert calls
-    for call in calls:
+def test_every_get_llm_reference_is_a_call_passing_the_one_definition(path):
+    tree, references = _sites()[path]
+    assert references
+    for ref, call in references:
+        assert call is not None, f"not a call: {ast.unparse(ref)}"
         keywords = {
             k.arg: k.value.id for k in call.keywords if isinstance(k.value, ast.Name)
         }
-        assert keywords.get("app_url") == "APP_URL", ast.unparse(call)
-        assert keywords.get("app_title") == "APP_TITLE", ast.unparse(call)
-    assert {"APP_URL", "APP_TITLE"} <= _imports_from_attribution(path)
+        for keyword, constant in ATTRIBUTION.items():
+            assert keywords.get(keyword) == constant, ast.unparse(call)
+    for constant in ATTRIBUTION.values():
+        # Bound once, by the import: a local `APP_URL = ...` would pass the
+        # keyword check above with some other value.
+        assert _bindings(tree, constant) == [
+            "from src.llm.attribution import APP_TITLE, APP_URL"
+        ]
+
+
+#: Libraries that build an OpenRouter model without `get_llm`, and so without
+#: the attribution: `ChatOpenRouter` is what `get_llm` builds, `openrouter` the
+#: SDK beneath it, `init_chat_model` LangChain's generic builder.
+OTHER_ROUTES = {"ChatOpenRouter", "init_chat_model", "langchain_openrouter", "openrouter"}
+
+
+def test_nothing_else_builds_an_openrouter_model():
+    found = []
+    for rel in _python_files():
+        tree = ast.parse((ROOT / rel).read_text(), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                spelled = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                spelled = [(node.module or "").split(".")[0]]
+                spelled += [alias.name for alias in node.names]
+            elif isinstance(node, ast.Name):
+                spelled = [node.id]
+            elif isinstance(node, ast.Attribute):
+                spelled = [node.attr]
+            else:
+                continue
+            found += [f"{rel}:{node.lineno} {s}" for s in spelled if s in OTHER_ROUTES]
+    assert found == []

@@ -1,5 +1,5 @@
 """
-The app attribution OpenRouter requests built under ``src/`` carry (#25).
+The app attribution this project's OpenRouter requests carry (#25).
 
 ``ChatOpenRouter`` sends ``app_url`` / ``app_title`` as the ``HTTP-Referer`` /
 ``X-Title`` headers, and OpenRouter's dashboard attributes the spend to them.
@@ -9,15 +9,18 @@ reports show them on the wire on calls that sent no header of ours. Nobody had
 chosen them; they arrived with the library.
 
 **Written down here once, and passed explicitly at every** ``get_llm`` **call
-site under** ``src/`` — ``tests/test_openrouter_attribution.py`` holds the list
-and fails on a new site. They reach the client as ``get_llm``'s ``app_url`` /
+site** in the repository outside ``tests/`` and the probes below —
+``tests/test_openrouter_attribution.py`` holds the list and fails on a new
+site, and on any reference to ``get_llm`` that is not such a call, however the
+name was imported. They reach the client as ``get_llm``'s ``app_url`` /
 ``app_title`` parameters (ai-common #34); every provider but OpenRouter ignores
 them, so a site passes them without knowing which provider it builds.
 
 **Not** ``scripts/probe_*.py``. Each probe is a dated measurement, and changing
 what it sends would change what it measured. ``probe_three_shape_pool.py``
 calls ``get_llm`` directly and still sends LangChain's values. A probe that
-builds through ``build_structured_llm`` sends these, and has done so since #25.
+builds through ``build_structured_llm`` sends these, and has done so since #25,
+so a re-run of one is not wire-identical to its dated report.
 
 **The rejected route: the environment.** ``langchain_openrouter`` reads its
 defaults from ``OPENROUTER_APP_URL`` / ``OPENROUTER_APP_TITLE``, and that needs
