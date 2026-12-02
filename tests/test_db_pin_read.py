@@ -13,6 +13,10 @@ through :func:`registered`, which asserts that the phrase carrying it is in
 verbatim. So a numeral here is a literal *read from* the pre-registration, and
 an amendment that moves it turns the test red instead of leaving a stale copy
 green. The code under test takes every one of them as a parameter.
+
+**One exception, by design:** ``EQUALITY``, the binding rule's equality case
+(#442). It is reachable only off the registered numerals, so its tolerance and
+α are free-standing literals, and they are not the pre-registration's.
 """
 from __future__ import annotations
 

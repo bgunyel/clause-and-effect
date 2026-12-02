@@ -121,9 +121,10 @@ def binding_n(tolerance: object, at: Fraction) -> int:
     (:func:`bound_below`), so at (1 − t)ⁿ = level this n is one that zero
     failures cannot pass: t = 1/2 at a level of 1/4 gives n = 2, and 0 of 2
     reads FAILED (#442). The "≤" is kept anyway, because it is the registered
-    wording, and the Bonferroni amendment shows equality never occurs at the
-    registered numerals (it would need 3 to divide 10ⁿ at 10%, or 19 to divide
-    20ⁿ⁻¹ at 5%). Writing "<" here would amend the pre-registration. The case
+    wording, and the Bonferroni amendment argues that at the registered
+    numerals *"Equality never occurs"* (cited, not restated, as this module
+    restates none of them). Writing "<" here would amend the pre-registration.
+    The case
     is reachable only through the parameters, so it is refused where a
     declaration is validated, :func:`validate_declaration`, and not here.
     """
