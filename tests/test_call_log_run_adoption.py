@@ -25,9 +25,10 @@ test asserts on the error itself because a ``parametrize`` over no entry points
 skips: an enumeration that found nothing would otherwise read as nothing wrong.
 The floor tests fail beside it, naming the same error, and do not skip, for the
 same reason. Every other computation over the trees at import is held to the
-same "never": ``_read_the_tree`` is the one function that computes anything at
-import, and ``SEND_PATCHERS`` reports a file it cannot read as an error too
-(#494 review round 4, N11). ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
+same "never": ``_read_the_tree`` is the one function that computes anything
+over the trees at import, and ``_send_patchers`` reports a file it cannot read
+as an error too (#494 review round 4, N11). The other import-time computation,
+``_ASYNCIO_MODULES``, reads the installed asyncio and not the tree. ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
 recorded trade of #444's, so a git-less ``pytest tests/`` still stops there.
 
 **Which seam is derived too**: a file that calls ``asyncio.run`` runs a loop and
@@ -237,7 +238,9 @@ def _enumerate(
     and not decoded with the locale's encoding first.
     """
     try:
-        listed = lister(root)
+        # Sorted inside the guard: a lister is a parameter, and one that hands
+        # back a mix of types raises in `sorted` (#494 review round 5, N12).
+        listed = sorted(lister(root))
     except subprocess.CalledProcessError as error:
         # Bytes from the real lister; anything else through `str`, so no type a
         # lister hands back can raise here (#494 review round 2, N7).
@@ -245,13 +248,13 @@ def _enumerate(
         stderr = (stderr.decode(errors="replace") if isinstance(stderr, bytes) else str(stderr)).strip()
         return {}, [f"`git ls-files` exited {error.returncode}: {stderr}"]
     except Exception as error:
-        return {}, [f"`git ls-files` could not run: {type(error).__name__}: {error}"]
+        return {}, [f"listing with `git ls-files` failed: {type(error).__name__}: {error}"]
     if not listed:
         # Empty is not success: every floor below would go red and blame the
         # files themselves (#494 review round 1, N4).
         return {}, ["`git ls-files` listed no tracked `.py` file under src/ or scripts/"]
     trees, errors = {}, []
-    for path in sorted(listed):
+    for path in listed:
         try:
             tree = ast.parse((root / path).read_bytes(), filename=path)
         except Exception as error:
@@ -649,8 +652,8 @@ def _read_the_tree(
     root: Path, lister: Callable[[Path], list[str]] = _git_ls_files,
 ) -> tuple[dict[str, ast.Module], list[str], list[str]]:
     """
-    ``(trees, send patchers, errors)``: everything this module computes at
-    import, in one place, so that "never raises at import" is a property of one
+    ``(trees, send patchers, errors)``: everything this module computes over
+    the trees at import, in one place, so that "never raises at import" is a property of one
     function and a test can drive it.
     """
     trees, errors = _enumerate(root, lister)
@@ -743,7 +746,7 @@ def test_a_missing_git_is_reported(tmp_path):
 
     assert trees == {}
     assert errors == [
-        "`git ls-files` could not run: FileNotFoundError: [Errno 2] No such file or directory: 'git'",
+        "listing with `git ls-files` failed: FileNotFoundError: [Errno 2] No such file or directory: 'git'",
     ]
 
 
@@ -760,7 +763,7 @@ def test_a_lister_that_raises_anything_is_reported(tmp_path):
 
     assert trees == {}
     assert errors == [
-        "`git ls-files` could not run: UnicodeDecodeError: 'utf-8' codec can't decode "
+        "listing with `git ls-files` failed: UnicodeDecodeError: 'utf-8' codec can't decode "
         "byte 0xe9 in position 0: invalid continuation byte",
     ]
 
@@ -783,6 +786,21 @@ def test_a_file_whose_send_writes_cannot_be_read_is_reported(tmp_path):
     assert errors == [
         "scripts/deep.py: RecursionError while reading its writes to `send`: "
         "maximum recursion depth exceeded",
+    ]
+
+
+def test_a_lister_whose_paths_cannot_be_sorted_is_reported(tmp_path):
+    """
+    N12 of #494's review: ``sorted`` stood between the two guards, so a lister
+    that handed back a mix of ``bytes`` and ``str`` raised out of the
+    enumeration. The real lister gives ``str``; the claim is "never".
+    """
+    trees, errors = _enumerate(tmp_path, lambda root: [b"scripts/a.py", "scripts/b.py"])
+
+    assert trees == {}
+    assert errors == [
+        "listing with `git ls-files` failed: TypeError: '<' not supported between "
+        "instances of 'str' and 'bytes'",
     ]
 
 
