@@ -42,26 +42,36 @@ async engine built on that loop (``src/call_log_run.py``). The classifier now
 has a third answer. A file is *unrecognised* when it imports ``asyncio`` under
 an alias, imports anything ``from asyncio``, imports ``anyio``, ``trio`` or
 ``uvloop``; names ``run_until_complete``, ``run_forever`` or ``Runner``, or
-``import_module`` or ``__import__``, called or only referenced; uses the name
-``asyncio`` as an object rather than as ``asyncio.<name>``; or names a ``run``
-rooted at ``asyncio`` other than in the call ``asyncio.run(...)`` itself —
-``asyncio.runners.run(...)``, or ``r = asyncio.run`` and then ``r(...)``. An
-unrecognised file fails, and each marker in the failure says the edit that
-removes it. The rule is on imports, names and references, not on calls named
-``run``: ``src/scripts/generate_chunks.py`` calls ``chunker.run(...)``, and a
-rule on that name would be red on it. It matched none of the entry points when
-it was written, nor when #494's review widened it. **The trades**, each refusing
-and each one edit: an unrecognised marker wins even beside a literal
-``asyncio.run``, so ``from asyncio import Semaphore`` in a file that runs its
-loop correctly is red (``asyncio.Semaphore``); a class of the caller's own
-named ``Runner`` is read as asyncio's (rename it); ``anyio`` imported for
-something other than a loop is red (use it from a module the file imports);
-and ``asyncio`` handed to ``patch.object`` is red
-(``mock.patch("asyncio.sleep")``). **What it still cannot read**, each a loop
-read as sync: an object reached with no name ``asyncio`` at its root
-(``sys.modules["asyncio"]``), a ``getattr`` on one of asyncio's submodules, and
-a loop library not named here. ``LOOP_SHAPES`` pins each, the trades and the
-unreadable shapes included.
+``import_module`` or ``__import__``, called or only referenced, or as a string
+— bare or the last part of a dotted name, so ``getattr(loop,
+"run_until_complete")`` is read; names asyncio's ``run`` by a dotted string
+(``pydoc.locate("asyncio.runners.run")``); reads ``sys.modules``; reaches a
+dunder on ``asyncio`` (``asyncio.__dict__["run"]``); uses ``asyncio``, or one
+of its submodules as the installed asyncio lists them, as an object rather
+than as ``asyncio.<name>`` (``getattr(asyncio.runners, "run")``,
+``runners = asyncio.runners``); or names a ``run`` rooted at ``asyncio`` other
+than in the call ``asyncio.run(...)`` itself — ``asyncio.runners.run(...)``,
+or ``r = asyncio.run`` and then ``r(...)``. An unrecognised file fails, and
+each marker in the failure says the edit that removes it. The rule is on
+imports, names, strings and references, not on calls named ``run``, nor on
+the bare string ``"run"``: ``src/scripts/generate_chunks.py`` calls
+``chunker.run(...)``, an argparse choice is ``"run"`` far more often than a
+loop is, and a rule on either would be red on them. It matched none of the
+entry points when it was written, nor after either round of #494's review
+widened it. **The trades**, each refusing and each one edit: an unrecognised
+marker wins even beside a literal ``asyncio.run``, so ``from asyncio import
+Semaphore`` in a file that runs its loop correctly is red
+(``asyncio.Semaphore``); a class or method of the caller's own named
+``Runner`` or ``run_forever``, or a dotted string ending in one, is read as
+asyncio's (rename it); ``import_module`` of an unrelated module is red (an
+``import`` statement); ``anyio`` imported for something other than a loop is
+red (use it from a module the file imports); ``asyncio`` or a submodule held
+as an object is red, ``patch.object(asyncio, ...)`` included
+(``mock.patch("asyncio.sleep")``); and so is a harmless dunder on asyncio, and
+``sys.modules`` read for any reason. **What it still cannot read**, each a
+loop read as sync: a loop library not named here, and a loop name built at
+run time, which no string in the file spells whole (``"run_" + "forever"``).
+``LOOP_SHAPES`` pins each, the trades and the unreadable shapes included.
 
 **There is no exemption list, and there will not be one.** Every entry point
 adopts the seam, which costs a third of a second where it is unnecessary: no
@@ -136,7 +146,9 @@ the file spells whole (``"se" + "nd"``). ``SEND_SHAPES`` pins each, the trade
 and the unreadable shape included.
 """
 import ast
+import asyncio
 import os
+import pkgutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -177,7 +189,10 @@ def _enumerate(
     try:
         listed = lister(root)
     except subprocess.CalledProcessError as error:
-        stderr = (error.stderr or b"").decode(errors="replace").strip()
+        # Bytes from the real lister; anything else through `str`, so no type a
+        # lister hands back can raise here (#494 review round 2, N7).
+        stderr = error.stderr or b""
+        stderr = (stderr.decode(errors="replace") if isinstance(stderr, bytes) else str(stderr)).strip()
         return {}, [f"`git ls-files` exited {error.returncode}: {stderr}"]
     except Exception as error:
         return {}, [f"`git ls-files` could not run: {type(error).__name__}: {error}"]
@@ -250,14 +265,63 @@ def _rooted_at_asyncio(node: ast.AST) -> bool:
     return isinstance(node, ast.Name) and node.id == "asyncio"
 
 
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` for a chain of attributes on a name, else ``None``."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id, *reversed(parts)])
+
+
+# Derived from the installed asyncio, not listed: `asyncio.runners` held as an
+# object reaches `run` by a name this test never sees, exactly as `asyncio` does.
+_ASYNCIO_MODULES = {"asyncio"} | {
+    f"asyncio.{module.name}" for module in pkgutil.iter_modules(asyncio.__path__)
+}
+
+
+def _name_advice(name: str) -> str:
+    """The edit that removes a loop name or an importer, however it was spelled."""
+    if name in _IMPORTERS:
+        return "a module imported by a name this test cannot read; import it with an `import` statement"
+    return (
+        f"run the loop as `asyncio.run(...)`; if this `{name}` is a name of your own "
+        "and not asyncio's, rename it"
+    )
+
+
+def _string_marker(value: str) -> str | None:
+    """
+    A string that names a loop name or an importer, bare or as the last part
+    of a dotted name (``getattr(loop, "run_until_complete")``), or names
+    asyncio's ``run`` by a dotted path. A bare ``"run"`` is not read: it is an
+    argparse choice and a mode name far more often than a loop.
+    """
+    parts = value.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return None
+    if parts[-1] in _LOOP_NAMES | _IMPORTERS:
+        return f"the string {value!r} names `{parts[-1]}`: " + _name_advice(parts[-1])
+    if parts[0] == "asyncio" and parts[-1] == "run":
+        return (
+            f"the string {value!r} names asyncio's `run` other than in the call "
+            "`asyncio.run(...)`: call `asyncio.run(...)` itself"
+        )
+    return None
+
+
 def _unreadable_loop_markers(tree: ast.Module) -> list[str]:
     """
     What in the file could run a loop by some spelling other than the literal
     ``asyncio.run(...)`` through ``import asyncio``, each with the edit that
-    removes it. Imports, names and references, never a call named ``run`` on
-    some other receiver, which ``chunker.run(...)`` is. A name is a marker
-    whether it is called or only referenced, because ``r = asyncio.run`` then
-    ``r(main())`` runs the same loop (#494 review round 1, G2's sweep).
+    removes it. Imports, names, strings and references, never a call named
+    ``run`` on some other receiver, which ``chunker.run(...)`` is. A name is a
+    marker whether it is called, only referenced (``r = asyncio.run`` then
+    ``r(main())`` runs the same loop; #494 review round 1, G2's sweep), or held
+    in a string (``getattr(loop, "run_until_complete")``; round 2, G3).
     """
     attribute_values = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
@@ -268,9 +332,10 @@ def _unreadable_loop_markers(tree: ast.Module) -> list[str]:
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 if top == "asyncio" and alias.asname not in (None, "asyncio"):
-                    markers.append((node.lineno, (
-                        f"`import {alias.name} as {alias.asname}`: import it as `asyncio`, no alias"
-                    )))
+                    fix = "import it as `asyncio`, no alias" if alias.name == "asyncio" else (
+                        f"`import asyncio`, then spell each use `{alias.name}.<name>`"
+                    )
+                    markers.append((node.lineno, f"`import {alias.name} as {alias.asname}`: {fix}"))
                 elif top in _LOOP_LIBRARIES:
                     markers.append((node.lineno, _library_marker(f"import {alias.name}", top)))
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
@@ -281,20 +346,25 @@ def _unreadable_loop_markers(tree: ast.Module) -> list[str]:
                 )))
             elif top in _LOOP_LIBRARIES:
                 markers.append((node.lineno, _library_marker(f"from {node.module} import ...", top)))
-        elif name in _LOOP_NAMES:
+        elif name in _LOOP_NAMES | _IMPORTERS:
+            markers.append((node.lineno, f"`{name}`: " + _name_advice(name)))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _string_marker(node.value):
+            markers.append((node.lineno, _string_marker(node.value)))
+        elif _dotted(node) == "sys.modules":
             markers.append((node.lineno, (
-                f"`{name}`: run the loop as `asyncio.run(...)`; if this `{name}` is a "
-                "name of your own and not asyncio's, rename it"
-            )))
-        elif name in _IMPORTERS:
-            markers.append((node.lineno, (
-                f"`{name}`: a module imported by a name this test cannot read; "
+                "`sys.modules`: a module reached by a name this test cannot read; "
                 "import it with an `import` statement"
             )))
-        elif name == "asyncio" and isinstance(node, ast.Name) and id(node) not in attribute_values:
+        elif isinstance(node, ast.Attribute) and name.startswith("__") and _rooted_at_asyncio(node):
             markers.append((node.lineno, (
-                "`asyncio` used as an object, not as `asyncio.<name>`: spell the use "
-                "`asyncio.<name>`, or patch it by its string, `mock.patch(\"asyncio.<name>\")`"
+                f"`{ast.unparse(node)}`: asyncio's namespace reached by a name this test "
+                "cannot read; spell the use `asyncio.<name>`"
+            )))
+        elif _dotted(node) in _ASYNCIO_MODULES and id(node) not in attribute_values:
+            module = _dotted(node)
+            markers.append((node.lineno, (
+                f"`{module}` used as an object, not as `{module}.<name>`: spell the use "
+                f"`{module}.<name>`, or patch it by its string, `mock.patch(\"{module}.<name>\")`"
             )))
         elif name == "run" and isinstance(node, ast.Attribute) and _rooted_at_asyncio(node) and not (
             isinstance(node.value, ast.Name) and id(node) in called
@@ -425,9 +495,10 @@ def _defines_send(body: list[ast.stmt]) -> bool:
     )
 
 
-def _patches_send(tree: ast.Module) -> bool:
+def _send_writes(tree: ast.Module) -> list[str]:
     """
-    Whether the file may write a ``send`` attribute: an assignment to an
+    Every place the file may write a ``send`` attribute, by line, for the
+    failure to name: an assignment to an
     attribute named ``send``, on any receiver however spelled; a string
     anywhere that is ``"send"`` or ends in ``".send"`` (``setattr``,
     ``patch.object``, the dotted ``mock.patch("httpx.AsyncClient.send")``, a
@@ -435,20 +506,23 @@ def _patches_send(tree: ast.Module) -> bool:
     class that defines its own ``send``, which a subclass of the client uses to
     sit outside the seam's patch exactly as a wrapper does.
     """
+    writes = []
     for node in ast.walk(tree):
         for target in _assignment_targets(node):
-            if any(
-                isinstance(part, ast.Attribute) and part.attr == "send"
-                for part in ast.walk(target)
-            ):
-                return True
+            for part in ast.walk(target):
+                if isinstance(part, ast.Attribute) and part.attr == "send":
+                    writes.append((node.lineno, f"an assignment to `{ast.unparse(part)}`"))
         if isinstance(node, ast.Constant) and _names_send(node.value):
-            return True
+            writes.append((node.lineno, f"the string {node.value!r}"))
         if isinstance(node, ast.keyword) and node.arg == "send":
-            return True
+            writes.append((node.lineno, "the keyword `send=`"))
         if isinstance(node, ast.ClassDef) and _defines_send(node.body):
-            return True
-    return False
+            writes.append((node.lineno, f"class `{node.name}` defines `send`"))
+    return [f"line {line}: {what}" for line, what in sorted(set(writes))]
+
+
+def _patches_send(tree: ast.Module) -> bool:
+    return bool(_send_writes(tree))
 
 
 def _capture_attempts(call: ast.Call) -> object:
@@ -522,6 +596,26 @@ def test_a_failing_git_is_reported_with_its_stderr(tmp_path):
     assert errors == [
         "`git ls-files` exited 128: fatal: not a git repository: '/nonexistent'",
     ]
+
+
+@pytest.mark.parametrize(("stderr", "expected"), [
+    ("boom\n", "`git ls-files` exited 1: boom"),
+    (None, "`git ls-files` exited 1: "),
+    (42, "`git ls-files` exited 1: 42"),
+])
+def test_a_failing_git_with_text_or_no_stderr_is_reported(tmp_path, stderr, expected):
+    """
+    N7 of #494's review: a ``str`` stderr raised ``AttributeError`` out of the
+    ``except`` that reported it. The real lister gives bytes; a lister is a
+    parameter, and the claim is "never".
+    """
+    def failing_git(root):
+        raise subprocess.CalledProcessError(1, ["git", "ls-files"], stderr=stderr)
+
+    trees, errors = _enumerate(tmp_path, failing_git)
+
+    assert trees == {}
+    assert errors == [expected]
 
 
 def test_a_missing_git_is_reported(tmp_path):
@@ -881,19 +975,100 @@ LOOP_SHAPES = {
         "with mock.patch.object(asyncio, 'sleep'):\n    asyncio.run(f())\n",
         "unrecognised",
     ),
-    # What it cannot read, each a loop that reads as sync and passes with the
-    # sync seam: an object reached without the name `asyncio` at its root, a
-    # `getattr` on one of asyncio's submodules, a loop library not named here.
-    "UNREADABLE: asyncio reached through sys.modules": (
+    # The trade: `import_module` is read whatever it imports. The fix is an
+    # `import` statement (N5 of #494's review).
+    "TRADE: import_module of an unrelated module": (
+        "import importlib\njson = importlib.import_module('json')\n",
+        "unrecognised",
+    ),
+    # The trade: the loop names are read on any receiver, so an object of the
+    # caller's own with a `run_forever` is refused. The fix is a rename (N5).
+    "TRADE: an unrelated object's run_forever": (
+        "class Server:\n    def run_forever(self):\n        pass\nServer().run_forever()\n",
+        "unrecognised",
+    ),
+    # The trade: a dotted string whose last part is a loop name is read,
+    # whatever the string is for. The fix is to say it some other way.
+    "TRADE: a string naming Runner for another reason": (
+        "import logging\nlogging.getLogger('batch.Runner').info('start')\n",
+        "unrecognised",
+    ),
+    # The trade: any dunder reached on asyncio is refused, the harmless ones
+    # included. The fix is to read it some other way, or not at all.
+    "TRADE: a harmless dunder on asyncio": (
+        "import asyncio\nname = asyncio.__name__\n",
+        "unrecognised",
+    ),
+    # The trade: an asyncio submodule held as an object is refused whatever it
+    # is held for. The fix is `asyncio.events.<name>` at each use.
+    "TRADE: an asyncio submodule bound for another reason": (
+        "import asyncio\nevents = asyncio.events\nloop_policy = events.get_event_loop_policy()\n",
+        "unrecognised",
+    ),
+    # The trade: `sys.modules` is refused whatever it is read for. The fix is
+    # to do the check from a module the entry point imports.
+    "TRADE: sys.modules read for another reason": (
+        "import sys\nloaded = 'torch' in sys.modules\n",
+        "unrecognised",
+    ),
+    # G3 of #494's review and its sweep: a loop name, an importer or
+    # asyncio's `run` named by a string, and asyncio's namespace or one of its
+    # submodules reached as an object.
+    "getattr with a loop name as a string": (
+        "import asyncio\ngetattr(asyncio.new_event_loop(), 'run_until_complete')(f())\n",
+        "unrecognised",
+    ),
+    "operator.attrgetter with a loop name": (
+        "import asyncio, operator\noperator.attrgetter('run_forever')(asyncio.new_event_loop())()\n",
+        "unrecognised",
+    ),
+    "pydoc.locate with asyncio's run by its dotted path": (
+        "import pydoc\npydoc.locate('asyncio.runners.run')(f())\n",
+        "unrecognised",
+    ),
+    "asyncio.__dict__ by a string key": (
+        "import asyncio\nasyncio.__dict__['run'](f())\n",
+        "unrecognised",
+    ),
+    "asyncio reached through sys.modules": (
         "import sys\nsys.modules['asyncio'].run(f())\n",
-        "sync",
+        "unrecognised",
     ),
-    "UNREADABLE: getattr on an asyncio submodule": (
+    "getattr on an asyncio submodule": (
         "import asyncio\ngetattr(asyncio.runners, 'run')(f())\n",
+        "unrecognised",
+    ),
+    "an asyncio submodule bound to another name": (
+        "import asyncio\nrunners = asyncio.runners\nrunners.run(f())\n",
+        "unrecognised",
+    ),
+    # The guard on the string rule: a bare "run" is not read, because an
+    # argparse choice or a mode name is far more often "run" than a loop is.
+    "the bare string run, as an argparse choice": (
+        "import argparse\nargparse.ArgumentParser().add_argument('mode', choices=['run', 'dry'])\n",
         "sync",
     ),
+    # The guard on the string rule's shape: prose that ends in a loop name is
+    # not a dotted name, so it is not read.
+    "prose that ends in a loop name": (
+        "import logging\nlogging.getLogger(__name__).info('then loop.run_forever')\n",
+        "sync",
+    ),
+    # The guard on the submodule rule: a submodule's names, used as names.
+    "a name inside an asyncio submodule": (
+        "import asyncio\nasync def f():\n    try:\n        pass\n"
+        "    except asyncio.exceptions.TimeoutError:\n        pass\nasyncio.run(f())\n",
+        "loop",
+    ),
+    # What it cannot read, each a loop that reads as sync and passes with the
+    # sync seam: a loop library not named here, and a loop name built at run
+    # time, which no string in the file spells whole.
     "UNREADABLE: a loop library not named here": (
         "import curio\ncurio.run(f)\n",
+        "sync",
+    ),
+    "UNREADABLE: a loop name built at run time": (
+        "import asyncio\ngetattr(asyncio.new_event_loop(), 'run_' + 'forever')()\n",
         "sync",
     ),
 }
@@ -921,6 +1096,12 @@ def test_each_unreadable_marker_says_what_to_change():
         "importlib.import_module('m')\n"
         "getattr(asyncio, 'x')\n"
         "r = asyncio.runners.run\n"
+        "import asyncio.runners as r\n"
+        "getattr(loop, 'run_until_complete')\n"
+        "x = 'asyncio.runners.run'\n"
+        "loaded = sys.modules\n"
+        "asyncio.__dict__\n"
+        "events = asyncio.events\n"
     )
 
     assert _unreadable_loop_markers(ast.parse(source)) == [
@@ -940,6 +1121,20 @@ def test_each_unreadable_marker_says_what_to_change():
         "`asyncio.<name>`, or patch it by its string, `mock.patch(\"asyncio.<name>\")`",
         "line 8: `asyncio.runners.run` other than as the call `asyncio.run(...)`: call "
         "`asyncio.run(...)` itself",
+        "line 9: `import asyncio.runners as r`: `import asyncio`, then spell each use "
+        "`asyncio.runners.<name>`",
+        "line 10: the string 'run_until_complete' names `run_until_complete`: run the loop "
+        "as `asyncio.run(...)`; if this `run_until_complete` is a name of your own and not "
+        "asyncio's, rename it",
+        "line 11: the string 'asyncio.runners.run' names asyncio's `run` other than in the "
+        "call `asyncio.run(...)`: call `asyncio.run(...)` itself",
+        "line 12: `sys.modules`: a module reached by a name this test cannot read; import "
+        "it with an `import` statement",
+        "line 13: `asyncio.__dict__`: asyncio's namespace reached by a name this test cannot "
+        "read; spell the use `asyncio.<name>`",
+        "line 14: `asyncio.events` used as an object, not as `asyncio.events.<name>`: spell "
+        "the use `asyncio.events.<name>`, or patch it by its string, "
+        "`mock.patch(\"asyncio.events.<name>\")`",
     ]
 
 
@@ -1088,8 +1283,11 @@ def test_a_probe_that_wraps_send_says_which_side_of_the_patch_it_wants(path):
     choices = _choices(TREES[path])
 
     assert MISSING not in choices and choices <= {True, False}, (
-        f"{path} wraps httpx's `send` and enters the seam without a literal "
-        "`capture_attempts=`. Say True or False; see this test's docstring."
+        f"{path} may write httpx's `send` and enters the seam without a literal "
+        "`capture_attempts=`. Say True or False; see this test's docstring. If "
+        "none of the lines below wraps `send`, this is the trade the docstring "
+        "states: say `True`, which is the default and changes nothing.\n"
+        + "\n".join(_send_writes(TREES[path]))
     )
 
 
@@ -1145,7 +1343,34 @@ def test_the_issue_witness_that_wraps_send_by_setattr_is_asked_to_choose(monkeyp
     monkeypatch.setitem(TREES, "scripts/probe_zz_witness.py", witness)
 
     assert _patches_send(witness) is True
-    with pytest.raises(AssertionError, match="without a literal `capture_attempts=`"):
+    with pytest.raises(AssertionError, match="may write httpx's `send`") as failure:
         test_a_probe_that_wraps_send_says_which_side_of_the_patch_it_wants(
             "scripts/probe_zz_witness.py",
         )
+    message = str(failure.value)
+    assert "without a literal `capture_attempts=`" in message
+    assert "say `True`, which is the default and changes nothing" in message
+    assert "line 6: the string 'send'" in message
+
+
+def test_each_send_write_is_named():
+    """
+    N6 of #494's review: the failure said a file "wraps httpx's `send`" when
+    most of the trades wrap nothing. It says "may write" now and names each
+    line it matched, so the author can tell a patch from a trade.
+    """
+    source = (
+        "httpx.AsyncClient.send = wrapped\n"
+        "mock.patch('httpx.Client.send')\n"
+        "mock.patch.multiple(httpx.AsyncClient, send=wrapped)\n"
+        "class Timed(httpx.AsyncClient):\n"
+        "    async def send(self, request):\n"
+        "        pass\n"
+    )
+
+    assert _send_writes(ast.parse(source)) == [
+        "line 1: an assignment to `httpx.AsyncClient.send`",
+        "line 2: the string 'httpx.Client.send'",
+        "line 3: the keyword `send=`",
+        "line 4: class `Timed` defines `send`",
+    ]

@@ -763,9 +763,12 @@ list, since the seam costs a third of a second where it is unnecessary.
 `ast`, derives the flavour from whether the file calls `asyncio.run`, and
 fails on any that does not enter the right one — and on any that may run a loop
 some other way (an `asyncio` alias, a `from asyncio` import, `anyio`, `trio`,
-`uvloop`, `run_until_complete`, `run_forever`, `Runner`, `import_module`,
-`__import__`, `asyncio` used as an object, or a `run` rooted at `asyncio` that is
-not the call `asyncio.run(...)`), which it cannot classify. A failure to
+`uvloop`, `run_until_complete`, `run_forever`, `Runner`, `import_module` or
+`__import__` — by name or in a string — `sys.modules`, a dunder on `asyncio`,
+`asyncio` or one of its submodules used as an object, or a `run` rooted at
+`asyncio` that is not the call `asyncio.run(...)`), which it cannot classify.
+What it still reads as sync is a loop library not named there and a loop name
+built at run time; the test's docstring lists them. A failure to
 enumerate, an empty listing included, is a named failing test, not a collection
 error (#453). At run time
 `build_structured_llm` warns once per process when the log is enabled and
