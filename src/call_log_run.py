@@ -85,7 +85,9 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   and warning once. The one exception is a reset that raised, and the resets
   are in-memory counters: then the gate was never asked, and on an enabled log
   the body's model calls, and a patch an earlier lifecycle left on, write rows
-  that no exit finishes or reports, through an engine they build and no exit
+  that no exit finishes or reports — under the earlier lifecycle's run row,
+  already finished, if the reset that raised was ``reset_run`` (review round
+  3, N13) — through an engine they build and no exit
   disposes, so its pool is held until the process ends. Accepted rather than
   acted on, because acting on a partial set-up would mean an exit that guesses
   which steps ran.
@@ -199,7 +201,7 @@ WIRE_LINE = (
 
 WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 WITHHELD_NO_REDACTOR_MODULE = (
-    "<message withheld: the redactor could not be loaded>; the module was {name}"
+    "<message withheld: the redactor could not be loaded>; the import named {name}"
 )
 
 _DEPTH = 0
@@ -413,9 +415,12 @@ def _failed(what: str, exc: Exception) -> None:
     :func:`~src.db.engine.redact`'s own reason when it cannot read settings:
     a message that may quote ``DB_URL`` cannot be let through unredacted. The
     step and the exception's class are still named, and for an ``ImportError``
-    so is ``exc.name``, the module the import machinery could not load (#451's
-    review round 1, N4): that is #451's own case, it is a module's name and
-    cannot quote the URL, and without it the warning says an import failed
+    so is ``exc.name`` (#451's review round 1, N4), worded as the module the
+    failing import named, because that is all it is: the module that could
+    not load for a ``ModuleNotFoundError``, but for ``from m import x`` with no
+    ``x`` it is ``m``, which loaded (review round 3, N12). That is #451's own
+    case, it is a module's name and cannot quote the URL, and without it the
+    warning says an import failed
     and not which.
     """
     try:

@@ -1039,8 +1039,12 @@ def _raises(module, name: str):
 
 def _engine_cannot_import(monkeypatch):
     """
-    A set-up fault: ``src.db.engine`` cannot import, which is what a broken
-    SQLAlchemy does to it. ``from src.db import engine`` reads the package's
+    A set-up fault: ``src.db.engine`` cannot import, a stand-in for a storage
+    layer that cannot. Not what a broken SQLAlchemy logs, which names
+    ``sqlalchemy`` (review round 3, N11): that module is loaded in this
+    process for good, so the module above it is broken in its place, and the
+    warning's shape — withheld, with a module named — is what is pinned.
+    ``from src.db import engine`` reads the package's
     attribute before ``sys.modules``, so both are taken away.
     """
     monkeypatch.delattr(db_package, "engine")
@@ -1078,7 +1082,7 @@ SET_UP_FAULTS = {
         _engine_cannot_import,
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the module was src.db.engine).",
+        "the import named src.db.engine).",
     ),
     "gate": (
         _settings_unreadable,
@@ -1166,7 +1170,7 @@ WITHHELD_FAULTS = {
         _cannot_import("src.db.repos.ledger"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the module was src.db.repos.ledger).",
+        "the import named src.db.repos.ledger).",
     ),
     "not an import": (
         _raises(context_module, "reset_run"),
