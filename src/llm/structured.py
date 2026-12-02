@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Dict, Generic, TypeVar, TypedDict, cast
 
 from pydantic import BaseModel, ValidationError
 
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA, TOOL_CALL_AUTO
 
 if TYPE_CHECKING:
@@ -269,6 +270,10 @@ def build_structured_llm(
         # panelist rewriting another's sampling. That cannot help here: this is
         # a single entry eroding across repeated builds of *itself*.
         model_args=dict(model_params["model_args"]),
+        # This project's OpenRouter attribution rather than LangChain's
+        # defaults; ignored by every other provider. See the module.
+        app_url=APP_URL,
+        app_title=APP_TITLE,
     )
     if mode == JSON_SCHEMA:
         # `response_format` rather than tools. `include_raw` behaves identically
