@@ -767,10 +767,12 @@ some other way (an `asyncio` alias, a `from asyncio` import, `anyio`, `trio`,
 `__import__` — by name or in a string — `sys.modules`, a dunder on `asyncio`,
 `asyncio` or one of its submodules used as an object, or a `run` rooted at
 `asyncio` that is not the call `asyncio.run(...)`), which it cannot classify.
-What it still reads as sync is a loop library not named there and a loop name
-built at run time; the test's docstring lists them. A failure to
-enumerate, an empty listing included, is a named failing test, not a collection
-error (#453). At run time
+Each name is read wherever the file spells it whole, by name, attribute,
+imported name or string; that is the boundary, stated as a rule rather than a
+list, and a loop reached by a name never spelled whole, by code in `exec`, or
+by a library not named reads as sync by that rule (#494 review round 3). A
+failure to enumerate, an empty listing included, is a named failing test, not a
+collection error (#453). At run time
 `build_structured_llm` warns once per process when the log is enabled and
 `entered()` is false — the seam's own flag, not the installer's.
 `.github/scripts/check_hooks_ci.py` has a `__main__` and is outside that scope:

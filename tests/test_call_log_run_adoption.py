@@ -57,8 +57,8 @@ imports, names, strings and references, not on calls named ``run``, nor on
 the bare string ``"run"``: ``src/scripts/generate_chunks.py`` calls
 ``chunker.run(...)``, an argparse choice is ``"run"`` far more often than a
 loop is, and a rule on either would be red on them. It matched none of the
-entry points when it was written, nor after either round of #494's review
-widened it. **The trades**, each refusing and each one edit: an unrecognised
+entry points when it was written, nor after each widening #494's review asked
+for. **The trades**, each refusing and each one edit: an unrecognised
 marker wins even beside a literal ``asyncio.run``, so ``from asyncio import
 Semaphore`` in a file that runs its loop correctly is red
 (``asyncio.Semaphore``); a class or method of the caller's own named
@@ -68,10 +68,26 @@ asyncio's (rename it); ``import_module`` of an unrelated module is red (an
 red (use it from a module the file imports); ``asyncio`` or a submodule held
 as an object is red, ``patch.object(asyncio, ...)`` included
 (``mock.patch("asyncio.sleep")``); and so is a harmless dunder on asyncio, and
-``sys.modules`` read for any reason. **What it still cannot read**, each a
-loop read as sync: a loop library not named here, and a loop name built at
-run time, which no string in the file spells whole (``"run_" + "forever"``).
-``LOOP_SHAPES`` pins each, the trades and the unreadable shapes included.
+``sys.modules`` read for any reason; the same names are read when imported
+with ``from``, aliased or not, so ``import sys as s`` is red too (``import
+sys``).
+
+**The boundary is a rule, not a list** (#494 review round 3, G4). Three
+rounds of review each found a spelling the classifier read as sync, and each
+was added to a list of what it still could not read, which claimed to be closed
+over a set that is not. So the boundary is stated instead. The classifier
+reads every name above **wherever the file spells it whole**: as a name, an
+attribute, an imported name (aliased or not, relative or not), or a string
+that is a dotted name or a ``module:attr`` path ending in it. What falls outside
+is outside by that rule and not by oversight: a name the file never spells
+whole (``"run_" + "forever"``, an object reached through another object as in
+``vars(sys)["modules"]``), code held in a string (``exec``), and a loop library
+not named here. That is CLAUDE.md's stopping rule for these guards — an
+evasion earns a rule only if it is a shape an agent would plausibly write by
+accident, and these are written only on purpose. ``LOOP_SHAPES`` pins the
+trades, and pins the measured evasions as ``UNREADABLE:`` rows, as examples
+of the boundary and not as the boundary: the next one found is covered by the
+rule whether or not it gets a row.
 
 **There is no exemption list, and there will not be one.** Every entry point
 adopts the seam, which costs a third of a second where it is unnecessary: no
@@ -137,18 +153,22 @@ keyword is named ``send`` (``patch.multiple``); or when a class body defines
 ``send``, by ``def`` or assignment, since a subclass of the client that
 overrides ``send`` sits outside the seam's patch exactly as a wrapper does.
 It matched exactly the four known patchers when it was written, and again
-when #494's review widened it. **The trade**: a file that has ``"send"`` or a
+after each widening #494's review asked for. **The trade**: a file that has ``"send"`` or a
 ``send=`` keyword for an unrelated reason, assigns to some other object's
 ``send``, or defines a ``send`` method of its own is asked to state
 ``capture_attempts=`` too. That costs one keyword and never a permission.
-**What it still cannot read**: a name built at run time, which no string in
-the file spells whole (``"se" + "nd"``). ``SEND_SHAPES`` pins each, the trade
-and the unreadable shape included.
+**The boundary is the loop rule's**: ``send`` is read wherever the file spells
+it whole, as an attribute in an assignment target, a ``send=`` keyword, a
+``send`` defined in a class body, or a string that is ``"send"`` or a dotted
+name ending in it; a name built at run time (``"se" + "nd"``) is outside, by
+that rule. ``SEND_SHAPES`` pins the trade, and pins the measured evasion as an
+example and not as the boundary.
 """
 import ast
 import asyncio
 import os
 import pkgutil
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -297,10 +317,11 @@ def _string_marker(value: str) -> str | None:
     """
     A string that names a loop name or an importer, bare or as the last part
     of a dotted name (``getattr(loop, "run_until_complete")``), or names
-    asyncio's ``run`` by a dotted path. A bare ``"run"`` is not read: it is an
+    asyncio's ``run`` by a dotted path; ``module:attr``, the form
+    ``pkgutil.resolve_name`` takes, is a dotted path too. A bare ``"run"`` is not read: it is an
     argparse choice and a mode name far more often than a loop.
     """
-    parts = value.split(".")
+    parts = re.split(r"[.:]", value)
     if not all(part.isidentifier() for part in parts):
         return None
     if parts[-1] in _LOOP_NAMES | _IMPORTERS:
@@ -338,14 +359,32 @@ def _unreadable_loop_markers(tree: ast.Module) -> list[str]:
                     markers.append((node.lineno, f"`import {alias.name} as {alias.asname}`: {fix}"))
                 elif top in _LOOP_LIBRARIES:
                     markers.append((node.lineno, _library_marker(f"import {alias.name}", top)))
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            top = node.module.split(".")[0]
+                elif alias.name == "sys" and alias.asname not in (None, "sys"):
+                    markers.append((node.lineno, (
+                        f"`import sys as {alias.asname}`: import it as `sys`, no alias, "
+                        "so a `sys.modules` in the file is spelled whole"
+                    )))
+        elif isinstance(node, ast.ImportFrom):
+            source = "." * node.level + (node.module or "")
+            top = source.split(".")[0]
             if top == "asyncio":
                 markers.append((node.lineno, (
-                    f"`from {node.module} import ...`: spell each name `asyncio.<name>` instead"
+                    f"`from {source} import ...`: spell each name `asyncio.<name>` instead"
                 )))
             elif top in _LOOP_LIBRARIES:
-                markers.append((node.lineno, _library_marker(f"from {node.module} import ...", top)))
+                markers.append((node.lineno, _library_marker(f"from {source} import ...", top)))
+            # An imported name is spelled whole in the file, aliased or not, so
+            # `from importlib import import_module as load` is read; a relative
+            # import is read too, since the name is the same name.
+            for alias in node.names:
+                if alias.name in _LOOP_NAMES | _IMPORTERS:
+                    markers.append((node.lineno, f"`from {source} import {alias.name}`: "
+                                    + _name_advice(alias.name)))
+                elif source == "sys" and alias.name == "modules":
+                    markers.append((node.lineno, (
+                        "`from sys import modules`: a module reached by a name this test "
+                        "cannot read; import it with an `import` statement"
+                    )))
         elif name in _LOOP_NAMES | _IMPORTERS:
             markers.append((node.lineno, f"`{name}`: " + _name_advice(name)))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _string_marker(node.value):
@@ -697,7 +736,7 @@ def test_a_file_too_deep_to_parse_is_reported(tmp_path):
     """
     ``RecursionError`` is neither of the types the ``except`` once named, and a
     tracked file can raise it: a chain of 200,000 ``+1`` did, measured on
-    Python 3.12. This is the row that drives the per-file ``Exception``.
+    Python 3.13.15, the version ``.python-version`` pins. This is the row that drives the per-file ``Exception``.
     """
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / "deep.py").write_text("x = 1" + "+1" * 200_000 + "\n")
@@ -1060,15 +1099,54 @@ LOOP_SHAPES = {
         "    except asyncio.exceptions.TimeoutError:\n        pass\nasyncio.run(f())\n",
         "loop",
     ),
-    # What it cannot read, each a loop that reads as sync and passes with the
-    # sync seam: a loop library not named here, and a loop name built at run
-    # time, which no string in the file spells whole.
+    # G4 of #494's review: the four evasions it measured. The first three spell
+    # the name whole, in an import or a `module:attr` string, so they are read
+    # by the boundary rule; `exec` is pinned below as outside it.
+    "an importer from-imported under an alias": (
+        "from importlib import import_module as load\nload('asyncio').run(f())\n",
+        "unrecognised",
+    ),
+    "sys.modules from-imported": (
+        "from sys import modules\nmodules['asyncio'].run(f())\n",
+        "unrecognised",
+    ),
+    "a module:attr string naming asyncio's run": (
+        "import pkgutil\npkgutil.resolve_name('asyncio:run')(f())\n",
+        "unrecognised",
+    ),
+    # The sweep of G4's widening: the same name reached by the same routes.
+    "sys imported under an alias": (
+        "import sys as s\ns.modules['asyncio'].run(f())\n",
+        "unrecognised",
+    ),
+    # Not from asyncio, which the `from asyncio` rule reads on its own: this
+    # row is the only one that reaches the aliased-name rule by itself.
+    "a loop name from-imported under an alias": (
+        "from loops.compat import Runner as R\nwith R() as r:\n    r.run(f())\n",
+        "unrecognised",
+    ),
+    "a loop name from a relative import": (
+        "from .loops import run_forever as forever\nforever()\n",
+        "unrecognised",
+    ),
+    # Examples of the boundary, not the boundary itself: each is a loop read
+    # as sync, by the rule the docstring states — a name not spelled whole in
+    # the file, code held in a string, or a library not named. The next
+    # evasion found is covered by that rule whether or not it gets a row.
     "UNREADABLE: a loop library not named here": (
         "import curio\ncurio.run(f)\n",
         "sync",
     ),
     "UNREADABLE: a loop name built at run time": (
         "import asyncio\ngetattr(asyncio.new_event_loop(), 'run_' + 'forever')()\n",
+        "sync",
+    ),
+    "UNREADABLE: code held in a string": (
+        "import asyncio\nexec('asyncio.get_event_loop().run_until_complete(main())')\n",
+        "sync",
+    ),
+    "UNREADABLE: sys.modules reached through another object": (
+        "import sys\nvars(sys)['modules']['asyncio'].run(f())\n",
         "sync",
     ),
 }
@@ -1102,6 +1180,9 @@ def test_each_unreadable_marker_says_what_to_change():
         "loaded = sys.modules\n"
         "asyncio.__dict__\n"
         "events = asyncio.events\n"
+        "from importlib import import_module as load\n"
+        "import sys as s\n"
+        "from sys import modules\n"
     )
 
     assert _unreadable_loop_markers(ast.parse(source)) == [
@@ -1135,6 +1216,12 @@ def test_each_unreadable_marker_says_what_to_change():
         "line 14: `asyncio.events` used as an object, not as `asyncio.events.<name>`: spell "
         "the use `asyncio.events.<name>`, or patch it by its string, "
         "`mock.patch(\"asyncio.events.<name>\")`",
+        "line 15: `from importlib import import_module`: a module imported by a name this "
+        "test cannot read; import it with an `import` statement",
+        "line 16: `import sys as s`: import it as `sys`, no alias, so a `sys.modules` in "
+        "the file is spelled whole",
+        "line 17: `from sys import modules`: a module reached by a name this test cannot "
+        "read; import it with an `import` statement",
     ]
 
 
