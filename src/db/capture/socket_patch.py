@@ -300,21 +300,36 @@ def resolve_served_provider(body: Any) -> ServedProvider:
     return ServedProvider(None, None, None)
 
 
-# A sentinel for an entry with no ``model`` key, which is not the same as a null one.
-_MISSING = object()
-
-
 def pool_of(body: Any) -> dict | None:
     """
     ``llm_attempt.endpoints``: the pool, with the permaslug hoisted when constant.
 
     Hoisted to the sibling key :data:`~src.db.capture.response.HOISTED_PERMASLUG`
-    only when every entry carries the same ``model`` (#20). Otherwise the
-    entries are kept verbatim with their own ``model`` and the sibling is absent,
-    so the anomaly is carried in the data — and a ``logger.warning`` names it.
-    **Never an assertion**: this runs on a judged call. Every other key, on the
-    pool and on each entry, is kept as sent; ``available``'s order is preserved
-    and is not a ranking.
+    only when every entry carries the same **string** ``model`` (#20), and the
+    pool carries no key of that name itself. Otherwise the entries are kept
+    verbatim with their own ``model`` and nothing is hoisted, so the anomaly is
+    carried in the data — and a ``logger.warning`` names it. **Never an
+    assertion**: this runs on a judged call. Every other key, on the pool and
+    on each entry, is kept as sent; ``available``'s order is preserved and is
+    not a ranking.
+
+    Three shapes, none of them observed, are decided here (#449):
+
+    - **A ``model`` that is not a string** — absent, ``null``, a dict — is never
+      hoisted. Hoisting a ``null`` would write ``{"model": null}`` beside the
+      pool and erase null-versus-missing on every entry; and the slugs are
+      compared as a list, not a set, so a dict-valued one is carried rather
+      than raising ``unhashable type`` and losing the whole row, cost included.
+    - **The warning names what it saw**: *entries disagree* only when two
+      distinct strings are present, and a count of the entries that carry no
+      string otherwise. One missing ``model`` beside 22 that agree is not a
+      disagreement.
+    - **A pool that carries its own ``model``** keeps it, and nothing is hoisted
+      over it. That key is spelled the way a hoisted permaslug is, so a reader
+      (``pin_read._permaslug``) cannot tell the two apart from the row. **The
+      trade is stated rather than fixed**: renaming either key would make this
+      writer rewrite what OpenRouter sent, or move a key every reader already
+      uses. What this does instead is warn, so the anomaly is never silent.
     """
     endpoints = wire.endpoints_of_body(body)
     if endpoints is None:
@@ -325,23 +340,29 @@ def pool_of(body: Any) -> dict | None:
         return pool
     if not all(isinstance(e, dict) for e in available):
         return pool
-    slugs = {e.get(wire.HOISTED_PERMASLUG, _MISSING) for e in available}
-    hoistable = (
-        len(slugs) == 1
-        and _MISSING not in slugs
-        and wire.HOISTED_PERMASLUG not in pool
-    )
-    if not hoistable:
-        present = sorted(str(s) for s in slugs if s is not _MISSING)
-        if len(slugs) > 1:
-            logger.warning(
-                "OpenRouter pool for %s: entries disagree on the permaslug (%s); "
-                "endpoints is stored with each entry's own model.",
-                wire.model_of_body(body), ", ".join(present),
-            )
+    model = wire.model_of_body(body)
+    if wire.HOISTED_PERMASLUG in pool:
+        logger.warning(
+            "OpenRouter pool for %s: the pool carries its own %r key; nothing is "
+            "hoisted, and a reader cannot tell it from a hoisted permaslug.",
+            model, wire.HOISTED_PERMASLUG,
+        )
         return pool
-    (slug,) = slugs
-    pool[wire.HOISTED_PERMASLUG] = slug
+    slugs = [e.get(wire.HOISTED_PERMASLUG) for e in available]
+    strings = sorted({s for s in slugs if isinstance(s, str)})
+    without = sum(1 for e in available if not isinstance(e.get(wire.HOISTED_PERMASLUG), str))
+    if len(strings) != 1 or without:
+        said = []
+        if len(strings) > 1:
+            said.append(f"entries disagree on the permaslug ({', '.join(strings)})")
+        if without:
+            said.append(f"{without} of {len(available)} entries carry no string permaslug")
+        logger.warning(
+            "OpenRouter pool for %s: %s; endpoints is stored with each entry's own model.",
+            model, "; ".join(said),
+        )
+        return pool
+    pool[wire.HOISTED_PERMASLUG] = strings[0]
     pool["available"] = [
         {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in available
     ]

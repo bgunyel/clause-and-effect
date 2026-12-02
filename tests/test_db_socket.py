@@ -1784,3 +1784,92 @@ def test_a_disabled_log_does_not_count_an_unmatched_request(rows, monkeypatch, c
         post_sync(transport, url=GROQ)
 
     assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+# --------------------------------------------------------------------------
+# The pool's permaslug (#449): what is hoisted, and what is said when nothing is
+# --------------------------------------------------------------------------
+
+
+HDR_1_PERMASLUG = "deepseek/deepseek-v4-flash-20260731"
+
+
+def a_pool_edited(edit) -> httpx.Response:
+    """``hdr-1``'s response with its pool passed through ``edit`` first."""
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    edit(body["openrouter_metadata"]["endpoints"])
+    return replay(wire, body=body)
+
+
+def test_an_unhashable_permaslug_keeps_the_row_and_its_cost(rows, caplog):
+    """
+    A dict-valued ``model`` used to raise ``TypeError: unhashable type`` inside
+    the row build, and the whole attempt — cost included — was lost and
+    counted. Now the anomaly is carried in the data, as the docstring said.
+    """
+    def edit(pool):
+        pool["available"][1]["model"] = {"id": "x"}
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert len(rows) == 1
+    assert rows[0].cost == 1.0705716e-05
+    assert "model" not in rows[0].endpoints
+    assert rows[0].endpoints["available"][1]["model"] == {"id": "x"}
+    assert rows[0].endpoints["available"][0]["model"] == HDR_1_PERMASLUG
+    assert LEDGER.failed == 0
+    assert "1 of 23 entries carry no string permaslug" in caplog.text
+
+
+def test_a_pool_whose_every_permaslug_is_null_hoists_nothing(rows, caplog):
+    """
+    Round 2's item 1: hoisting the ``null`` wrote ``{"model": null}`` beside the
+    pool and lost null-versus-missing on every entry. Only a string is hoisted.
+    """
+    def edit(pool):
+        for entry in pool["available"]:
+            entry["model"] = None
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    endpoints = rows[0].endpoints
+    assert "model" not in endpoints
+    assert endpoints["available"][0] == {"provider": "Baidu", "model": None, "selected": True}
+    assert "23 of 23 entries carry no string permaslug" in caplog.text
+
+
+def test_entries_that_agree_beside_one_without_a_permaslug_are_not_called_a_disagreement(
+    rows, caplog,
+):
+    """
+    Round 3's item 4: one entry lacking ``model`` beside 22 that agree used to
+    warn *entries disagree on the permaslug* and then name a single slug.
+    """
+    def edit(pool):
+        del pool["available"][3]["model"]
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert "model" not in rows[0].endpoints
+    assert "disagree" not in caplog.text
+    assert "1 of 23 entries carry no string permaslug" in caplog.text
+
+
+def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog):
+    """
+    M05, and round 3's item 3. The pool's own ``model`` is kept as sent and
+    nothing is hoisted over it — and since the hoisted sibling has that same
+    name, a reader cannot tell the two apart, so the write says so.
+    """
+    def edit(pool):
+        pool["model"] = "the pool's own"
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    endpoints = rows[0].endpoints
+    assert endpoints["model"] == "the pool's own"
+    assert endpoints["available"][0] == {
+        "provider": "Baidu", "model": HDR_1_PERMASLUG, "selected": True,
+    }
+    assert "pool carries its own 'model' key" in caplog.text
