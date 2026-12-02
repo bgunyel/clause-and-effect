@@ -16,6 +16,7 @@ from ai_common import get_llm
 
 from src.config import get_settings
 from src.llm_config import get_llm_config
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.clause_and_effect.agents import ComplianceAgent
 from src.call_log_run import call_log_run_sync
 
@@ -35,6 +36,8 @@ def main():
         model_provider=model_params["model_provider"],
         api_key=model_params["api_key"],
         model_args=model_params["model_args"],
+        app_url=APP_URL,
+        app_title=APP_TITLE,
     )
 
     output = llm.invoke("Give me information about Ankara.")

@@ -8,8 +8,10 @@ transformers → torch. Not ``ai_common`` as a whole: the judge imports
 modules over five runs on 2026-12-01, and no torch — each a fresh
 ``uv run python -c``, ``sys.modules`` and ``time.perf_counter()`` read just
 before ``import ai_common.enums`` and just after). Nor is it the repository's
-only route to ``get_llm``:
-``compliance_agent.py`` and some scripts import ``ai_common`` themselves —
+only route to ``get_llm``: ``tests/test_openrouter_attribution.py`` lists
+every file outside ``tests/`` and ``scripts/probe_*.py`` that imports or
+names it. And ``compliance_agent.py`` and some
+scripts import ``ai_common`` themselves —
 ``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
 every importer. Keeping it alone here
 is what lets the judge's dataclasses, every stage's prompt builder and all of
@@ -36,7 +38,8 @@ While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
 because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
 measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
-now cost nothing to name where they are used.
+now cost nothing to name where they are used. :mod:`src.llm.attribution`, the
+other module-scope import here (#25), imports nothing either.
 """
 from __future__ import annotations
 
@@ -46,6 +49,7 @@ from typing import TYPE_CHECKING, Any, Dict, Generic, TypeVar, TypedDict, cast
 
 from pydantic import BaseModel, ValidationError
 
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA, TOOL_CALL_AUTO
 
 if TYPE_CHECKING:
@@ -269,6 +273,10 @@ def build_structured_llm(
         # panelist rewriting another's sampling. That cannot help here: this is
         # a single entry eroding across repeated builds of *itself*.
         model_args=dict(model_params["model_args"]),
+        # This project's OpenRouter attribution rather than LangChain's
+        # defaults; ignored by every other provider. See src.llm.attribution.
+        app_url=APP_URL,
+        app_title=APP_TITLE,
     )
     if mode == JSON_SCHEMA:
         # `response_format` rather than tools. `include_raw` behaves identically

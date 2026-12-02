@@ -6,6 +6,7 @@ from pathlib import Path
 from ai_common import calculate_token_cost, get_llm
 from src.config import get_settings
 from src.llm_config import get_llm_config
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.call_log_run import call_log_run
 
 
@@ -154,7 +155,9 @@ async def generate_tier_one_dataset():
             model_name=x['model'],
             model_provider=x['model_provider'],
             api_key=x['api_key'],
-            model_args=x['model_args']
+            model_args=x['model_args'],
+            app_url=APP_URL,
+            app_title=APP_TITLE,
         )
         for x in model_params
     ]

@@ -20,6 +20,8 @@ Layout
 =================  =========================================================
 module             holds
 =================  =========================================================
+``attribution``    the app attribution every OpenRouter request carries
+                   (``APP_URL``, ``APP_TITLE``); two constants
 ``channels``       how a model is asked to return a schema; three constants
 ``structured``     ``build_structured_llm``, ``StructuredPayload`` — the
                    tier's only ``ai_common`` touchpoint, and its only
