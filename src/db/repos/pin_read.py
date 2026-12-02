@@ -1179,8 +1179,9 @@ def shape_pin_read(
     # descend*; it is counted, and it blocks a pass through ``commits_known``.
     unknown_descent: set[uuid.UUID] = set()
     # One answer per distinct (cause, commit), this call's own (#443): see the
-    # docstring. A raise from ``ancestry`` ends the shaping and this cache with
-    # it, so *cannot tell* is never answered, least of all as *does not descend*.
+    # docstring. A raise from ``ancestry`` ends the shaping and this cache
+    # with it, so *cannot tell* is never answered, least of all as *does not
+    # descend*.
     answered: dict[tuple[str, str], bool] = {}
 
     def descends(cause: str, a: _Attempt) -> bool | None:
