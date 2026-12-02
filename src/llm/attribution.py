@@ -10,9 +10,11 @@ chosen them; they arrived with the library.
 
 **Written down here once, and passed explicitly at every** ``get_llm`` **call
 site** in the repository outside ``tests/`` and the probes below —
-``tests/test_openrouter_attribution.py`` holds the list and fails on a new
-site, and on any reference to ``get_llm`` that is not such a call, however the
-name was imported. They reach the client as ``get_llm``'s ``app_url`` /
+``tests/test_openrouter_attribution.py`` holds the list of files that import
+or name ``get_llm`` and fails on a new one, on any reference to it that is not
+such a call, and on an import that renames it. It holds the routes to
+OpenRouter that bypass ``get_llm`` to a list as well. What neither can read
+is stated there. They reach the client as ``get_llm``'s ``app_url`` /
 ``app_title`` parameters (ai-common #34); every provider but OpenRouter ignores
 them, so a site passes them without knowing which provider it builds.
 

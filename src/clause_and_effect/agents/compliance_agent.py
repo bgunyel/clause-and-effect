@@ -6,7 +6,7 @@ import time
 
 from pydantic import SecretStr
 
-from ai_common import calculate_token_cost, get_llm
+from ai_common import calculate_token_cost
 from src.clause_and_effect.generators import Generator
 from src.clause_and_effect.retrieval import VectorDatabase
 

@@ -140,28 +140,35 @@ def test_the_async_client_sends_this_projects_attribution(wire):
 #
 # **What the guard reads.** Every ``*.py`` under the repository except hidden
 # directories (``.venv``, ``.git``, ``.claude`` and the worktrees in it,
-# ``.github``), the top-level ``tests/``, and ``scripts/probe_*.py`` — the one
-# exemption :mod:`src.llm.attribution` states. In each file, a *site* is any
-# reference to ``get_llm``, not only a call: the name itself, any name an
-# ``import ... get_llm as x`` binds, and any attribute ``.get_llm``. So
-# ``build_model(...)`` after ``from ai_common import get_llm as build_model``,
-# ``partial(get_llm, ...)`` and ``ai_common.llm.get_llm(...)`` are all sites,
-# and a reference that is not a call with both keywords fails. Round 1 of #487
-# measured the first two, and a non-probe ``scripts/`` file, surviving green
-# under the previous guard, which matched a callee spelled ``get_llm`` under
-# ``src/`` only.
+# ``.github``), any directory holding a ``pyvenv.cfg`` (a virtualenv not named
+# with a dot), the top-level ``tests/``, and ``scripts/probe_*.py`` — the one
+# exemption :mod:`src.llm.attribution` states.
 #
-# **The trade.** ``partial(get_llm, app_url=APP_URL, app_title=APP_TITLE)``
-# would attribute correctly, and it is refused anyway: it is not a call, and
-# following a partial to the call it ends in is what a static check cannot do.
-# Nothing here writes one; write the call out instead.
+# **What makes a file a site.** Any import of ``get_llm``, used or not, and
+# any other reference to it: the name itself, any attribute ``.get_llm``, and
+# a star import from ``ai_common``. In a site, every reference must be a call
+# passing both keywords, and every import must bind the name ``get_llm``
+# itself. An import counts because a binding is what another module imports
+# (review round 2 of #487: ``from ai_common import get_llm as build_model``,
+# never called, and a second file calling ``build_model`` from it, survived
+# green). The rename is refused because a renamed binding re-exported is no
+# longer findable by name in the file that imports it; with the name kept, that
+# file holds ``get_llm`` too and is a site.
+#
+# **The trades.** Two shapes that would attribute correctly are refused anyway,
+# and nothing here writes either: ``partial(get_llm, app_url=APP_URL,
+# app_title=APP_TITLE)``, which is not a call, and following a partial to the
+# call it ends in is what a static check cannot do; and
+# ``from ai_common import get_llm as build_model`` called correctly, which is
+# the rename above. Write the call out, under its own name.
 #
 # **What it cannot read**, by design: a name spelled at run time
-# (``getattr(ai_common, "get_llm")``), and a request to openrouter.ai written
-# by hand. Neither is a shape anyone here writes; the second is what
-# ``test_nothing_else_builds_an_openrouter_model`` narrows to the libraries.
+# (``getattr(ai_common, "get_llm")``), an endpoint or a key assembled at run
+# time, and the OpenAI SDK's own ``OPENAI_BASE_URL`` environment variable.
+# ``test_every_other_route_to_openrouter_is_a_known_one`` holds the routes that
+# do not pass through ``get_llm`` to the spellings it can read.
 
-#: The files that reference `get_llm`, written out. A new one turns
+#: The files that import or reference `get_llm`, written out. A new one turns
 #: `test_the_get_llm_sites_are_the_known_ones` red, so whoever adds it decides
 #: whether it may build an OpenRouter model.
 GET_LLM_SITES = {
@@ -184,7 +191,9 @@ def _python_files() -> list[Path]:
         here = Path(directory)
         dirnames[:] = sorted(
             d for d in dirnames
-            if not d.startswith(".") and not (here == ROOT and d == "tests")
+            if not d.startswith(".")
+            and not (here == ROOT and d == "tests")
+            and not (here / d / "pyvenv.cfg").exists()
         )
         for name in sorted(filenames):
             rel = (here / name).relative_to(ROOT)
@@ -193,37 +202,40 @@ def _python_files() -> list[Path]:
     return files
 
 
-def _get_llm_references(tree: ast.AST) -> list[tuple[ast.AST, ast.Call | None]]:
-    """Every reference to ``get_llm`` in ``tree``, each paired with the call
-    it is the callee of, or ``None`` when it is not one."""
+def _get_llm_uses(
+    tree: ast.AST,
+) -> tuple[list[str], list[tuple[ast.AST, ast.Call | None]]]:
+    """``(imports, references)`` of ``get_llm`` in ``tree``: the name each
+    import binds (``*`` for a star import from ``ai_common``), and every other
+    reference, each paired with the call it is the callee of, or ``None``."""
     names = {"get_llm"}
-    references: list[ast.AST] = []
+    imports: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name == "get_llm":
                     names.add(alias.asname or alias.name)
+                    imports.append(alias.asname or alias.name)
                 elif alias.name == "*" and (node.module or "").startswith("ai_common"):
-                    # Binds `get_llm` with no name in the file to find it by.
-                    references.append(node)
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Name) and node.id in names) or (
-            isinstance(node, ast.Attribute) and node.attr == "get_llm"
-        ):
-            references.append(node)
+                    imports.append("*")
+    references = [
+        node for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id in names)
+        or (isinstance(node, ast.Attribute) and node.attr == "get_llm")
+    ]
     callee_of = {
         id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)
     }
-    return [(ref, callee_of.get(id(ref))) for ref in references]
+    return imports, [(ref, callee_of.get(id(ref))) for ref in references]
 
 
-def _sites() -> dict[str, tuple[ast.AST, list[tuple[ast.AST, ast.Call | None]]]]:
+def _sites() -> dict[str, tuple[ast.AST, list[str], list[tuple[ast.AST, ast.Call | None]]]]:
     sites = {}
     for rel in _python_files():
         tree = ast.parse((ROOT / rel).read_text(), filename=str(rel))
-        references = _get_llm_references(tree)
-        if references:
-            sites[rel.as_posix()] = (tree, references)
+        imports, references = _get_llm_uses(tree)
+        if imports or references:
+            sites[rel.as_posix()] = (tree, imports, references)
     return sites
 
 
@@ -265,7 +277,8 @@ def test_the_get_llm_sites_are_the_known_ones():
 
 @pytest.mark.parametrize("path", sorted(GET_LLM_SITES))
 def test_every_get_llm_reference_is_a_call_passing_the_one_definition(path):
-    tree, references = _sites()[path]
+    tree, imports, references = _sites()[path]
+    assert [name for name in imports if name != "get_llm"] == [], "renamed or star"
     assert references
     for ref, call in references:
         assert call is not None, f"not a call: {ast.unparse(ref)}"
@@ -282,27 +295,89 @@ def test_every_get_llm_reference_is_a_call_passing_the_one_definition(path):
         ]
 
 
-#: Libraries that build an OpenRouter model without `get_llm`, and so without
-#: the attribution: `ChatOpenRouter` is what `get_llm` builds, `openrouter` the
-#: SDK beneath it, `init_chat_model` LangChain's generic builder.
-OTHER_ROUTES = {"ChatOpenRouter", "init_chat_model", "langchain_openrouter", "openrouter"}
+# --- every other route to OpenRouter ------------------------------------------
+#
+# Four spellings of a route that does not pass through `get_llm`, each a name
+# no attribution can ride along on:
+#
+# * a **library** that builds an OpenRouter model: `ChatOpenRouter` (what
+#   `get_llm` builds), `langchain_openrouter`, `openrouter` (the SDK beneath
+#   it), `init_chat_model` (LangChain's generic builder);
+# * the **endpoint**: a string constant naming `openrouter.ai`, docstrings
+#   aside;
+# * the **key**: `OPENROUTER_API_KEY` as a name, an attribute, or a whole
+#   string;
+# * an **OpenAI-compatible client**, which reaches OpenRouter by a `base_url`
+#   that may come from anywhere, so the endpoint spelling alone would miss it:
+#   `openai`, `langchain_openai`, `OpenAI`, `AsyncOpenAI`, `ChatOpenAI`,
+#   `AzureChatOpenAI`.
+#
+# Review round 2 of #487 measured `ChatOpenAI(base_url="https://openrouter.ai
+# /api/v1")` surviving green when only the libraries were read. Every spelling
+# found is held to a literal inventory, one entry per occurrence, so a new
+# route, or a second one in a file already listed, needs a decision.
+
+LIBRARIES = {"ChatOpenRouter", "init_chat_model", "langchain_openrouter", "openrouter"}
+OPENAI_COMPATIBLE = {
+    "openai", "langchain_openai", "OpenAI", "AsyncOpenAI", "ChatOpenAI", "AzureChatOpenAI",
+}
+KEY = "OPENROUTER_API_KEY"
+ENDPOINT = "openrouter.ai"
+
+#: What each entry is: `config.py` declares the key; `llm_config.py` reads it
+#: into the roster `get_llm` builds from; `sweep.py` reads it, and names the
+#: endpoint, for the `/api/v1/generation` metadata GET, which is not a model
+#: request; `socket_patch.py` names the endpoint as its capture predicate;
+#: `embedding_generator.py` builds an OpenAI client for embeddings at
+#: api.openai.com.
+OTHER_ROUTES = [
+    "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
+    "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
+    "src/clause_and_effect/retrieval/embedding_generator.py openai",
+    "src/config.py OPENROUTER_API_KEY",
+    "src/db/capture/socket_patch.py openrouter.ai",
+    "src/db/sweep.py OPENROUTER_API_KEY",
+    "src/db/sweep.py openrouter.ai",
+    "src/llm_config.py OPENROUTER_API_KEY",
+]
 
 
-def test_nothing_else_builds_an_openrouter_model():
+def _docstrings(tree: ast.AST) -> set[int]:
+    owners = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    return {
+        id(node.body[0].value) for node in ast.walk(tree)
+        if isinstance(node, owners) and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+    }
+
+
+def _route_spellings(node: ast.AST, docstrings: set[int]) -> list[str]:
+    if isinstance(node, ast.Import):
+        spelled = [alias.name.split(".")[0] for alias in node.names]
+    elif isinstance(node, ast.ImportFrom):
+        spelled = [(node.module or "").split(".")[0]]
+        spelled += [alias.name for alias in node.names]
+    elif isinstance(node, ast.Name):
+        spelled = [node.id]
+    elif isinstance(node, ast.Attribute):
+        spelled = [node.attr]
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if id(node) in docstrings:
+            return []
+        if ENDPOINT in node.value.lower():
+            return [ENDPOINT]
+        return [KEY] if node.value == KEY else []
+    else:
+        return []
+    return [s for s in spelled if s in LIBRARIES | OPENAI_COMPATIBLE | {KEY}]
+
+
+def test_every_other_route_to_openrouter_is_a_known_one():
     found = []
     for rel in _python_files():
         tree = ast.parse((ROOT / rel).read_text(), filename=str(rel))
+        docstrings = _docstrings(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                spelled = [alias.name.split(".")[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                spelled = [(node.module or "").split(".")[0]]
-                spelled += [alias.name for alias in node.names]
-            elif isinstance(node, ast.Name):
-                spelled = [node.id]
-            elif isinstance(node, ast.Attribute):
-                spelled = [node.attr]
-            else:
-                continue
-            found += [f"{rel}:{node.lineno} {s}" for s in spelled if s in OTHER_ROUTES]
-    assert found == []
+            found += [f"{rel} {s}" for s in _route_spellings(node, docstrings)]
+    assert sorted(found) == OTHER_ROUTES
