@@ -2438,11 +2438,13 @@ def raising_on(pair):
     return counting(answer)
 
 
-def test_an_ancestry_raise_on_a_repeated_pair_reaches_the_caller_and_is_never_a_value():
+def test_an_ancestry_raise_reaches_the_caller_at_the_first_ask():
     """
-    ``(CAUSE, AFTER)`` comes up once per acquisition row, 29 times. The first
-    raise ends the shaping: it is not stored as *does not descend*, and the
-    shaping does not go on to the next row.
+    ``(CAUSE, AFTER)`` would come up once per acquisition row, 29 times, but
+    the first raise ends the shaping: it reaches the caller and is not read as
+    *does not descend*, and the shaping does not go on to the next row. So the
+    pair is asked once with a cache or without one, and this test says nothing
+    about the cache (#481 review round 1, N3).
     """
     ask, calls = raising_on((CAUSE, AFTER))
 
@@ -2452,21 +2454,6 @@ def test_an_ancestry_raise_on_a_repeated_pair_reaches_the_caller_and_is_never_a_
             regime=pr.Regime.FORCED, ancestry=ask,
         )
     assert calls == [(CAUSE, AFTER)]
-
-
-def test_an_ancestry_raise_on_a_repeated_pair_is_a_failed_read_through_the_repository(flavour, enabled, monkeypatch):
-    answering(monkeypatch, flavour, [cell(commit_sha=AFTER), []])
-    ask, calls = raising_on((CAUSE, AFTER))
-
-    result = resolve(flavour().pin_read(
-        declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
-        regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
-    ))
-
-    assert result is None
-    assert calls == [(CAUSE, AFTER)]
-    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
-    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
 
 
 def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatch):
@@ -2491,3 +2478,87 @@ def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatc
     assert len(threads) == 1
     assert result.outcome is pr.Outcome.MEMBER
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+
+
+def on_the_loop(read):
+    """Run ``read()`` on a fresh event loop: that loop's thread, and the result."""
+
+    async def run():
+        return threading.get_ident(), await read()
+
+    return asyncio.run(run())
+
+
+def test_the_async_difficulty_read_counts_tokens_on_the_event_loop(enabled, monkeypatch):
+    """
+    The off-the-loop test's mirror (#481 review round 1, W1): only the pin
+    read is shaped in a worker thread. The difficulty read runs the caller's
+    ``count_tokens``, whose blocking is not measured, on the loop as before
+    #443.
+    """
+    answering(monkeypatch, AsyncCallLog, [[served("gdpr_art6_case1")]])
+    threads = []
+
+    def counted(quote):
+        threads.append(threading.get_ident())
+        return words(quote)
+
+    loop_thread, result = on_the_loop(lambda: AsyncCallLog().failure_rate_against_difficulty(
+        regime=pr.Regime.ORGANIC, run_ids=[RUN], cases=QUOTES, count_tokens=counted,
+    ))
+
+    assert threads and set(threads) == {loop_thread}
+    assert result.points == (pr.DifficultyPoint("gdpr_art6_case1", 1, 1, 0),)
+
+
+def test_the_async_positive_control_shapes_on_the_event_loop(enabled, monkeypatch):
+    """The same mirror for the third read that shares the pin read's module."""
+    answering(monkeypatch, AsyncCallLog, [[]])
+    threads = []
+
+    def shape(rows, **_):
+        threads.append(threading.get_ident())
+        return "shaped"
+
+    monkeypatch.setattr(pr, "shape_positive_control", shape)
+
+    loop_thread, result = on_the_loop(lambda: AsyncCallLog().positive_control(
+        model=MODEL, channel=CHANNEL, reference=PARASAIL, comparisons=[VENICE], run_ids=[RUN],
+    ))
+
+    assert (threads, result) == ([loop_thread], "shaped")
+
+
+def test_a_pin_read_cancelled_while_it_shapes_is_counted_neither_way_and_its_thread_runs_on(enabled, monkeypatch):
+    """
+    The accepted cost of shaping off the loop (#481 review round 1, N5): a
+    cancel ends the await and not the thread. The cancel reaches the caller,
+    the read is counted neither ran nor failed, and ``asyncio.run`` waits for
+    the thread's git to finish, so its one ask lands after the cancel.
+    """
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    asked, release = threading.Event(), threading.Event()
+    finished = []
+
+    def ask(ancestor, descendant):
+        asked.set()
+        release.wait(5)
+        finished.append((ancestor, descendant))
+        return ancestry(ancestor, descendant)
+
+    async def cancel_while_shaping():
+        read = asyncio.create_task(AsyncCallLog().pin_read(
+            declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
+        ))
+        assert await asyncio.to_thread(asked.wait, 5)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        assert finished == []
+        release.set()
+
+    asyncio.run(cancel_while_shaping())
+
+    assert finished == [(CAUSE, AFTER)]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (0, 0, 0)

@@ -6,10 +6,13 @@ because an asyncpg connection is bound to the event loop that opened it and only
 one of the two engines is ever built in a given process — save the socket
 patch's accepted exception, a process sending through both ``httpx`` clients
 (see :mod:`src.db.engine`). The two classes are deliberately parallel and the
-duplication is deliberate: the bodies differ only by ``await``, and the
-alternatives — a shared base with a hook per statement, or one class branching
-on a flag — both hide which path a reader is on, in a layer whose whole purpose
-is that a failure on one path must not reach the other.
+duplication is deliberate: the bodies differ only by ``await``, save one
+stated difference, ``AsyncCallLog._read``'s ``off_loop``, which shapes the pin
+read in a worker thread and has no sync counterpart because there is no event
+loop to keep it off (#443). The alternatives — a shared base with a hook per
+statement, or one class branching on a flag — both hide which path a reader is
+on, in a layer whose whole purpose is that a failure on one path must not reach
+the other.
 
 **Nothing here raises**, with one stated exception. Design §Failure policy: a
 logging failure must never fail a judged call, and must never be silent. Every
@@ -399,6 +402,14 @@ class AsyncCallLog:
         ``count_tokens``, and still shapes on the loop: whether that blocks
         has not been measured, and #443 did not change it.
         :class:`SyncCallLog` has no loop to block and shapes in place.
+
+        A caller that cancels this read while it shapes, on a deadline say,
+        ends the await and not the thread: git's subprocesses run on to an
+        answer nobody reads, and ``asyncio.run``'s executor shutdown waits for
+        them. Before #443 the shaping could not be interrupted halfway. That is
+        accepted, as this read has no production caller yet. The cancel
+        propagates and the read is counted neither ran nor failed, as a cancel
+        during its queries already was.
         """
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)
@@ -526,8 +537,10 @@ class SyncCallLog:
     """
     The product path's repository, on psycopg.
 
-    Parallel to :class:`AsyncCallLog` line for line. See this module's docstring
-    for why that is written out twice rather than shared.
+    Parallel to :class:`AsyncCallLog` line for line, save ``off_loop`` and the
+    ``asyncio.to_thread`` it selects, which only the async ``_read`` has
+    (#443). See this module's docstring for why that is written out twice
+    rather than shared.
     """
 
     def record_run(self, run: LlmRun) -> bool:
