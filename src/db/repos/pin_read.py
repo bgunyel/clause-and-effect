@@ -362,6 +362,10 @@ def _permaslug(a: _Attempt) -> str | None:
     """
     The mixed-cell amendment's permaslug: the one hoisted in ``endpoints``, or
     failing that the routing chain's. A null is its own bucket, never a value.
+
+    A pool that carried a ``model`` key of its own reads here as a hoisted
+    permaslug: the row cannot tell the two apart, and the socket warns when
+    it writes one (``socket_patch.pool_of``, #449). Never observed.
     """
     if isinstance(a.endpoints, dict) and isinstance(a.endpoints.get(HOISTED_PERMASLUG), str):
         return a.endpoints[HOISTED_PERMASLUG]

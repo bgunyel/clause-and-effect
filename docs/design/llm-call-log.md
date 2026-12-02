@@ -866,7 +866,14 @@ perform. So the caller sees the same response and the same exception. Only the
 public API is used, and no private method is patched. `Client.send` is wrapped
 the same way, with `read()` and `close()`. A caller that asked for
 `stream=True` reads the body itself, so its attempt row carries what the
-headers say (`http_status`, `generation_id_header`) and no body column.
+headers say (`http_status`, `generation_id_header`) and no body column. Those
+nulls are *not read*, not *not reported*, and nothing on the row marks it as
+streamed; its `request_seconds` is the time to the headers. The generation
+endpoint holds most of what the body carried, under `generation_id_header`,
+though the sweep reads `generation_id` only, and whether it falls back is
+[#467](https://github.com/bgunyel/clause-and-effect/issues/467)'s. No caller
+streams today, and a streaming caller is the trigger for a marker column
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 
 Whether OpenRouter sends the headers before the body on a non-streamed
 completion is **unobserved**. The design is the same either way. The answer only
@@ -1305,7 +1312,10 @@ wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
-counted and appear in the report. The total is the number that matters, and it
+counted and appear in the report. Settings that cannot be read give a
+placeholder target and a withheld message rather than raising, since a settings
+defect is also what makes the gate raise, and its count asked for both
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
 
 Two things about the boundary are worth stating, because both were wrong in the
@@ -1354,7 +1364,7 @@ NOTHING`), so no entry point has to remember to open one.
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
 | `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TIMEOUT` / `TRANSPORT_PROBLEM` |
-| `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432) |
+| `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432), floored at 0 with a warning ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)) |
 | `started_at` | wrapper | **departure 2** — places the call against the clock, not merely inside its run |
 | `generation_id`, `cost`, `finish_reason` | `response_metadata` | **what the caller believed** — the last attempt only |
 | `prompt_tokens`, `completion_tokens`, `reasoning_tokens` | `usage_metadata` | |
@@ -1402,7 +1412,7 @@ patch. **This is the table that says what a call actually cost.**
 | `requested_slug` | 1 | `model` in the **request** body, read by the socket before the send; written on every attempt, no-response and raised ones included. The slug `ai_common` resolved the `ModelNames` value to (#387) |
 | `system_fingerprint` | 1 | `system_fingerprint` in the response body; null on 15 of 16 captured bodies, and null means not reported. Printed by the acceptance read, never a gate (#387) |
 | `endpoints` | 1 | `openrouter_metadata.endpoints` — `total` and `available`; JSONB, **header on** |
-| `openrouter_attempt` | 1 | `openrouter_metadata.attempt` — `SMALLINT`, **header on**; OpenRouter's counter over upstream tries, never ours |
+| `openrouter_attempt` | 1 | `openrouter_metadata.attempt` — `SMALLINT`, **header on**; OpenRouter's counter over upstream tries, never ours. A value past `SMALLINT` is written null with a warning rather than losing the row ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)) |
 | `metadata_header` | 1 | the request **as sent**, read after the socket's mutation step — `injected` / `caller_enabled` / `caller_other` / `absent`; `NOT NULL`, and *unknown* is unwritable (#34) |
 | `http_status` | 1 | the socket |
 | `error_type` | 1 | the raised exception's qualified class name, verbatim — `httpx.ReadTimeout`; null on an attempt that got a response, never classified at write time (#385) |
@@ -1451,14 +1461,20 @@ self-detecting at the join in a way a wrong provider name never is. A disagreeme
 shows up as two columns differing, which is queryable without new vocabulary.
 
 **The `endpoints` column's shape is not fixed, and that is deliberate.** The
-permaslug is hoisted to a sibling key **only when it is constant across the
-entries**; when it is not, the entries keep their own `model` key and the sibling
-is absent. A reader tells the two apart by whether the sibling is there, so the
-anomaly is carried in the data. It is not an `assert` — nothing in the call log
+permaslug is hoisted to a sibling key **only when every entry carries the same
+string**; when they do not — two spellings, or an entry whose `model` is
+absent, `null` or not a string — the entries keep their own `model` key and the
+sibling is absent. A reader tells the two apart by whether the sibling is
+there, so the anomaly is carried in the data. One shape defeats that reading:
+a pool that carries a `model` key of its own keeps it, nothing is hoisted over
+it, and it reads exactly like a hoisted permaslug. Never observed; the socket
+warns when it writes one, and the trade is stated in `socket_patch.pool_of`
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts the writes that landed
 and did not and the reads that ran and did not (#440), how the log itself fared,
-and would acquire a second meaning with an opposite remedy. The socket names the model and the
-distinct spellings in a `logger.warning` (`socket_patch.pool_of`, #432). Measured cost of the degraded form:
+and would acquire a second meaning with an opposite remedy. The socket names the model, the
+row (`attempt_id` and `generation_id`, #449) and the distinct spellings in a `logger.warning`
+(`socket_patch.pool_of`, #432). Measured cost of the degraded form:
 **1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were
@@ -2202,7 +2218,9 @@ Decided here, and flagged on the pull request rather than settled silently:
   nothing anyway, is declined.
 - **The hoisted permaslug's key is `model`**, the key the pool entries carry
   it under. It is defined once, as `response.HOISTED_PERMASLUG`, which the
-  socket writes with and the pin read imports (#432).
+  socket writes with and the pin read imports (#432). A pool-level key of the
+  same name reads as a hoisted permaslug; the socket warns when it writes one
+  ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 - **Which tokenizer measures *quote token count*** is not named by the
   pre-registration. The difficulty read takes a `count_tokens` callable and
   chooses none.
@@ -2506,7 +2524,11 @@ match, and no number was spent.
   empty-diff check silently, and its migration has to be written by hand.
 - **`seam_matched` and `request_timeouts` are the call's tally since #432**, so
   a row with `seam_matched = 0` beside attempt children means the socket wrote
-  attempts its call's tally did not see — a defect, not the old constant. The
+  attempts its call's tally did not see — a defect, not the old constant —
+  with one known exception: a sync `invoke` left running in an executor
+  thread after its outer task was cancelled keeps counting into a tally whose
+  row is already built (`CallTally`,
+  [#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The
   deadline columns are the caller's declaration since #435; every judged
   entry point declares at its root, so a judged row reads *undeclared* only
   when a declaration was forgotten, which `UNDECLARED_DEADLINES` reports. A
@@ -2631,10 +2653,11 @@ throwaway Postgres 17 (#428) and not yet on the live instance (*Known gaps*).
 The socket patch's statements were checked against the code at the commit
 that added it (#432), by `tests/test_db_socket.py`, which replays the committed
 OpenRouter bodies, and none against live OpenRouter. It was mutation-swept in
-review on #432's pull request, and the mutants that survived there are filed
-as [#449](https://github.com/bgunyel/clause-and-effect/issues/449) rather than
-fixed. The entry-point seam's statements were checked against the code at the
-commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
+review on #432's pull request, and the mutants that survived there were filed
+as [#449](https://github.com/bgunyel/clause-and-effect/issues/449). Each is
+now pinned by a test in `tests/test_db_socket.py` or `tests/test_db_capture.py`,
+mutation-checked against the mutant it names. The entry-point seam's
+statements were checked against the code at the commit that added it (#433), by `tests/test_call_log_run.py` over recorders at
 the repository and engine boundary, and by the static
 `tests/test_call_log_run_adoption.py`; no seamed run has been observed live.
 `llm_call_sync()` and the generator's one call were checked against the code

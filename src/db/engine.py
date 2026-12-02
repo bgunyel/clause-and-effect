@@ -253,9 +253,16 @@ def safe_target() -> str:
 
     Returns a placeholder rather than raising when there is nothing to describe,
     since this is called from failure paths and a logging helper that throws
-    inside an exception handler replaces the error it was reporting.
+    inside an exception handler replaces the error it was reporting. **That
+    includes settings that cannot be read** (#449): a settings defect is what
+    makes :func:`is_enabled` raise, so a failure path that counts the gate's
+    exception reaches this with the same defect, and raising here lost the
+    count it was called to describe.
     """
-    raw = raw_url()
+    try:
+        raw = raw_url()
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        return "<DB_URL unreadable>"
     if not raw:
         return "<no DB_URL>"
     try:
@@ -275,9 +282,17 @@ def redact(message: object) -> str:
     public because the repository layer logs the same class of exception from
     the same driver — a second implementation there would be a second thing to
     get right, and this one is the tested one.
+
+    **Settings that cannot be read withhold the message** (#449): without the
+    URL there is nothing to strip, and a message that may quote it cannot be
+    let through on the hope that it does not. Never raises, for
+    :func:`safe_target`'s reason — it runs inside exception handlers.
     """
     text_out = str(message)
-    raw = raw_url()
+    try:
+        raw = raw_url()
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        return "<message withheld: DB_URL unreadable, so it cannot be redacted>"
     if not raw:
         return text_out
     if raw in text_out:

@@ -482,10 +482,12 @@ class LlmAttempt(Base):
     # a gate (#387).
     system_fingerprint: Mapped[str | None] = mapped_column(String)
     # `openrouter_metadata.endpoints` — `total` and `available`, **header on**
-    # (#20). The permaslug is hoisted to a sibling key only when it is constant
-    # across the entries; when it is not, the entries keep their own `model`
-    # and the sibling is absent, so the anomaly is carried in the data (a
-    # `logger.warning`, never an assert). Order in `available` is preserved and
+    # (#20). The permaslug is hoisted to a sibling key only when every entry
+    # carries the same string; when they do not, the entries keep their own
+    # `model` and the sibling is absent, so the anomaly is carried in the data
+    # (a `logger.warning`, never an assert). A pool-level `model` of its own
+    # reads like a hoisted one, and is warned about (`socket_patch.pool_of`,
+    # #449). Order in `available` is preserved and
     # is not a ranking. The name `endpoints`, not `candidate_pool`: Bertan,
     # 2026-11-30, on #427.
     endpoints: Mapped[dict | None] = mapped_column(_jsonb())

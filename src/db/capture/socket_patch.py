@@ -56,7 +56,14 @@ How the patch behaves, in the order #385 fixes for one matched send:
    #433) also installs the patch only when the log is enabled; this gate is the
    backstop that does not depend on its installer. Its own cost is the one :func:`llm_call` pays
    too: asking imports :mod:`src.db.engine`, and with it SQLAlchemy, once per
-   process (0.28 s, measured 2026-11-30).
+   process (0.28 s, measured 2026-11-30). The capture predicate is *evaluated*
+   before the gate — a dict lookup, and the reason is a gate that raises: its
+   loss is counted under ``gate`` only for a request that had a row to lose
+   (:func:`_begin`, #449) — but neither seam counter, ``seam_matched`` nor
+   ``seam_unmatched``, moves until the gate has said yes.
+   A client that is already closed is passed straight through before any of
+   this: httpx refuses it before any transport, so it is no attempt and is
+   not counted as one (#449).
 1. **Capture predicate.** An exact table with one row, ``openrouter.ai`` +
    ``/api/v1/chat/completions``, the host compared by ``url.host`` equality —
    never a substring, so ``openrouter.ai.evil.com`` is not OpenRouter — and no
@@ -85,6 +92,19 @@ How the patch behaves, in the order #385 fixes for one matched send:
    way to see headers when the body read raises: httpx closes the response and
    re-raises, so the ``Response`` never reaches a plain wrapper (#385, *Headers
    on a raised body read*). Only public API is used.
+
+   **A caller that asked for ``stream=True`` gets a row of headers only.**
+   The caller reads the body, so the socket cannot: ``cost``, the tokens, the
+   served provider and every other body column are null on that row although
+   the stream carried them, and ``request_seconds`` is the time to the
+   headers, not to the last byte. That bends *null means the provider did
+   not report it*, and nothing on the row says it was streamed — a reader
+   cannot tell it from a body that reported nothing. **Stated rather than
+   fixed (#449)**: no caller streams today. The generation endpoint holds
+   most of what the body carried, under ``generation_id_header`` — though
+   the enrichment sweep reads ``generation_id`` only, and whether it falls
+   back to the header's is #467's. A streaming caller is the trigger for a
+   marker column.
 6. **Parse, write the row inline, then return — or re-raise with a bare
    ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
    outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is
@@ -147,6 +167,16 @@ No such caller exists: ``openrouter`` builds the client its caller's method
 calls for, and the judge path calls ``ainvoke``. It is accepted rather than
 guarded, because the alternative is dropping that request's row.
 
+**The async writer assumes one event loop per process**, the precondition
+:mod:`src.db.engine` states for the judge path, and the socket extends it to
+bare requests (#449). A process that sends through ``httpx.AsyncClient``
+under two separate ``asyncio.run`` calls writes the second loop's attempts
+through a pool holding connections of the first, closed, loop. Those rows are
+lost and counted, never raised. No entry point does this: each is one
+``asyncio.run(main())`` inside the seam. *Not measured* — there was no live
+asyncpg where it was found. Tying the writer to the running loop is the fix
+if an entry point ever needs two.
+
 Import cost: ``httpx`` (0.08 s) and the stdlib-only capture modules. The models
 and repositories — SQLAlchemy — are imported inside the functions that write,
 so a process that imports this and never installs it pays nothing for storage.
@@ -156,6 +186,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -300,53 +331,122 @@ def resolve_served_provider(body: Any) -> ServedProvider:
     return ServedProvider(None, None, None)
 
 
-# A sentinel for an entry with no ``model`` key, which is not the same as a null one.
-_MISSING = object()
-
-
-def pool_of(body: Any) -> dict | None:
+def pool_of(body: Any, *, who: str) -> dict | None:
     """
     ``llm_attempt.endpoints``: the pool, with the permaslug hoisted when constant.
 
     Hoisted to the sibling key :data:`~src.db.capture.response.HOISTED_PERMASLUG`
-    only when every entry carries the same ``model`` (#20). Otherwise the
-    entries are kept verbatim with their own ``model`` and the sibling is absent,
-    so the anomaly is carried in the data — and a ``logger.warning`` names it.
+    only when every entry carries the same **string** ``model`` (#20), and the
+    pool carries no key of that name itself. Otherwise the pool is kept as
+    sent, each entry with its own ``model``, so the anomaly is carried in the
+    data — and a ``logger.warning`` names it, and names the row (``who``).
     **Never an assertion**: this runs on a judged call. Every other key, on the
-    pool and on each entry, is kept as sent; ``available``'s order is preserved
-    and is not a ranking.
+    pool and on each entry, is kept as sent; ``available``'s order is
+    preserved and is not a ranking. An absent, ``null`` or empty
+    ``available`` is the one shape stored as sent with no warning, unless the
+    pool carries its own ``model``: it holds no permaslug to hoist or to
+    disagree about.
+
+    Four shapes, none of them observed, are decided here (#449):
+
+    - **A ``model`` that is not a string** — absent, ``null``, a dict — is never
+      hoisted. Hoisting a ``null`` would write ``{"model": null}`` beside the
+      pool and erase null-versus-missing on every entry; and the slugs are
+      compared as a list, not a set, so a dict-valued one is carried rather
+      than raising ``unhashable type`` and losing the whole row, cost included.
+    - **The warning names what it saw**: *entries disagree* only when two
+      distinct strings are present, and a count of the entries that carry no
+      string otherwise. One missing ``model`` beside 22 that agree is not a
+      disagreement.
+    - **An ``available`` that is not a list of entries** — a string, a list
+      holding a non-object — is warned about rather than read.
+    - **A pool that carries its own ``model``** keeps it, and nothing is hoisted
+      over it. That key is spelled the way a hoisted permaslug is, so a reader
+      (``pin_read._permaslug``) cannot tell the two apart from the row. **The
+      trade is stated rather than fixed**: renaming either key would make this
+      writer rewrite what OpenRouter sent, or move a key every reader already
+      uses. What this does instead is warn on every shape of ``available``,
+      naming the row, so the anomaly is never silent and can be joined back;
+      what the entries say is appended to the same warning.
     """
     endpoints = wire.endpoints_of_body(body)
     if endpoints is None:
         return None
     pool = dict(endpoints)
     available = pool.get("available")
-    if not isinstance(available, list) or not available:
+    entries = available if isinstance(available, list) else None
+    said = []
+    if wire.HOISTED_PERMASLUG in pool:
+        said.append(
+            f"the pool carries its own {wire.HOISTED_PERMASLUG!r} key, which a reader "
+            "cannot tell from a hoisted permaslug"
+        )
+    if available is not None and (
+        entries is None or not all(isinstance(e, dict) for e in entries)
+    ):
+        said.append("its available is not a list of entries")
+        entries = None
+    strings = []
+    if entries:
+        slugs = [e.get(wire.HOISTED_PERMASLUG) for e in entries]
+        strings = sorted({s for s in slugs if isinstance(s, str)})
+        without = sum(1 for s in slugs if not isinstance(s, str))
+        if len(strings) > 1:
+            said.append(f"entries disagree on the permaslug ({', '.join(strings)})")
+        if without:
+            said.append(f"{without} of {len(entries)} entries carry no string permaslug")
+    if said:
+        logger.warning(
+            "OpenRouter pool for %s, %s: %s; endpoints is stored as sent, nothing hoisted.",
+            wire.model_of_body(body), who, "; ".join(said),
+        )
         return pool
-    if not all(isinstance(e, dict) for e in available):
+    if not entries:
         return pool
-    slugs = {e.get(wire.HOISTED_PERMASLUG, _MISSING) for e in available}
-    hoistable = (
-        len(slugs) == 1
-        and _MISSING not in slugs
-        and wire.HOISTED_PERMASLUG not in pool
-    )
-    if not hoistable:
-        present = sorted(str(s) for s in slugs if s is not _MISSING)
-        if len(slugs) > 1:
-            logger.warning(
-                "OpenRouter pool for %s: entries disagree on the permaslug (%s); "
-                "endpoints is stored with each entry's own model.",
-                wire.model_of_body(body), ", ".join(present),
-            )
-        return pool
-    (slug,) = slugs
-    pool[wire.HOISTED_PERMASLUG] = slug
+    pool[wire.HOISTED_PERMASLUG] = strings[0]
     pool["available"] = [
-        {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in available
+        {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in entries
     ]
     return pool
 
+
+
+# ``SMALLINT``'s range, which ``llm_attempt.openrouter_attempt`` is stored in.
+_SMALLINT = range(-32768, 32768)
+
+
+def _smallint(value: int | None, *, who: str) -> int | None:
+    """
+    ``value``, or ``None`` with a warning when ``SMALLINT`` cannot hold it.
+
+    A value past the column made the database refuse **the whole row**, cost
+    included, for one counter OpenRouter reports (#449). **This bends
+    *null means the provider did not report it***: here the provider did, and
+    the warning is the only place the value survives, and it names the row
+    (``who``) so the value can be joined back to it. The other choice was to
+    widen the column, a migration for a value never observed, which is
+    OpenRouter's count of upstream tries for one request. **The ``INTEGER``
+    token columns are left unbounded on purpose** (#488's review round 3):
+    the same refusal would follow a count past 2^31 - 1, but no context window
+    comes within orders of magnitude of it, while ``SMALLINT``'s 32,767 is a
+    bound a retry counter could plausibly reach.
+    """
+    if value is None or value in _SMALLINT:
+        return value
+    logger.warning(
+        "openrouter_metadata.attempt %d is outside SMALLINT; the column is left null on %s.",
+        value, who,
+    )
+    return None
+
+
+def _who(row) -> str:
+    """
+    The row a warning is about, as a reader joins it back: ``attempt_id`` is the
+    row's key, and ``generation_id`` the body's, which OpenRouter's own records
+    carry too.
+    """
+    return f"llm_attempt {row.attempt_id} (generation {row.generation_id})"
 
 
 @dataclass
@@ -389,17 +489,71 @@ def _inject(request: httpx.Request) -> bool:
     )
 
 
+# Whether an unmatched request's raising gate has been warned about yet.
+_unmatched_gate_warned = False
+
+
+def _say_unmatched_gate_failed(exc: Exception) -> None:
+    """
+    Warn the first time the gate raises on an unmatched request; debug after.
+
+    No ``LEDGER`` count: no row was lost, and the ledger's ``failed`` is read
+    as lost writes. Never silent all the same, because this patch is a
+    backstop that must not depend on its installer having asked the gate
+    first. Once per process, since every unmatched request — Qdrant's — would
+    otherwise repeat it.
+
+    **The exception's type is logged, never its message** (#488's review
+    round 2, G4). The gate reads nothing but settings, and a settings error
+    quotes what it refused: pydantic-settings rejects an undeclared ``.env``
+    key with ``input_value='<its value>'`` in the message, so the message can
+    carry a secret. :func:`~src.db.engine.redact` would not help: it strips
+    only the DSN, and on this path it cannot read the DSN either.
+    """
+    global _unmatched_gate_warned
+    if _unmatched_gate_warned:
+        logger.debug("Call log gate raised on an unmatched request: %s", type(exc).__name__)
+        return
+    _unmatched_gate_warned = True
+    logger.warning(
+        "Call log gate raised on a request the socket does not capture (%s; its "
+        "message is not logged, since a settings error can quote a secret); it "
+        "passes through uncounted, and further ones are logged at debug.",
+        type(exc).__name__,
+    )
+
+
 def _begin(request: httpx.Request) -> _Pending | None:
     """
     Steps 0-4: gate, classify, count, mutate, read. ``None`` means pass through.
 
     Returns ``None`` — and counts the failure — if the bookkeeping itself
     raises, so that a defect here costs the row and never the request.
+
+    **Capture is asked before the gate, and a gate that raises is counted under
+    a label of its own** (#449). Asked the other way round, a raising gate
+    counted every request in the process — Qdrant's included — as a lost
+    ``attempt``. Now a matched request's loss is counted under ``gate``, because
+    its row is what was lost. An unmatched request has no row to lose, so it is
+    not counted; the first one is warned about and the rest are logged at debug
+    (:func:`_say_unmatched_gate_failed`). Under the seam it cannot happen at
+    all: the seam asks the same gate, unguarded, before it installs this
+    patch, so a gate that raises fails the entry point first. The gate still comes
+    before either seam counter, so a disabled log counts nothing, matched or
+    not.
     """
     try:
-        if not _log_enabled():
-            return None
         llm_server = capture(request)
+        try:
+            enabled = _log_enabled()
+        except Exception as exc:  # noqa: BLE001 — counted, never raised on a judged call
+            if llm_server is not None:
+                _count_failure(exc, what="gate")
+            else:
+                _say_unmatched_gate_failed(exc)
+            return None
+        if not enabled:
+            return None
         if llm_server is None:
             RUN.count_unmatched()
             return None
@@ -479,8 +633,9 @@ def _finish(
         row.served_provider_alt = served.alt
         row.model_alias = wire.model_of_body(body)
         row.system_fingerprint = wire.system_fingerprint_of_body(body)
-        row.endpoints = pool_of(body)
-        row.openrouter_attempt = wire.openrouter_attempt_of_body(body)
+        who = _who(row)
+        row.endpoints = pool_of(body, who=who)
+        row.openrouter_attempt = _smallint(wire.openrouter_attempt_of_body(body), who=who)
         row.cost = wire.cost_of_body(body)
         row.prompt_tokens = wire.prompt_tokens_of_body(body)
         row.completion_tokens = wire.completion_tokens_of_body(body)
@@ -494,27 +649,39 @@ def _finish(
         return None
 
 
-def _count_failure(exc: BaseException) -> None:
+def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     """
-    Count one lost attempt in ``LEDGER``, under the repository's own label.
+    Count one lost attempt row in ``LEDGER``, under ``what``.
 
-    ``"attempt"``, the label ``record_attempt`` logs under, so a row lost
+    ``"attempt"`` by default, the label ``record_attempt`` logs under, so a row lost
     before the repository and a row lost inside it carry one label in the log.
-    (``LEDGER.report()`` groups by exception type and shows no label at all.)
-    **Guarded itself**, because every safety net in this module calls it: the
-    target and the redaction read settings, and a settings failure here would
-    otherwise escape the net it sits in, into a judged call. If counting fails,
-    the loss is still logged — never silent, and never raised.
+    The one other label is ``"gate"``, for a row lost because the log's gate
+    raised (:func:`_begin`). (``LEDGER.report()`` groups by exception type and
+    shows no label at all.)
+    **Guarded itself**, because every safety net in this module calls it, and
+    an exception here would escape the net it sits in, into a judged call. If
+    counting fails, the loss is still logged — never silent, and never raised.
+    The target and the redaction read settings, which is what a raising gate
+    could not read; both return a placeholder rather than raise (#449), so
+    a ``gate`` failure is counted and not only logged. **The fallback logs
+    exception types and the failing frames, never a message**: it runs
+    inside the handler of ``exc``, whose text can quote a secret, and
+    ``logger.exception`` printed it as the chained context.
     """
     try:
         from src.db import engine as engine_module
         from src.db.repos.ledger import LEDGER
 
-        LEDGER.record_failed(exc, what="attempt", where=engine_module.safe_target())
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "Call log: an attempt was lost (%s) and could not be counted.",
-            type(exc).__name__,
+        LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+    except Exception as counting:  # noqa: BLE001
+        # Types and frames, never a message (#488's review round 2, C6). A
+        # `logger.exception` printed this exception's message, and the one it
+        # was raised while handling — measured: a settings fault's quoted
+        # `.env` value reached an ERROR through the chain.
+        logger.error(
+            "Call log: an attempt was lost (%s) and could not be counted (%s), at:\n%s",
+            type(exc).__name__, type(counting).__name__,
+            "".join(traceback.format_tb(counting.__traceback__)).rstrip(),
         )
 
 
@@ -592,8 +759,33 @@ def _record_sync(pending: _Pending, request, response, *, error, body_read) -> N
             pending.context.tally.spent_writing(time.perf_counter() - began)
 
 
+def _refused_before_transport(client) -> bool:
+    """
+    Whether ``client`` is closed, so that ``send`` refuses before any transport.
+
+    A closed client's request is no attempt, and passes through uncounted
+    (#449). **Read inside a guard** (#488's review round 3, A2): the read sits
+    before :func:`_begin`'s net, and a client whose ``is_closed`` raises, such
+    as a subclass's property, made this patch raise into a caller the unpatched
+    ``send`` served. On a failure the request takes the normal path instead,
+    so a closed client of that kind is recorded as an attempt with no response,
+    as every closed client was before #449. Logged at debug, by type only.
+    """
+    try:
+        return bool(client.is_closed)
+    except Exception as exc:  # noqa: BLE001 — never raised on a judged call
+        logger.debug(
+            "Call log: is_closed raised (%s); the request takes the normal path.",
+            type(exc).__name__,
+        )
+        return False
+
+
 def _wrap_async(original):
     async def send(self, request, *, stream=False, **kwargs):
+        if _refused_before_transport(self):
+            # Refused before any transport (#449): no attempt, so not counted.
+            return await original(self, request, stream=stream, **kwargs)
         pending = _begin(request)
         if pending is None:
             return await original(self, request, stream=stream, **kwargs)
@@ -623,6 +815,9 @@ def _wrap_async(original):
 
 def _wrap_sync(original):
     def send(self, request, *, stream=False, **kwargs):
+        if _refused_before_transport(self):
+            # Refused before any transport (#449): no attempt, so not counted.
+            return original(self, request, stream=stream, **kwargs)
         pending = _begin(request)
         if pending is None:
             return original(self, request, stream=stream, **kwargs)
@@ -650,9 +845,54 @@ def _wrap_sync(original):
     return send
 
 
+# How far down a ``__wrapped__`` chain :func:`_carries_mark` looks. Any real
+# stack of wrappers is a handful deep; the bound exists only to end a cycle.
+_MAX_WRAPPED_DEPTH = 64
+
+
+def _carries_mark(send) -> bool:
+    """
+    Whether this patch is anywhere in ``send``'s ``__wrapped__`` chain.
+
+    Not only on the outermost function (#449): a wrapper laid over ours that
+    names what it wraps through ``__wrapped__`` but does not copy our
+    attributes would otherwise read as unwrapped, and a second install would
+    wrap again — two rows per request, ``SUM(cost)`` doubled.
+    ``functools.wraps`` copies both, so it was never the case.
+
+    **A wrapper that sets neither cannot be seen through, and is not**: under
+    one, a second install wraps again and writes two rows per request, and
+    ``test_an_install_under_a_wrapper_that_hides_ours_wraps_again`` pins that
+    residual. **Rejected: a marker on the ``httpx`` client classes**, which
+    would see through any wrapper. It outlives the method it describes:
+    whatever restores ``send`` — a test's ``monkeypatch``, a foreign wrapper
+    that unwinds — leaves the class saying *installed* over an unwrapped
+    method, and every later install is skipped. That direction is silent
+    under-capture, the failure ``llm_run.seam_*`` exists to expose, while a
+    double wrap shows as every attempt written twice. No such wrapper exists
+    here: the one probe that wraps ``send`` runs with the patch off. The
+    walk is bounded, because a ``__wrapped__`` cycle is a foreign defect this
+    must not hang on.
+
+    **The walk reads presence in the chain, not presence on the call path.**
+    A replacement that names ours through ``__wrapped__`` and never calls it
+    reads as installed, and every install is then skipped: silent
+    under-capture, the direction the class marker was rejected for. Accepted
+    because nothing here builds one, and the chain is all a reader of the
+    method can see without calling it.
+    """
+    for _ in range(_MAX_WRAPPED_DEPTH):
+        if hasattr(send, _MARK):
+            return True
+        send = getattr(send, "__wrapped__", None)
+        if send is None:
+            return False
+    return False
+
+
 def installed() -> bool:
     """Whether both ``send`` methods currently carry this patch."""
-    return hasattr(httpx.AsyncClient.send, _MARK) and hasattr(httpx.Client.send, _MARK)
+    return _carries_mark(httpx.AsyncClient.send) and _carries_mark(httpx.Client.send)
 
 
 def install() -> None:
@@ -661,7 +901,9 @@ def install() -> None:
 
     The guard is the mark on the method itself rather than a module flag, so it
     holds even against a second copy of this module: a method already wrapped is
-    left alone, and two installs leave one wrapping.
+    left alone, and two installs leave one wrapping. The mark is looked for down
+    the ``__wrapped__`` chain, not only on the outermost function
+    (:func:`_carries_mark`).
 
     **There is no uninstall, and that is deliberate.** The patch's lifetime is
     the process's, as the run's is: an uninstall mid-process would let every
@@ -670,7 +912,7 @@ def install() -> None:
     the original methods itself (``monkeypatch``); production code has no
     reason to.
     """
-    if not hasattr(httpx.AsyncClient.send, _MARK):
+    if not _carries_mark(httpx.AsyncClient.send):
         httpx.AsyncClient.send = _wrap_async(httpx.AsyncClient.send)  # type: ignore[method-assign]
-    if not hasattr(httpx.Client.send, _MARK):
+    if not _carries_mark(httpx.Client.send):
         httpx.Client.send = _wrap_sync(httpx.Client.send)  # type: ignore[method-assign]

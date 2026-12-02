@@ -492,6 +492,8 @@ def test_a_captured_request_the_mutation_predicate_refuses_is_absent(rows, monke
     "url",
     [
         "https://openrouter.ai.evil.com/api/v1/chat/completions",
+        # The other direction (#449, M20): a suffix match would take this one.
+        "https://evil-openrouter.ai/api/v1/chat/completions",
         "https://openrouter.ai/api/v1/generation?id=gen-1",
         "https://api.groq.com/openai/v1/chat/completions",
     ],
@@ -1590,3 +1592,725 @@ def test_eight_gathered_calls_under_with_case_each_carry_their_own_identity(rows
     assert timeouts["gdpr_art12_case1"] == [{"connect": 8.0, "read": 8.0, "write": 8.0, "pool": 8.0}]
     assert all(c.seam_matched == 2 for c in calls)
     assert RUN.seam_matched == 16
+
+
+# --------------------------------------------------------------------------
+# Residuals of #448's review (#449): behaviour the module states and no
+# fixture drove. Each test below was mutation-checked against a mutant of the
+# behaviour it pins: the one its docstring names, where it names one, and
+# otherwise one of #488's review rounds' tables.
+# --------------------------------------------------------------------------
+
+
+class _Closing(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """A body that records whether it was closed, so an unread response can be checked."""
+
+    def __init__(self, content: bytes):
+        self.content = content
+        self.closed = False
+
+    async def __aiter__(self):
+        yield self.content
+
+    def __iter__(self):
+        yield self.content
+
+    async def aclose(self):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_an_interrupted_write_closes_the_response_the_caller_never_receives(
+    rows, monkeypatch, client,
+):
+    """
+    M01 / M02: a second interrupt during the success path's write propagates,
+    and the response it was carrying is closed on the way out — the caller
+    never gets it, so nothing else would release the connection. A
+    ``stream=True`` caller, because a ``stream=False`` body is already read
+    and so already closed.
+    """
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted_async(self, attempt):
+        raise Interrupt()
+
+    def interrupted_sync(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted_sync)
+    body = _Closing(b"{}")
+    transport = Transport(lambda r: httpx.Response(200, stream=body))
+
+    async def run_async():
+        async with httpx.AsyncClient(transport=transport.async_()) as c:
+            await c.send(c.build_request("POST", COMPLETIONS, content=b"{}"), stream=True)
+
+    def run_sync():
+        with httpx.Client(transport=transport.sync()) as c:
+            c.send(c.build_request("POST", COMPLETIONS, content=b"{}"), stream=True)
+
+    with pytest.raises(Interrupt):
+        asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert body.closed is True
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_write_cut_short_by_a_second_interrupt_is_still_charged_to_the_call(
+    rows, clock, monkeypatch, client,
+):
+    """
+    D2 / D3: ``_record_async`` and ``_record_sync`` charge the write in a
+    ``finally``, so the 0.5 s a write took before an interrupt cut it short
+    still leaves ``call_seconds``.
+    """
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted_async(self, attempt):
+        clock.advance(0.5)
+        raise Interrupt()
+
+    def interrupted_sync(self, attempt):
+        clock.advance(0.5)
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted_sync)
+    context = a_call()
+
+    with call_context(context), pytest.raises(Interrupt):
+        asyncio.run(post_async(Transport(ok))) if client == "async" else post_sync(Transport(ok))
+
+    assert context.tally.write_seconds == 0.5
+
+
+def test_unattributed_seqs_have_no_gaps_where_attributed_requests_interleave(rows):
+    """
+    M07: an attempt inside a call takes its ``seq`` from the call's tally and
+    not from the run's unattributed count, so the bare requests on either side
+    of it are 1 and 2.
+    """
+    transport = Transport(ok)
+
+    post_sync(transport)
+    with call_context(a_call()):
+        post_sync(transport)
+    post_sync(transport)
+
+    assert [(r.call_id, r.seq) for r in rows] == [(None, 1), (CALL_ID, 1), (None, 2)]
+    assert RUN.seam_matched == 3
+
+
+def test_a_pool_that_marks_two_providers_selected_is_read_from_the_body_alone(rows, caplog):
+    """
+    M15: the decision ``resolve_served_provider`` flags. Two distinct
+    ``selected`` providers are no reading at all, so the body's ``Baidu`` is
+    written as ``body_only`` — not the pool's first, which would agree with
+    the body and read ``both_agree``.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["endpoints"]["available"][1]["selected"] = True
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport))
+
+    assert rows[0].served_provider == "Baidu"
+    assert rows[0].served_provider_source == "body_only"
+    assert rows[0].served_provider_alt is None
+    assert "marks 2 providers selected (Baidu, Relace)" in caplog.text
+
+
+def test_a_pool_where_no_entry_names_a_permaslug_hoists_nothing(rows):
+    """
+    M06: every entry lacks ``model``. Nothing is hoisted — not the sentinel
+    that stands for *missing* — and the entries are stored as sent.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    for entry in body["openrouter_metadata"]["endpoints"]["available"]:
+        del entry["model"]
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport))
+
+    endpoints = rows[0].endpoints
+    assert "model" not in endpoints
+    assert endpoints["available"][0] == {"provider": "Baidu", "selected": True}
+
+
+@pytest.mark.parametrize(
+    "between, state",
+    [
+        # R1-G1b: the caller added the legacy name beside ours.
+        ({"X-OpenRouter-Experimental-Metadata": "enabled"}, "caller_enabled"),
+        # R1-G1c: the caller changed the value the patch wrote.
+        ({"X-OpenRouter-Metadata": "disabled"}, "caller_other"),
+    ],
+)
+def test_a_retried_request_the_caller_touched_between_sends_is_the_callers(rows, between, state):
+    """
+    The resend branch of ``_inject``: the mark alone does not make the header
+    ours. Once the caller changed it, or set the legacy name beside it, the
+    header as sent is the caller's.
+    """
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        client.send(request)
+        for name, value in between.items():
+            request.headers[name] = value
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["injected", state]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_disabled_log_does_not_count_an_unmatched_request(rows, monkeypatch, client):
+    """R1-G3b: the gate covers the unmatched count too, not only the matched path."""
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    if client == "async":
+        asyncio.run(post_async(transport, url=GROQ))
+    else:
+        post_sync(transport, url=GROQ)
+
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+# --------------------------------------------------------------------------
+# The pool's permaslug (#449): what is hoisted, and what is said when nothing is
+# --------------------------------------------------------------------------
+
+
+HDR_1_PERMASLUG = "deepseek/deepseek-v4-flash-20260731"
+
+
+def a_pool_edited(edit) -> httpx.Response:
+    """``hdr-1``'s response with its pool passed through ``edit`` first."""
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    edit(body["openrouter_metadata"]["endpoints"])
+    return replay(wire, body=body)
+
+
+def test_an_unhashable_permaslug_keeps_the_row_and_its_cost(rows, caplog):
+    """
+    A dict-valued ``model`` used to raise ``TypeError: unhashable type`` inside
+    the row build, and the whole attempt — cost included — was lost and
+    counted. Now the anomaly is carried in the data, as the docstring said.
+    """
+    def edit(pool):
+        pool["available"][1]["model"] = {"id": "x"}
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert len(rows) == 1
+    assert rows[0].cost == 1.0705716e-05
+    assert "model" not in rows[0].endpoints
+    assert rows[0].endpoints["available"][1]["model"] == {"id": "x"}
+    assert rows[0].endpoints["available"][0]["model"] == HDR_1_PERMASLUG
+    assert LEDGER.failed == 0
+    assert "1 of 23 entries carry no string permaslug" in caplog.text
+
+
+def test_a_pool_whose_every_permaslug_is_null_hoists_nothing(rows, caplog):
+    """
+    Round 2's item 1: hoisting the ``null`` wrote ``{"model": null}`` beside the
+    pool and lost null-versus-missing on every entry. Only a string is hoisted.
+    """
+    def edit(pool):
+        for entry in pool["available"]:
+            entry["model"] = None
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    endpoints = rows[0].endpoints
+    assert "model" not in endpoints
+    assert endpoints["available"][0] == {"provider": "Baidu", "model": None, "selected": True}
+    assert "23 of 23 entries carry no string permaslug" in caplog.text
+
+
+def test_entries_that_agree_beside_one_without_a_permaslug_are_not_called_a_disagreement(
+    rows, caplog,
+):
+    """
+    Round 3's item 4: one entry lacking ``model`` beside 22 that agree used to
+    warn *entries disagree on the permaslug* and then name a single slug.
+    """
+    def edit(pool):
+        del pool["available"][3]["model"]
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert "model" not in rows[0].endpoints
+    assert "disagree" not in caplog.text
+    assert "1 of 23 entries carry no string permaslug" in caplog.text
+
+
+HDR_1_GENERATION = "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+OWN_KEY = (
+    "the pool carries its own 'model' key, which a reader cannot tell from a "
+    "hoisted permaslug"
+)
+NOT_ENTRIES = "its available is not a list of entries"
+
+
+def _set_available(value):
+    def edit(pool):
+        pool["available"] = value
+    return edit
+
+
+def _drop_available(pool):
+    del pool["available"]
+
+
+def _a_string_entry(pool):
+    pool["available"].append("str-entry")
+
+
+def _one_disagrees(pool):
+    pool["available"][2]["model"] = "other/slug"
+
+
+def _pool_warnings(caplog):
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelname == "WARNING" and r.getMessage().startswith("OpenRouter pool for ")
+    ]
+
+
+def _pool_warning(row, *said):
+    return (
+        f"OpenRouter pool for deepseek/deepseek-v4-flash-0731, llm_attempt "
+        f"{row.attempt_id} (generation {HDR_1_GENERATION}): {'; '.join(said)}; "
+        "endpoints is stored as sent, nothing hoisted."
+    )
+
+
+@pytest.mark.parametrize(
+    "edit, said",
+    [
+        (lambda pool: None, [OWN_KEY]),
+        (_set_available([]), [OWN_KEY]),
+        (_drop_available, [OWN_KEY]),
+        (_set_available("nope"), [OWN_KEY, NOT_ENTRIES]),
+        (_a_string_entry, [OWN_KEY, NOT_ENTRIES]),
+        (
+            _one_disagrees,
+            [OWN_KEY, f"entries disagree on the permaslug ({HDR_1_PERMASLUG}, other/slug)"],
+        ),
+    ],
+    ids=["entries-agree", "empty", "absent", "not-a-list", "non-dict-entry", "entries-disagree"],
+)
+def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog, edit, said):
+    """
+    M05, and round 3's item 3. The pool's own ``model`` is kept as sent and
+    nothing is hoisted over it — and since the hoisted sibling has that same
+    name, a reader cannot tell the two apart, so the write says so, and names
+    the row. Review round 1 (G2): the warning sat behind the early returns, so
+    four of these shapes wrote the key silently; and what the entries say is
+    appended (F5), which the own-key path used to drop.
+    """
+    def own_key(pool):
+        pool["model"] = "the pool's own"
+        edit(pool)
+
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(own_key))))
+
+    assert rows[0].endpoints["model"] == "the pool's own"
+    assert _pool_warnings(caplog) == [_pool_warning(rows[0], *said)]
+
+
+@pytest.mark.parametrize(
+    "edit", [_set_available("nope"), _a_string_entry], ids=["not-a-list", "non-dict-entry"],
+)
+def test_an_available_that_is_not_a_list_of_entries_is_stored_as_sent_and_named(
+    rows, caplog, edit,
+):
+    """
+    Review round 1's sibling sweep of G2: ``pool_of``'s docstring said every
+    shape it does not hoist is named by a warning, and these two returned
+    before it.
+    """
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert "model" not in rows[0].endpoints
+    assert _pool_warnings(caplog) == [_pool_warning(rows[0], NOT_ENTRIES)]
+
+
+@pytest.mark.parametrize(
+    "edit, kept",
+    [(_set_available([]), {"available": []}), (_drop_available, {})],
+    ids=["empty", "absent"],
+)
+def test_a_pool_with_no_entries_is_stored_as_sent_without_a_warning(rows, caplog, edit, kept):
+    """No permaslug to hoist or to disagree about, so nothing is anomalous."""
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert rows[0].endpoints == {"total": 30, **kept}
+    assert _pool_warnings(caplog) == []
+
+
+# --------------------------------------------------------------------------
+# A gate that raises, and a request the client refuses (#449)
+# --------------------------------------------------------------------------
+
+
+def _raise_from_the_settings(monkeypatch):
+    """
+    Make the gate raise the way it really can: ``get_settings`` itself fails.
+
+    Not ``is_enabled`` replaced (review round 1, G1). Every failure path that
+    counts or describes the loss reads the same settings, so a fault injected
+    one level up left those paths working and the test green while the count
+    was lost for every real input.
+    """
+    def unreadable():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_raising_gate_costs_an_unmatched_request_nothing(rows, monkeypatch, client):
+    """
+    Round 2's item 3: the gate was asked before ``capture()``, so a raising
+    gate counted every request — Qdrant's included — as a lost attempt.
+    Capture is asked first now, and an unmatched request has no row to lose.
+    """
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    _raise_from_the_settings(monkeypatch)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    if client == "async":
+        response = asyncio.run(post_async(transport, url=GROQ))
+    else:
+        response = post_sync(transport, url=GROQ)
+
+    assert response.status_code == 200
+    assert LEDGER.failed == 0
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_raising_gate_on_a_matched_request_is_counted_under_its_own_label(
+    rows, monkeypatch, caplog, client,
+):
+    """
+    The row is lost and counted, under ``gate`` rather than ``attempt``; the
+    request is not. The warning names a placeholder target and withholds the
+    message, since both are read from the settings that failed.
+    """
+    _raise_from_the_settings(monkeypatch)
+    transport = Transport(ok)
+
+    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+        if client == "async":
+            response = asyncio.run(post_async(transport))
+        else:
+            response = post_sync(transport)
+
+    assert response.status_code == 200
+    assert "x-openrouter-metadata" not in transport.seen[0].headers
+    assert rows == []
+    assert LEDGER.failures == {"RuntimeError": 1}
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        "Call log write failed (gate) at <DB_URL unreadable> — RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>. "
+        "Further failures of this kind are counted, not logged.",
+    ]
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_request_a_closed_client_refuses_is_no_attempt(rows, client):
+    """
+    Round 5's item 3: ``Cannot send a request, as the client has been closed``
+    is raised before any transport. It was recorded as a matched no-response
+    attempt, which inflates R-g's *no response* for a request OpenRouter never
+    received. It passes through now, uncounted, and still raises.
+    """
+    transport = Transport(ok)
+
+    async def run_async():
+        client = httpx.AsyncClient(transport=transport.async_())
+        await client.aclose()
+        await client.post(COMPLETIONS, content=b"{}")
+
+    def run_sync():
+        client = httpx.Client(transport=transport.sync())
+        client.close()
+        client.post(COMPLETIONS, content=b"{}")
+
+    with pytest.raises(RuntimeError, match="client has been closed"):
+        asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert rows == []
+    assert transport.seen == []
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
+    """
+    Round 5's item 2: ``install()`` read the mark off the outermost function
+    only, so a wrapper laid over ours — one that names what it wraps through
+    ``__wrapped__`` without copying our attributes — made a second install
+    wrap again, and every request wrote two rows. The install now follows the
+    ``__wrapped__`` chain.
+    """
+    import functools
+
+    def foreign_sync(original):
+        @functools.wraps(original, updated=())
+        def send(self, request, **kwargs):
+            return original(self, request, **kwargs)
+        return send
+
+    def foreign_async(original):
+        @functools.wraps(original, updated=())
+        async def send(self, request, **kwargs):
+            return await original(self, request, **kwargs)
+        return send
+
+    # The mark's spelling as a literal (review round 1, G3): `install()` relies
+    # on it to hold against a second copy of the module. Asserted present
+    # here, because the absence below holds for any spelling once `_MARK` is
+    # renamed, and the rename survived the literal alone.
+    assert hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
+    assert hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+
+    # Both restored by `rows`' monkeypatch.
+    httpx.Client.send = foreign_sync(httpx.Client.send)
+    httpx.AsyncClient.send = foreign_async(httpx.AsyncClient.send)
+    assert not hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
+    assert not hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+    assert socket_patch.installed() is True
+
+    socket_patch.install()
+    post_sync(Transport(ok))
+    asyncio.run(post_async(Transport(ok)))
+
+    assert len(rows) == 2
+    assert RUN.seam_matched == 2
+
+
+@pytest.mark.parametrize("attempt", [32768, -32769])
+def test_an_openrouter_attempt_past_smallint_costs_that_column_and_not_the_row(
+    rows, caplog, attempt,
+):
+    """
+    Round 4's item 2: ``openrouter_attempt`` is a ``SMALLINT``, and a value
+    past it made the database refuse the whole row, cost included. The value
+    is left out now — null, and warned about, because the provider did
+    report it — and the row lands.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["attempt"] = attempt
+
+    asyncio.run(post_async(Transport(lambda r: replay(wire, body=body))))
+
+    assert rows[0].openrouter_attempt is None
+    assert rows[0].cost == 1.0705716e-05
+    # Review round 1 (F3): the warning is where the value survives, so it
+    # names the row it was left off.
+    assert (
+        f"openrouter_metadata.attempt {attempt} is outside SMALLINT; the column is "
+        f"left null on llm_attempt {rows[0].attempt_id} (generation {HDR_1_GENERATION})."
+    ) in caplog.text
+
+
+@pytest.mark.parametrize("attempt", [32767, -32768])
+def test_an_openrouter_attempt_at_the_smallint_bounds_is_kept(rows, attempt):
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["attempt"] = attempt
+
+    asyncio.run(post_async(Transport(lambda r: replay(wire, body=body))))
+
+    assert rows[0].openrouter_attempt == attempt
+
+
+def test_an_install_under_a_wrapper_that_hides_ours_wraps_again(rows):
+    """
+    The residual ``_carries_mark`` states, pinned so that it is a decision and
+    not a gap: a wrapper with neither our mark nor ``__wrapped__`` hides the
+    patch, a second install wraps again, and a request writes two rows. If
+    this goes green-to-red, the install learned to see through such a wrapper,
+    and the docstring's rejection should be revisited with it.
+    """
+    original = httpx.Client.send
+
+    def opaque(self, request, **kwargs):
+        return original(self, request, **kwargs)
+
+    httpx.Client.send = opaque  # restored by `rows`' monkeypatch
+
+    socket_patch.install()
+    post_sync(Transport(ok))
+
+    assert len(rows) == 2
+    assert RUN.seam_matched == 2
+
+
+def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeypatch, caplog):
+    """No row lost, so no ``LEDGER`` count — but not silent: one warning per process."""
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    _raise_from_the_settings(monkeypatch)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    with caplog.at_level("WARNING", logger="src.db.capture.socket_patch"):
+        post_sync(transport, url=GROQ)
+        post_sync(transport, url=GROQ)
+
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.getMessage() for r in warned] == [
+        "Call log gate raised on a request the socket does not capture "
+        "(RuntimeError; its message is not logged, since a settings error can "
+        "quote a secret); it passes through uncounted, and further ones are "
+        "logged at debug.",
+    ]
+    assert LEDGER.failed == 0
+
+
+# A value a settings error quotes back. Never a real secret: the point is that
+# it must appear in the fault and in no log record.
+QUOTED_SECRET = "sk-secret-probe-449"
+
+
+@pytest.fixture
+def settings_quoting_a_secret(rows, monkeypatch, tmp_path):
+    """
+    The real settings fault, not a stand-in (#488's review round 2, G4): the
+    repository's own ``Settings`` reading a ``.env`` with an undeclared key,
+    which pydantic-settings refuses with the key's value in its message.
+    """
+    from src.config import Settings
+
+    env = tmp_path / ".env"
+    env.write_text(f"UNDECLARED_PROBE_KEY={QUOTED_SECRET}\n")
+
+    def settings():
+        return Settings(_env_file=env)
+
+    # The fault must really quote the value, or the absence asserted below
+    # would hold for any logging at all.
+    with pytest.raises(Exception, match=QUOTED_SECRET):
+        settings()
+    monkeypatch.setattr(engine_module, "get_settings", settings)
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize("url", [GROQ, COMPLETIONS], ids=["unmatched", "matched"])
+def test_a_secret_a_settings_fault_quotes_reaches_no_log_record(
+    settings_quoting_a_secret, monkeypatch, caplog, client, url,
+):
+    """
+    #488's review round 2, G4: the unmatched gate's warning logged the
+    exception's text, so an undeclared ``.env`` key's value reached a WARNING.
+    Two requests each, so the once-per-process warning and the debug lines
+    after it are both read, at every level.
+    """
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    transport = Transport(ok if url == COMPLETIONS else lambda r: httpx.Response(200, content=b"{}"))
+
+    with caplog.at_level("DEBUG"):
+        for _ in range(2):
+            if client == "async":
+                asyncio.run(post_async(transport, url=url))
+            else:
+                post_sync(transport, url=url)
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"]
+    assert QUOTED_SECRET not in caplog.text
+    assert not [r for r in caplog.records if QUOTED_SECRET in r.getMessage()]
+
+
+# The counting failure's own message. Raised through a name, never written in
+# the `raise` line: `format_tb` prints source lines, and the frames are logged.
+LEDGER_FAULT_MESSAGE = "ledger-fault-probe-449"
+
+
+def test_a_count_that_fails_logs_types_and_frames_and_no_message(
+    settings_quoting_a_secret, monkeypatch, caplog,
+):
+    """
+    #488's review round 2, sweep of C6: the counting fallback was a
+    ``logger.exception``, and it runs inside the gate's handler, so the
+    traceback carried the settings error as chained context, quoted value
+    included. It logs both exceptions' types and the failing frames now.
+    """
+    from src.db.repos import ledger as ledger_module
+
+    def a_broken_count(self, exc, **kwargs):
+        raise OSError(LEDGER_FAULT_MESSAGE)
+
+    monkeypatch.setattr(ledger_module.WriteLedger, "record_failed", a_broken_count)
+
+    with caplog.at_level("DEBUG"):
+        response = post_sync(Transport(ok))
+
+    assert response.status_code == 200
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    first, _, frames = errors[0].partition("\n")
+    assert first == (
+        "Call log: an attempt was lost (ValidationError) and could not be counted "
+        "(OSError), at:"
+    )
+    assert "in a_broken_count" in frames
+    assert QUOTED_SECRET not in caplog.text
+    assert LEDGER_FAULT_MESSAGE not in caplog.text
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_client_whose_is_closed_raises_is_served_and_recorded(rows, caplog, client):
+    """
+    #488's review round 3, A2: ``is_closed`` was read before ``_begin``'s
+    net, so a client whose property raises got the exception from this patch,
+    where the unpatched ``send`` (which reads its own state, not the property)
+    served it. Measured before the fix: ``AttributeError`` into the caller, 0
+    rows. The request takes the normal path now and is written.
+    """
+    class Opaque:
+        @property
+        def is_closed(self):
+            raise AttributeError("is_closed")
+
+    class OpaqueAsync(Opaque, httpx.AsyncClient):
+        pass
+
+    class OpaqueSync(Opaque, httpx.Client):
+        pass
+
+    transport = Transport(ok)
+
+    async def run_async():
+        async with OpaqueAsync(transport=transport.async_()) as opaque:
+            return await opaque.post(COMPLETIONS, content=b"{}")
+
+    def run_sync():
+        with OpaqueSync(transport=transport.sync()) as opaque:
+            return opaque.post(COMPLETIONS, content=b"{}")
+
+    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+        response = asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert response.status_code == 200
+    assert len(rows) == 1
+    assert rows[0].http_status == 200
+    assert "Call log: is_closed raised (AttributeError); the request takes the normal path." in [
+        r.getMessage() for r in caplog.records
+    ]

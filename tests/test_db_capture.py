@@ -426,6 +426,35 @@ def test_a_call_no_attempt_reached_keeps_the_caller_s_seconds():
     assert build(call_seconds=12.5).call_seconds == 12.5
 
 
+def test_write_seconds_past_the_call_s_own_floor_it_at_zero_and_say_so(caplog):
+    """
+    #449, round 4: the subtraction had no floor. A tally charged after the
+    caller's timer stopped, or by two overlapping writes, would write a
+    negative duration. It is clamped at 0 and the excess is warned about.
+    """
+    context = a_context()
+    context.tally.spent_writing(2.5)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 0.0
+    # Review round 1 (F3): the warning is what marks the row, so it names it.
+    assert (
+        "Call log: attempt writes of 2.500 s exceed the call's 2.000 s by 0.500 s; "
+        "call_seconds is written as 0 on llm_call 55555555-5555-4555-8555-555555555555."
+    ) in caplog.text
+
+
+def test_write_seconds_equal_to_the_call_s_are_a_zero_and_no_warning(caplog):
+    context = a_context()
+    context.tally.spent_writing(2.0)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 0.0
+    assert caplog.text == ""
+
+
 def test_the_call_row_carries_what_the_socket_published_into_its_tally():
     """`seam_matched` and `request_timeouts` are the call's tally, not constants (#432)."""
     context = a_context()
@@ -484,6 +513,29 @@ def test_the_run_is_written_before_the_first_call(monkeypatch, fake_run):
     monkeypatch.setattr(recorder, "AsyncCallLog", FakeLog)
     asyncio.run(recorder.record_call(build()))
     asyncio.run(recorder.record_call(build()))
+
+    assert written == [("run", RUN_ID), ("call", CALL_ID), ("call", CALL_ID)]
+
+
+def test_the_sync_recorder_writes_the_run_before_the_first_call_too(monkeypatch, fake_run):
+    """
+    `record_call_sync`'s twin of the test above (#449, G13-rs): removing its
+    run open left every test green while the async side failed two.
+    """
+    written = []
+
+    class FakeLog:
+        def record_run(self, run):
+            written.append(("run", run.run_id))
+            return True
+
+        def record_call(self, row):
+            written.append(("call", row.call_id))
+            return True
+
+    monkeypatch.setattr(recorder, "SyncCallLog", FakeLog)
+    recorder.record_call_sync(build())
+    recorder.record_call_sync(build())
 
     assert written == [("run", RUN_ID), ("call", CALL_ID), ("call", CALL_ID)]
 

@@ -84,6 +84,15 @@ class CallTally:
 
     The lock is for the sync client, which may run on several threads; asyncio
     needs none, and a few integer operations are not worth a second code path.
+
+    **A tally can move after its call row is built**, and nothing stops it
+    (#449). When an outer task is cancelled while LangChain runs a sync
+    ``invoke`` in an executor thread, the wrapper records the call and
+    returns, and the thread keeps sending — each request counted into this
+    tally after ``seam_matched`` was read. The row then reads
+    ``seam_matched = 0`` (or short) beside attempt children that name it, the
+    shape the design doc reads as a socket defect. Cancelling a thread is not
+    possible, so this is documented and not fixed.
     """
 
     def __init__(self) -> None:
@@ -661,6 +670,17 @@ class RunRegistry:
     alone and so untestable alone. It is a lock of its own because the build
     runs git, and holding the counters' lock across a subprocess would stall
     every count in the process behind it.
+
+    **The lock can block an event loop** (#449): when a sync client's thread is
+    first to build, an ``AsyncClient`` request on the loop thread that asks for
+    the row meanwhile waits on ``_build_lock`` for the git subprocess, with
+    the loop blocked. It happens at most once per process, for the length of
+    one build, and only in a process that sends through both clients, which
+    none does today (``socket_patch``, *The writer follows the client*). Not
+    fixed. Building off the loop would need ``to_thread`` here, which the sync
+    path cannot await. Building eagerly at the seam's entry would remove the
+    race, but it would also make every seamed process pay for git, including
+    one that never calls a model, and that is the point of building lazily.
     """
 
     def __init__(self) -> None:

@@ -27,6 +27,7 @@ their seconds — which the socket times into the call's tally — back out (#43
 from __future__ import annotations
 
 import hashlib
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
@@ -35,6 +36,8 @@ from src.db.capture import response as response_reader
 from src.db.capture.context import RUN, CallContext, Deadline
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
+
+logger = logging.getLogger(__name__)
 
 
 def prompt_digest(prompt: Any) -> str:
@@ -106,8 +109,10 @@ def build_call_row(
         # the write). Attempts are sequential within a call — a retry follows
         # its predecessor — so their write seconds sum without overlap; a call
         # that sent two requests concurrently would be over-corrected, and none
-        # does.
-        call_seconds=call_seconds - context.tally.write_seconds,
+        # does. Floored at 0 all the same, with a warning (`_less_writes`, #449).
+        call_seconds=_less_writes(
+            call_seconds, context.tally.write_seconds, call_id=context.call_id
+        ),
         started_at=started_at,
         generation_id=response_reader.generation_id_of(raw),
         cost=response_reader.cost_of(raw),
@@ -140,6 +145,30 @@ def build_call_row(
         outer_deadline_seconds=context.deadline.seconds,
         request_timeouts=list(context.tally.request_timeouts),
     )
+
+
+def _less_writes(call_seconds: float, write_seconds: float, *, call_id: uuid.UUID) -> float:
+    """
+    The caller's seconds less the socket's, floored at 0 (#449).
+
+    Attempts are sequential within a call, so the writes fit inside the timer
+    and the difference is never negative — unless a tally is charged after the
+    timer stopped, or by two overlapping writes, neither of which any caller
+    does today. A negative duration would be a value the column cannot mean,
+    so it is clamped and the excess warned about rather than written. The 0 is
+    not a measurement — the call's own seconds are unknown once the tally
+    exceeds them — and null would say so honestly, but ``call_seconds`` is
+    ``NOT NULL``; the warning is what marks the row, so it names the row's
+    ``call_id``.
+    """
+    if write_seconds <= call_seconds:
+        return call_seconds - write_seconds
+    logger.warning(
+        "Call log: attempt writes of %.3f s exceed the call's %.3f s by %.3f s; "
+        "call_seconds is written as 0 on llm_call %s.",
+        write_seconds, call_seconds, write_seconds - call_seconds, call_id,
+    )
+    return 0.0
 
 
 def _enum_value(member: Any) -> Any:
