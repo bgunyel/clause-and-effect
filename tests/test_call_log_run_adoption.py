@@ -25,7 +25,8 @@ same reason. ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
 recorded trade of #444's, so a git-less ``pytest tests/`` still stops there.
 
 **Which seam is derived too**: a file that calls ``asyncio.run`` runs a loop and
-must ``async with call_log_run()``; any other must ``with call_log_run_sync()``.
+must ``async with call_log_run()``; a file that may run one some other way fails
+as unrecognised, below; any other must ``with call_log_run_sync()``.
 The split is process shape, not whether the file calls a model, which is what
 makes it checkable without judgement.
 
@@ -115,6 +116,7 @@ unrelated reason, or assigns to some other object's ``send``, is asked to state
 """
 import ast
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -131,7 +133,9 @@ def _git_ls_files(root: Path) -> list[str]:
     return [path for path in listed.stdout.split("\0") if path]
 
 
-def _enumerate(root: Path, lister=_git_ls_files) -> tuple[dict[str, ast.Module], list[str]]:
+def _enumerate(
+    root: Path, lister: Callable[[Path], list[str]] = _git_ls_files,
+) -> tuple[dict[str, ast.Module], list[str]]:
     """
     ``(trees of the entry points, errors)``, sorted by path. Never raises: it
     runs at import, where an exception is a collection error and not a failing
@@ -229,7 +233,7 @@ def _loop_shape(tree: ast.Module) -> tuple[str, list[str]]:
     return ("loop" if _runs_a_loop(tree) else "sync"), []
 
 
-SEAMS ={"call_log_run", "call_log_run_sync"}
+SEAMS = {"call_log_run", "call_log_run_sync"}
 
 
 def _main_block(tree: ast.Module) -> ast.If:
@@ -343,6 +347,11 @@ def _capture_attempts(call: ast.Call) -> object:
 
 
 MISSING = object()
+
+
+def _choices(tree: ast.Module) -> set[object]:
+    """Every ``capture_attempts=`` the file's entered seams pass, ``MISSING`` included."""
+    return {_capture_attempts(call) for _, _, call in _seams_entered(tree)}
 
 
 TREES, ENUMERATION_ERRORS = _enumerate(REPO_ROOT)
@@ -640,6 +649,46 @@ SEND_SHAPES = {
 }
 
 
+@pytest.mark.parametrize("shape", SEND_SHAPES)
+def test_a_write_to_send_is_found_by_any_spelling(shape):
+    source, expected = SEND_SHAPES[shape]
+    assert _patches_send(ast.parse(source)) is expected
+
+
+SEND_PATCHERS = [path for path, tree in TREES.items() if _patches_send(tree)]
+
+
+def test_the_send_patchers_are_found():
+    """A floor, so the next test cannot pass by finding nothing."""
+    assert {
+        "scripts/probe_header_ab.py",
+        "scripts/probe_retry_visibility.py",
+        "scripts/probe_three_shape_pool.py",
+        "scripts/probe_wire_params.py",
+    } <= set(SEND_PATCHERS), _unless_the_enumeration_failed()
+
+
+@pytest.mark.parametrize("path", SEND_PATCHERS)
+def test_a_probe_that_wraps_send_says_which_side_of_the_patch_it_wants(path):
+    choices = _choices(TREES[path])
+
+    assert MISSING not in choices and choices <= {True, False}, (
+        f"{path} wraps httpx's `send` and enters the seam without a literal "
+        "`capture_attempts=`. Say True or False; see this test's docstring."
+    )
+
+
+def test_the_entry_points_that_measure_the_wire_leave_the_patch_off():
+    """The decision itself, as a literal: these two time or read the wire."""
+    assert {
+        path for path in SEND_PATCHERS
+        if False in _choices(TREES[path])
+    } == {
+        "scripts/probe_header_ab.py",
+        "scripts/probe_three_shape_pool.py",
+    }, _unless_the_enumeration_failed()
+
+
 def test_an_unreadable_loop_fails_its_entry_point_even_with_the_sync_seam(monkeypatch):
     """
     The per-file test itself, on a planted entry point: no real one is
@@ -663,7 +712,8 @@ def test_the_issue_witness_that_wraps_send_by_setattr_is_asked_to_choose(monkeyp
     """
     #453's witness from #450 review round 2: a probe that wraps ``send`` with
     ``setattr`` and enters ``call_log_run()`` with the default. It passed this
-    module (41 passed) before ``_patches_send`` read any spelling.
+    module before ``_patches_send`` read any spelling: 43 passed, at
+    ``79aaf8a``, in a scratch clone with the witness tracked.
     """
     witness = ast.parse(
         "import asyncio\nimport httpx\n"
@@ -680,43 +730,3 @@ def test_the_issue_witness_that_wraps_send_by_setattr_is_asked_to_choose(monkeyp
         test_a_probe_that_wraps_send_says_which_side_of_the_patch_it_wants(
             "scripts/probe_zz_witness.py",
         )
-
-
-@pytest.mark.parametrize("shape", SEND_SHAPES)
-def test_a_write_to_send_is_found_by_any_spelling(shape):
-    source, expected = SEND_SHAPES[shape]
-    assert _patches_send(ast.parse(source)) is expected
-
-
-SEND_PATCHERS = [path for path, tree in TREES.items() if _patches_send(tree)]
-
-
-def test_the_send_patchers_are_found():
-    """A floor, so the next test cannot pass by finding nothing."""
-    assert {
-        "scripts/probe_header_ab.py",
-        "scripts/probe_retry_visibility.py",
-        "scripts/probe_three_shape_pool.py",
-        "scripts/probe_wire_params.py",
-    } <= set(SEND_PATCHERS), _unless_the_enumeration_failed()
-
-
-@pytest.mark.parametrize("path", SEND_PATCHERS)
-def test_a_probe_that_wraps_send_says_which_side_of_the_patch_it_wants(path):
-    choices = {_capture_attempts(call) for _, _, call in _seams_entered(TREES[path])}
-
-    assert MISSING not in choices and choices <= {True, False}, (
-        f"{path} wraps httpx's `send` and enters the seam without a literal "
-        "`capture_attempts=`. Say True or False; see this test's docstring."
-    )
-
-
-def test_the_entry_points_that_measure_the_wire_leave_the_patch_off():
-    """The decision itself, as a literal: these two time or read the wire."""
-    assert {
-        path for path in SEND_PATCHERS
-        if False in {_capture_attempts(call) for _, _, call in _seams_entered(TREES[path])}
-    } == {
-        "scripts/probe_header_ab.py",
-        "scripts/probe_three_shape_pool.py",
-    }, _unless_the_enumeration_failed()

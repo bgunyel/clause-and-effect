@@ -762,8 +762,8 @@ list, since the seam costs a third of a second where it is unnecessary.
 `tests/test_call_log_run_adoption.py` enumerates them with `git ls-files` and
 `ast`, derives the flavour from whether the file calls `asyncio.run`, and
 fails on any that does not enter the right one — and on any that may run a loop
-some other way (an alias, a `from asyncio` import, `anyio`, `trio`,
-`run_until_complete`), which it cannot classify. A failure to enumerate is a
+some other way (an `asyncio` alias, a `from asyncio` import, `anyio`, `trio`,
+`run_until_complete`, `run_forever`, `Runner`), which it cannot classify. A failure to enumerate is a
 named failing test, not a collection error (#453). At run time
 `build_structured_llm` warns once per process when the log is enabled and
 `entered()` is false — the seam's own flag, not the installer's.
