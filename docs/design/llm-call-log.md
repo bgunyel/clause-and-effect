@@ -2070,15 +2070,21 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
 
 - **Every numeral is declared.** α, the tolerance in force, R1's m, the
   reserve slot j, R2's n, the case list and its registered sha256 arrive in a
-  `PinDeclaration`, built by whoever runs acquisition. The level α/(m·2ʲ), the binding n, k\* and the
-  rule-out run are computed from them. A declared n that is not the binding
-  rule's n, a float tolerance, a case list that does not name exactly the
-  pinned tree's cases or does not reproduce its declared digest, and an n
-  beyond the list (the stop rule) are all refused with `ValueError` before any
-  query. So is a cause's reach that is not a non-empty set of
+  `PinDeclaration`, built by whoever runs acquisition. The level α/(m·2ʲ),
+  the binding n, k\* and the rule-out run are computed from them. A declared
+  n that is not the binding rule's n, a float tolerance, a case list that does
+  not name exactly the pinned tree's cases or does not reproduce its declared
+  digest, and an n beyond the list (the stop rule) are all refused with
+  `ValueError` before any query. So is a declared n at the binding rule's
+  equality, where (1 − t)ⁿ equals the level and zero failures at n cannot rule
+  in (#442); at those numerals no n is admissible, since every other n is off
+  the rule. So is a cause's reach that is not a non-empty set of
   `(channel, provider)` pairs, each name canonicalised as the cell's is,
   because a reach that missed its cell on spelling would leave a pass standing
-  that the cause should lapse.
+  that the cause should lapse. Behind the equality refusal, the shaping
+  refuses a k\* below 1 in either regime before it builds a row, as a second
+  check. Through the repository that is after the query, so it would come
+  back as a failed read and not as a `ValueError`.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions
