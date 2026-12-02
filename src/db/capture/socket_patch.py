@@ -343,8 +343,9 @@ def pool_of(body: Any, *, who: str) -> dict | None:
     **Never an assertion**: this runs on a judged call. Every other key, on the
     pool and on each entry, is kept as sent; ``available``'s order is
     preserved and is not a ranking. An absent, ``null`` or empty
-    ``available`` is the one shape stored as sent with no warning: it holds no
-    permaslug to hoist or to disagree about.
+    ``available`` is the one shape stored as sent with no warning, unless the
+    pool carries its own ``model``: it holds no permaslug to hoist or to
+    disagree about.
 
     Four shapes, none of them observed, are decided here (#449):
 
@@ -424,7 +425,11 @@ def _smallint(value: int | None, *, who: str) -> int | None:
     the warning is the only place the value survives, and it names the row
     (``who``) so the value can be joined back to it. The other choice was to
     widen the column, a migration for a value never observed, which is
-    OpenRouter's count of upstream tries for one request.
+    OpenRouter's count of upstream tries for one request. **The ``INTEGER``
+    token columns are left unbounded on purpose** (#488's review round 3):
+    the same refusal would follow a count past 2^31 - 1, but no context window
+    comes within orders of magnitude of it, while ``SMALLINT``'s 32,767 is a
+    bound a retry counter could plausibly reach.
     """
     if value is None or value in _SMALLINT:
         return value
@@ -754,9 +759,31 @@ def _record_sync(pending: _Pending, request, response, *, error, body_read) -> N
             pending.context.tally.spent_writing(time.perf_counter() - began)
 
 
+def _refused_before_transport(client) -> bool:
+    """
+    Whether ``client`` is closed, so that ``send`` refuses before any transport.
+
+    A closed client's request is no attempt, and passes through uncounted
+    (#449). **Read inside a guard** (#488's review round 3, A2): the read sits
+    before :func:`_begin`'s net, and a client whose ``is_closed`` raises, such
+    as a subclass's property, made this patch raise into a caller the unpatched
+    ``send`` served. On a failure the request takes the normal path instead,
+    so a closed client of that kind is recorded as an attempt with no response,
+    as every closed client was before #449. Logged at debug, by type only.
+    """
+    try:
+        return bool(client.is_closed)
+    except Exception as exc:  # noqa: BLE001 — never raised on a judged call
+        logger.debug(
+            "Call log: is_closed raised (%s); the request takes the normal path.",
+            type(exc).__name__,
+        )
+        return False
+
+
 def _wrap_async(original):
     async def send(self, request, *, stream=False, **kwargs):
-        if self.is_closed:
+        if _refused_before_transport(self):
             # Refused before any transport (#449): no attempt, so not counted.
             return await original(self, request, stream=stream, **kwargs)
         pending = _begin(request)
@@ -788,7 +815,7 @@ def _wrap_async(original):
 
 def _wrap_sync(original):
     def send(self, request, *, stream=False, **kwargs):
-        if self.is_closed:
+        if _refused_before_transport(self):
             # Refused before any transport (#449): no attempt, so not counted.
             return original(self, request, stream=stream, **kwargs)
         pending = _begin(request)

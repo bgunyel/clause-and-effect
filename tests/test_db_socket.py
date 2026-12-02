@@ -1596,8 +1596,9 @@ def test_eight_gathered_calls_under_with_case_each_carry_their_own_identity(rows
 
 # --------------------------------------------------------------------------
 # Residuals of #448's review (#449): behaviour the module states and no
-# fixture drove. Each test below was mutation-checked against the mutant its
-# docstring names.
+# fixture drove. Each test below was mutation-checked against a mutant of the
+# behaviour it pins: the one its docstring names, where it names one, and
+# otherwise one of #488's review rounds' tables.
 # --------------------------------------------------------------------------
 
 
@@ -2272,3 +2273,44 @@ def test_a_count_that_fails_logs_types_and_frames_and_no_message(
     assert QUOTED_SECRET not in caplog.text
     assert LEDGER_FAULT_MESSAGE not in caplog.text
     assert not [r for r in caplog.records if r.exc_info]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_client_whose_is_closed_raises_is_served_and_recorded(rows, caplog, client):
+    """
+    #488's review round 3, A2: ``is_closed`` was read before ``_begin``'s
+    net, so a client whose property raises got the exception from this patch,
+    where the unpatched ``send`` (which reads its own state, not the property)
+    served it. Measured before the fix: ``AttributeError`` into the caller, 0
+    rows. The request takes the normal path now and is written.
+    """
+    class Opaque:
+        @property
+        def is_closed(self):
+            raise AttributeError("is_closed")
+
+    class OpaqueAsync(Opaque, httpx.AsyncClient):
+        pass
+
+    class OpaqueSync(Opaque, httpx.Client):
+        pass
+
+    transport = Transport(ok)
+
+    async def run_async():
+        async with OpaqueAsync(transport=transport.async_()) as opaque:
+            return await opaque.post(COMPLETIONS, content=b"{}")
+
+    def run_sync():
+        with OpaqueSync(transport=transport.sync()) as opaque:
+            return opaque.post(COMPLETIONS, content=b"{}")
+
+    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+        response = asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert response.status_code == 200
+    assert len(rows) == 1
+    assert rows[0].http_status == 200
+    assert "Call log: is_closed raised (AttributeError); the request takes the normal path." in [
+        r.getMessage() for r in caplog.records
+    ]
