@@ -59,12 +59,12 @@ class PinnedCases:
     already a digest of its blobs, and the loader reads text from that tree's
     blobs and nowhere else, so ``tree`` attests ``cases`` exactly when nothing
     but the loader can pair the two. Everything else that pairs them raises
-    ``TypeError``: the direct constructor, and ``dataclasses.replace`` or
-    ``copy.replace`` with a changed ``tree`` or ``cases``, which build
-    through ``__init__`` too. ``copy.copy`` does not call ``__init__`` and is
-    not refused, but its copy holds the same tree and the same text, so it
-    pairs nothing new. The
-    guard is the ``_loader`` init-only argument, which must be the
+    ``TypeError``: the direct constructor, and every ``dataclasses.replace``
+    or ``copy.replace``, which build through ``__init__`` too, with a changed
+    ``tree`` or ``cases`` or with no change at all, so neither is a way to
+    copy one. ``copy.copy`` does not call ``__init__`` and is not refused, but
+    its copy holds the same tree and the same text, so it pairs nothing new.
+    The guard is the ``_loader`` init-only argument, which must be the
     module-private ``_LOADER``. An init-only variable is not a field, so
     ``replace`` does not copy it, and its default of ``None`` is refused here.
     A field holding the sentinel was the rejected design: ``replace`` would

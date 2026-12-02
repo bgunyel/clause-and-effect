@@ -10,6 +10,7 @@ pinned tree out of this repository's object store.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import subprocess
@@ -221,30 +222,57 @@ def test_two_files_that_build_one_case_id_are_refused_naming_the_id_and_both_fil
     assert second in message
 
 
-def test_the_loader_is_the_only_constructor():
+@pytest.mark.parametrize(
+    "loader",
+    [
+        pytest.param({}, id="omitted"),
+        # Not None and not the sentinel: a guard that refused only None, or
+        # only a falsy value, accepts this (#483 round 1, G1).
+        pytest.param({"_loader": object()}, id="another-object"),
+    ],
+)
+def test_the_loader_is_the_only_constructor(loader):
     """``tree`` attests ``cases`` only if nothing else can pair the two."""
     case = pinned.PinnedCase("gdpr_art5_case1", "q", "a", "working-copy text")
 
     with pytest.raises(TypeError, match="only by load_pinned_cases"):
-        pinned.PinnedCases(tree="f" * 40, cases={"gdpr_art5_case1": case})
+        pinned.PinnedCases(tree="f" * 40, cases={"gdpr_art5_case1": case}, **loader)
 
 
-@pytest.mark.parametrize("change", ["tree", "cases"])
-def test_replace_cannot_repoint_a_loaded_set_at_another_tree_or_other_text(repo, change):
+@pytest.mark.parametrize("replace", [dataclasses.replace, copy.replace], ids=["dataclasses", "copy"])
+@pytest.mark.parametrize("change", ["tree", "cases", "nothing"])
+def test_replace_cannot_repoint_a_loaded_set_at_another_tree_or_other_text(repo, replace, change):
     """
-    ``dataclasses.replace`` builds through ``__init__``, so a guard that only
-    copied a field along would hand back an accepted object with a different
-    tree or different text.
+    ``replace`` builds through ``__init__``, so a guard that only copied a
+    field along would hand back an accepted object with a different tree or
+    different text. It raises with no change too, as the class says: the
+    init-only sentinel is not copied whether or not a field moves.
     """
     _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
     loaded = pinned.load_pinned_cases(tree, repo=repo)
-    other = {
-        "tree": "f" * 40,
-        "cases": {"gdpr_art5_case1": pinned.PinnedCase("gdpr_art5_case1", "q1", "a1", "edited")},
+    changes = {
+        "tree": {"tree": "f" * 40},
+        "cases": {"cases": {"gdpr_art5_case1": pinned.PinnedCase("gdpr_art5_case1", "q1", "a1", "edited")}},
+        "nothing": {},
     }[change]
 
     with pytest.raises(TypeError, match="only by load_pinned_cases"):
-        dataclasses.replace(loaded, **{change: other})
+        replace(loaded, **changes)
+
+
+def test_a_shallow_copy_is_not_refused_and_pairs_nothing_new(repo):
+    """
+    The class says ``copy.copy`` gets past the guard and why that is harmless:
+    it skips ``__init__``, and what it returns holds the same tree and text.
+    """
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+
+    copied = copy.copy(loaded)
+
+    assert copied.tree == tree
+    assert copied.cases is loaded.cases
+    assert copied.cases["gdpr_art5_case1"].supporting_quote == "as committed"
 
 
 def test_a_loaded_set_is_accepted_by_the_reads(repo):

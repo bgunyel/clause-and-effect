@@ -5,6 +5,13 @@ fixtures are real git trees, built in a throwaway directory while this module
 is imported and read back through ``load_pinned_cases``, because the loader is
 the only constructor of ``PinnedCases`` and only a real tree attests its text
 (#444). So the suite runs ``git``, and a loader defect breaks its collection.
+That costs every collection of this module, ``-k`` runs that select none of
+it included: ``PINNED``, ``LONG_PINNED`` and ``QUOTES`` make 222 ``git``
+calls at import (``init``, ``add`` and ``write-tree`` per tree, then the
+loader's ``cat-file -t``, ``ls-tree`` and a ``cat-file`` per file of 40, 165
+and 2), measured at 0.50-0.51 s CPU, children included, over six builds on
+2026-12-02 (#483 round 1, N3). Building them lazily would move that cost to
+the first test that reads them, which nearly every full run reaches.
 
 Seam 2 of #427, as for the descriptive reads: **the statement** is compiled
 against the Postgres dialect and asserted as literal SQL, and **the shaping** is
@@ -227,7 +234,10 @@ def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
     """
     articles: dict[str, list[str]] = {}
     for case_id, quote in quotes.items():
-        number, position = re.fullmatch(r"gdpr_art(\d+)_case(\d+)", case_id).groups()
+        match = re.fullmatch(r"gdpr_art(\d+)_case(\d+)", case_id)
+        if match is None:
+            raise ValueError(f"{case_id!r} is not gdpr_art<N>_case<i>, so no tree names it")
+        number, position = match.groups()
         articles.setdefault(number, []).append(quote)
         assert int(position) == len(articles[number]), f"no tree holds {case_id} as given"
     with tempfile.TemporaryDirectory() as directory:
@@ -242,7 +252,16 @@ def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
         tree = subprocess.run(
             ["git", "write-tree"], cwd=repo, check=True, capture_output=True, text=True
         ).stdout.strip()
-        return pinned_module.load_pinned_cases(tree, repo=repo)
+        loaded = pinned_module.load_pinned_cases(tree, repo=repo)
+    # Held to what it was given (#483 round 1, N2): a tree missing files, as
+    # under a git `core.excludesFile` that ignores *.json (#484), reads back
+    # fewer cases, and every test built on it would fail without naming why.
+    read_back = {c: v.supporting_quote for c, v in loaded.cases.items()}
+    assert read_back == quotes, (
+        f"pinned_tree read back {len(read_back)} of the {len(quotes)} cases it "
+        f"committed to tree {tree}: is git ignoring the files it wrote?"
+    )
+    return loaded
 
 
 def pinned_cases_built_by_hand_for_a_test(case_ids: tuple[str, ...]) -> PinnedCases:
