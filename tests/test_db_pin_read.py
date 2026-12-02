@@ -28,6 +28,7 @@ import asyncio
 import inspect
 import itertools
 import logging
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -2371,3 +2372,122 @@ def test_a_full_hash_git_cannot_place_still_costs_the_read():
             cell(commit_sha="4" * 40), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, ancestry=git_is_ancestor,
         )
+
+
+# --------------------------------------------------------------------------
+# Ancestry is asked once per (cause, commit) within one shaping, and the async
+# repository shapes off the event loop (#443)
+# --------------------------------------------------------------------------
+
+
+def counting(answer=ancestry):
+    """A fake ``ancestry`` that records every pair it is asked, in order."""
+    calls = []
+
+    def ask(ancestor, descendant):
+        calls.append((ancestor, descendant))
+        return answer(ancestor, descendant)
+
+    return ask, calls
+
+
+def test_ancestry_is_asked_once_per_distinct_cause_and_commit():
+    """
+    41 rows on two commits under a re-test, then two declared causes over the
+    36 acquisition rows. Three pairs are distinct, written out below: the
+    re-test's cause against each commit, then the second cause against the
+    acquisition's one commit. The first declared cause is the re-test's own,
+    against the same commit, so it is already known. The commit-less row is
+    never asked about at all.
+    """
+    ask, calls = counting()
+    rows = cell(5, commit_sha=BEFORE) + cell(36, commit_sha=AFTER) + [attempt(case_id=CASES[0], commit_sha=None)]
+
+    result = pr.shape_pin_read(
+        rows, (),
+        declaration=declaration(
+            j=1, n=36, re_test_cause=CAUSE,
+            causes=(pr.Cause(sha=CAUSE, reaches=None), pr.Cause(sha=BEFORE, reaches=None)),
+        ),
+        regime=pr.Regime.FORCED, ancestry=ask,
+    )
+
+    assert calls == [(CAUSE, BEFORE), (CAUSE, AFTER), (BEFORE, AFTER)]
+    assert result.outcome is pr.Outcome.MEMBER
+    assert (result.n, result.n_before_cause, result.n_descent_unknown) == (36, 5, 1)
+
+
+def test_the_ancestry_cache_does_not_outlive_one_shaping():
+    ask, calls = counting()
+    kwargs = dict(declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)), regime=pr.Regime.FORCED, ancestry=ask)
+
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
+
+    assert calls == [(CAUSE, AFTER), (CAUSE, AFTER)]
+
+
+def raising_on(pair):
+    """A counting fake that raises, every time, on ``pair`` and answers the rest."""
+
+    def answer(ancestor, descendant):
+        if (ancestor, descendant) == pair:
+            raise ValueError("git cannot read the ancestry")
+        return ancestry(ancestor, descendant)
+
+    return counting(answer)
+
+
+def test_an_ancestry_raise_on_a_repeated_pair_reaches_the_caller_and_is_never_a_value():
+    """
+    ``(CAUSE, AFTER)`` comes up once per acquisition row, 29 times. The first
+    raise ends the shaping: it is not stored as *does not descend*, and the
+    shaping does not go on to the next row.
+    """
+    ask, calls = raising_on((CAUSE, AFTER))
+
+    with pytest.raises(ValueError, match="git cannot read the ancestry"):
+        pr.shape_pin_read(
+            cell(commit_sha=AFTER), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, ancestry=ask,
+        )
+    assert calls == [(CAUSE, AFTER)]
+
+
+def test_an_ancestry_raise_on_a_repeated_pair_is_a_failed_read_through_the_repository(flavour, enabled, monkeypatch):
+    answering(monkeypatch, flavour, [cell(commit_sha=AFTER), []])
+    ask, calls = raising_on((CAUSE, AFTER))
+
+    result = resolve(flavour().pin_read(
+        declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+        regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
+    ))
+
+    assert result is None
+    assert calls == [(CAUSE, AFTER)]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
+
+
+def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatch):
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    threads = []
+
+    def ask(ancestor, descendant):
+        threads.append(threading.get_ident())
+        return ancestry(ancestor, descendant)
+
+    async def read_on_a_loop():
+        loop_thread = threading.get_ident()
+        result = await AsyncCallLog().pin_read(
+            declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
+        )
+        return loop_thread, result
+
+    loop_thread, result = asyncio.run(read_on_a_loop())
+
+    assert threads and loop_thread not in threads
+    assert len(threads) == 1
+    assert result.outcome is pr.Outcome.MEMBER
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)

@@ -2168,7 +2168,11 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   and a cause's place against the rows, are read by
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
   tell* as *does not descend*. A git that cannot answer about a full hash
-  costs the read. A row whose run names no full hash has nothing to ask git
+  costs the read. Within one shaping git is asked once per distinct cause and
+  commit, and never again for the same pair. Nothing is kept between reads,
+  and a raise is never kept as an answer. The async repository shapes this
+  read in a worker thread, so git's subprocesses do not block the event loop
+  (#443). A row whose run names no full hash has nothing to ask git
   of. That is a null `commit_sha`, which a failed `llm_run` write leaves, or
   the `"unknown"` that `git_state` writes into the `NOT NULL` column when git
   is unavailable. Such a row is counted in `n_no_commit` and, where a cause

@@ -1109,6 +1109,20 @@ def shape_pin_read(
     has no answer. ``ancestry(a, b)`` says whether commit ``a`` is ``b`` or an
     ancestor of it, and is called only when the declaration names a cause.
 
+    ``ancestry`` is asked at most once per distinct ``(cause, commit_sha)``
+    within one call (#443). R-i asks about every on-channel row, and each
+    cause about every acquisition row, but a scope holds only a few commits,
+    one per run, so nearly every ask repeats one. The default,
+    :func:`src.eval.pinned.git_is_ancestor`, answers with one
+    ``git merge-base --is-ancestor`` subprocess, measured at triage at 2.1 ms
+    a call: 300 calls in 0.64 s on one pair of commits 40 apart, from the
+    main checkout, at load average 1.42, on 2026-12-01. Uncached, a re-test
+    over 3,000 on-channel rows was 3,000 subprocesses, about 6 s at that
+    rate. The cache is this call's and dies with it, never the module's or a
+    repository's: ``ancestry`` is injected, and a cache that outlived the
+    call would outlive the history it describes. A raise is never stored,
+    so a pair git cannot place raises out of this call as it always did.
+
     First, on the declaration's own numerals and before a row is built, a k\\*
     below 1 is refused in either regime: zero failures at n would not clear
     rule-in (#442). Then, in order, each step citing the pre-registration
@@ -1162,12 +1176,19 @@ def shape_pin_read(
     # commit (#441 round 1, W2). Not knowing is never read as *does not
     # descend*; it is counted, and it blocks a pass through ``commits_known``.
     unknown_descent: set[uuid.UUID] = set()
+    # One answer per distinct (cause, commit), this call's own (#443): see the
+    # docstring. Stored only once ``ancestry`` returns, so a raise leaves
+    # nothing behind and *cannot tell* is never read as *does not descend*.
+    answered: dict[tuple[str, str], bool] = {}
 
     def descends(cause: str, a: _Attempt) -> bool | None:
         if not _has_commit(a):
             unknown_descent.add(a.attempt_id)
             return None
-        return ancestry(cause, a.commit_sha)
+        pair = (cause, a.commit_sha)
+        if pair not in answered:
+            answered[pair] = ancestry(*pair)
+        return answered[pair]
 
     # 1. Scope.
     on_channel = [a for a in rows if a.channel == d.channel]
