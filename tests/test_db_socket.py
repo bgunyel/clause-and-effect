@@ -492,6 +492,8 @@ def test_a_captured_request_the_mutation_predicate_refuses_is_absent(rows, monke
     "url",
     [
         "https://openrouter.ai.evil.com/api/v1/chat/completions",
+        # The other direction (#449, M20): a suffix match would take this one.
+        "https://evil-openrouter.ai/api/v1/chat/completions",
         "https://openrouter.ai/api/v1/generation?id=gen-1",
         "https://api.groq.com/openai/v1/chat/completions",
     ],
@@ -1590,3 +1592,195 @@ def test_eight_gathered_calls_under_with_case_each_carry_their_own_identity(rows
     assert timeouts["gdpr_art12_case1"] == [{"connect": 8.0, "read": 8.0, "write": 8.0, "pool": 8.0}]
     assert all(c.seam_matched == 2 for c in calls)
     assert RUN.seam_matched == 16
+
+
+# --------------------------------------------------------------------------
+# Residuals of #448's review (#449): behaviour the module states and no
+# fixture drove. Each test below was mutation-checked against the mutant its
+# docstring names.
+# --------------------------------------------------------------------------
+
+
+class _Closing(httpx.AsyncByteStream, httpx.SyncByteStream):
+    """A body that records whether it was closed, so an unread response can be checked."""
+
+    def __init__(self, content: bytes):
+        self.content = content
+        self.closed = False
+
+    async def __aiter__(self):
+        yield self.content
+
+    def __iter__(self):
+        yield self.content
+
+    async def aclose(self):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_an_interrupted_write_closes_the_response_the_caller_never_receives(
+    rows, monkeypatch, client,
+):
+    """
+    M01 / M02: a second interrupt during the success path's write propagates,
+    and the response it was carrying is closed on the way out — the caller
+    never gets it, so nothing else would release the connection. A
+    ``stream=True`` caller, because a ``stream=False`` body is already read
+    and so already closed.
+    """
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted_async(self, attempt):
+        raise Interrupt()
+
+    def interrupted_sync(self, attempt):
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted_sync)
+    body = _Closing(b"{}")
+    transport = Transport(lambda r: httpx.Response(200, stream=body))
+
+    async def run_async():
+        async with httpx.AsyncClient(transport=transport.async_()) as c:
+            await c.send(c.build_request("POST", COMPLETIONS, content=b"{}"), stream=True)
+
+    def run_sync():
+        with httpx.Client(transport=transport.sync()) as c:
+            c.send(c.build_request("POST", COMPLETIONS, content=b"{}"), stream=True)
+
+    with pytest.raises(Interrupt):
+        asyncio.run(run_async()) if client == "async" else run_sync()
+
+    assert body.closed is True
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_write_cut_short_by_a_second_interrupt_is_still_charged_to_the_call(
+    rows, clock, monkeypatch, client,
+):
+    """
+    D2 / D3: ``_record_async`` and ``_record_sync`` charge the write in a
+    ``finally``, so the 0.5 s a write took before an interrupt cut it short
+    still leaves ``call_seconds``.
+    """
+    class Interrupt(BaseException):
+        pass
+
+    async def interrupted_async(self, attempt):
+        clock.advance(0.5)
+        raise Interrupt()
+
+    def interrupted_sync(self, attempt):
+        clock.advance(0.5)
+        raise Interrupt()
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted_async)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted_sync)
+    context = a_call()
+
+    with call_context(context), pytest.raises(Interrupt):
+        asyncio.run(post_async(Transport(ok))) if client == "async" else post_sync(Transport(ok))
+
+    assert context.tally.write_seconds == 0.5
+
+
+def test_unattributed_seqs_have_no_gaps_where_attributed_requests_interleave(rows):
+    """
+    M07: an attempt inside a call takes its ``seq`` from the call's tally and
+    not from the run's unattributed count, so the bare requests on either side
+    of it are 1 and 2.
+    """
+    transport = Transport(ok)
+
+    post_sync(transport)
+    with call_context(a_call()):
+        post_sync(transport)
+    post_sync(transport)
+
+    assert [(r.call_id, r.seq) for r in rows] == [(None, 1), (CALL_ID, 1), (None, 2)]
+    assert RUN.seam_matched == 3
+
+
+def test_a_pool_that_marks_two_providers_selected_is_read_from_the_body_alone(rows, caplog):
+    """
+    M15: the decision ``resolve_served_provider`` flags. Two distinct
+    ``selected`` providers are no reading at all, so the body's ``Baidu`` is
+    written as ``body_only`` — not the pool's first, which would agree with
+    the body and read ``both_agree``.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["endpoints"]["available"][1]["selected"] = True
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport))
+
+    assert rows[0].served_provider == "Baidu"
+    assert rows[0].served_provider_source == "body_only"
+    assert rows[0].served_provider_alt is None
+    assert "marks 2 providers selected (Baidu, Relace)" in caplog.text
+
+
+def test_a_pool_where_no_entry_names_a_permaslug_hoists_nothing(rows):
+    """
+    M06: every entry lacks ``model``. Nothing is hoisted — not the sentinel
+    that stands for *missing* — and the entries are stored as sent.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    for entry in body["openrouter_metadata"]["endpoints"]["available"]:
+        del entry["model"]
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport))
+
+    endpoints = rows[0].endpoints
+    assert "model" not in endpoints
+    assert endpoints["available"][0] == {"provider": "Baidu", "selected": True}
+
+
+@pytest.mark.parametrize(
+    "between, state",
+    [
+        # R1-G1b: the caller added the legacy name beside ours.
+        ({"X-OpenRouter-Experimental-Metadata": "enabled"}, "caller_enabled"),
+        # R1-G1c: the caller changed the value the patch wrote.
+        ({"X-OpenRouter-Metadata": "disabled"}, "caller_other"),
+    ],
+)
+def test_a_retried_request_the_caller_touched_between_sends_is_the_callers(rows, between, state):
+    """
+    The resend branch of ``_inject``: the mark alone does not make the header
+    ours. Once the caller changed it, or set the legacy name beside it, the
+    header as sent is the caller's.
+    """
+    transport = Transport(ok)
+
+    with httpx.Client(transport=transport.sync()) as client:
+        request = client.build_request("POST", COMPLETIONS, content=b"{}")
+        client.send(request)
+        for name, value in between.items():
+            request.headers[name] = value
+        client.send(request)
+
+    assert [r.metadata_header for r in rows] == ["injected", state]
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+def test_a_disabled_log_does_not_count_an_unmatched_request(rows, monkeypatch, client):
+    """R1-G3b: the gate covers the unmatched count too, not only the matched path."""
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    if client == "async":
+        asyncio.run(post_async(transport, url=GROQ))
+    else:
+        post_sync(transport, url=GROQ)
+
+    assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)

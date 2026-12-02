@@ -488,6 +488,29 @@ def test_the_run_is_written_before_the_first_call(monkeypatch, fake_run):
     assert written == [("run", RUN_ID), ("call", CALL_ID), ("call", CALL_ID)]
 
 
+def test_the_sync_recorder_writes_the_run_before_the_first_call_too(monkeypatch, fake_run):
+    """
+    `record_call_sync`'s twin of the test above (#449, G13-rs): removing its
+    run open left every test green while the async side failed two.
+    """
+    written = []
+
+    class FakeLog:
+        def record_run(self, run):
+            written.append(("run", run.run_id))
+            return True
+
+        def record_call(self, row):
+            written.append(("call", row.call_id))
+            return True
+
+    monkeypatch.setattr(recorder, "SyncCallLog", FakeLog)
+    recorder.record_call_sync(build())
+    recorder.record_call_sync(build())
+
+    assert written == [("run", RUN_ID), ("call", CALL_ID), ("call", CALL_ID)]
+
+
 def test_a_run_that_failed_to_write_is_retried_on_the_next_call(monkeypatch, fake_run):
     """
     Otherwise every call in the run fails its foreign key, one after another,
