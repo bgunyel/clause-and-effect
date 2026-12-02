@@ -16,8 +16,11 @@ it, and imports nothing from ``src/``.
 **The enumeration never raises at import** (#453). It runs at module level, so
 the parametrized tests can be built from it, and an exception there is a
 collection error that stops the module before any test is named. So git's
-failure, and each tracked file that cannot be read or parsed, becomes an error
-string that ``test_the_enumeration_read_every_tracked_file`` fails on. That
+failure, a listing with nothing in it, and each tracked file that cannot be
+read or parsed becomes an error string that
+``test_the_enumeration_read_every_tracked_file`` fails on; the ``except``
+clauses take ``Exception``, because a tuple of named types was narrower than
+"never" (``_enumerate`` has the case). That
 test asserts on the error itself because a ``parametrize`` over no entry points
 skips: an enumeration that found nothing would otherwise read as nothing wrong.
 The floor tests fail beside it, naming the same error, and do not skip, for the
@@ -37,18 +40,28 @@ loop; a file that ran one through ``from asyncio import run``, an alias,
 ``with call_log_run_sync()``, and passed — and the sync seam cannot dispose an
 async engine built on that loop (``src/call_log_run.py``). The classifier now
 has a third answer. A file is *unrecognised* when it imports ``asyncio`` under
-an alias, imports anything ``from asyncio``, imports ``anyio`` or ``trio``, or
-calls anything named ``run_until_complete``, ``run_forever`` or ``Runner``, and
-an unrecognised file fails and is told to use the literal spelling. The rule is
-on imports and loop-specific names, not on calls named ``run``:
-``src/scripts/generate_chunks.py`` calls ``chunker.run(...)``, and a rule on that
-name would be red on it. It matched none of the entry points when it was
-written. **The trade**: an unrecognised marker wins even beside a literal
+an alias, imports anything ``from asyncio``, imports ``anyio``, ``trio`` or
+``uvloop``; names ``run_until_complete``, ``run_forever`` or ``Runner``, or
+``import_module`` or ``__import__``, called or only referenced; uses the name
+``asyncio`` as an object rather than as ``asyncio.<name>``; or names a ``run``
+rooted at ``asyncio`` other than in the call ``asyncio.run(...)`` itself —
+``asyncio.runners.run(...)``, or ``r = asyncio.run`` and then ``r(...)``. An
+unrecognised file fails, and each marker in the failure says the edit that
+removes it. The rule is on imports, names and references, not on calls named
+``run``: ``src/scripts/generate_chunks.py`` calls ``chunker.run(...)``, and a
+rule on that name would be red on it. It matched none of the entry points when
+it was written, nor when #494's review widened it. **The trades**, each refusing
+and each one edit: an unrecognised marker wins even beside a literal
 ``asyncio.run``, so ``from asyncio import Semaphore`` in a file that runs its
-loop correctly is red; the fix is one edit, ``asyncio.Semaphore``. What it still
-cannot read is a loop reached through a name it never sees — ``getattr``, an
-import inside ``importlib`` — or a loop library not named here. ``LOOP_SHAPES``
-pins each, the trade included.
+loop correctly is red (``asyncio.Semaphore``); a class of the caller's own
+named ``Runner`` is read as asyncio's (rename it); ``anyio`` imported for
+something other than a loop is red (use it from a module the file imports);
+and ``asyncio`` handed to ``patch.object`` is red
+(``mock.patch("asyncio.sleep")``). **What it still cannot read**, each a loop
+read as sync: an object reached with no name ``asyncio`` at its root
+(``sys.modules["asyncio"]``), a ``getattr`` on one of asyncio's submodules, and
+a loop library not named here. ``LOOP_SHAPES`` pins each, the trades and the
+unreadable shapes included.
 
 **There is no exemption list, and there will not be one.** Every entry point
 adopts the seam, which costs a third of a second where it is unnecessary: no
@@ -100,22 +113,32 @@ a file that writes ``send`` must pass ``capture_attempts=`` to its seam
 explicitly — the default is not a decision anybody made — and which files say
 ``False`` is pinned as a literal, because that set is the decision.
 
-**A write to ``send`` is found by any spelling of its receiver** (#453). The
+**A write to ``send`` is found by any spelling that names it** (#453). The
 rule once asked for an assignment to ``httpx.AsyncClient.send`` or
 ``httpx.Client.send`` spelled exactly so, and a probe that wrapped ``send``
 through ``setattr``, ``from httpx import AsyncClient`` or an annotated
 assignment was never asked, and inherited ``True``. Now a file writes ``send``
 when any ``=``, annotated or augmented assignment has an attribute named
-``send`` anywhere in its target, on any receiver, or when any call passes the
-string ``"send"`` as an argument, positional or keyword — which takes in
-``setattr`` and ``patch.object``. It matched exactly the four known patchers
-when it was written. **The trade**: a file that passes ``"send"`` for an
-unrelated reason, or assigns to some other object's ``send``, is asked to state
+``send`` anywhere in its target, on any receiver; when any string in the file
+is ``"send"`` or ends in ``".send"`` — ``setattr``, ``patch.object``, the dotted
+``mock.patch("httpx.AsyncClient.send")`` and ``monkeypatch.setattr`` of the
+same, a name held in a variable first, a ``{"send": ...}`` key; when any
+keyword is named ``send`` (``patch.multiple``); or when a class body defines
+``send``, by ``def`` or assignment, since a subclass of the client that
+overrides ``send`` sits outside the seam's patch exactly as a wrapper does.
+It matched exactly the four known patchers when it was written, and again
+when #494's review widened it. **The trade**: a file that has ``"send"`` or a
+``send=`` keyword for an unrelated reason, assigns to some other object's
+``send``, or defines a ``send`` method of its own is asked to state
 ``capture_attempts=`` too. That costs one keyword and never a permission.
-``SEND_SHAPES`` pins each, the trade included.
+**What it still cannot read**: a name built at run time, which no string in
+the file spells whole (``"se" + "nd"``). ``SEND_SHAPES`` pins each, the trade
+and the unreadable shape included.
 """
 import ast
+import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -127,10 +150,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _git_ls_files(root: Path) -> list[str]:
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "src/*.py", "scripts/*.py"],
-        cwd=root, capture_output=True, text=True, check=True,
+        cwd=root, capture_output=True, check=True,
     )
-    # NUL-separated, so a tracked path with a space in it is one path.
-    return [path for path in listed.stdout.split("\0") if path]
+    # NUL-separated, so a tracked path with a space in it is one path. Bytes,
+    # decoded as the filesystem decodes them: a tracked name that is not UTF-8
+    # (`caf\xe9.py`) round-trips to the file it names instead of raising.
+    return [os.fsdecode(path) for path in listed.stdout.split(b"\0") if path]
 
 
 def _enumerate(
@@ -139,21 +164,32 @@ def _enumerate(
     """
     ``(trees of the entry points, errors)``, sorted by path. Never raises: it
     runs at import, where an exception is a collection error and not a failing
-    test, so git's failure and each file that cannot be read or parsed become
-    an error string, and ``test_the_enumeration_read_every_tracked_file`` fails
-    on them by name.
+    test, so git's failure, a listing with nothing in it, and each file that
+    cannot be read or parsed become an error string, and
+    ``test_the_enumeration_read_every_tracked_file`` fails on them by name.
+    Both ``except`` clauses take ``Exception``, because the claim is "never",
+    and a tuple of the types somebody thought of is narrower than that: the
+    tuple this replaced missed the ``UnicodeDecodeError`` a non-UTF-8 tracked
+    name raised out of the lister (#494 review round 1, N1). A source file is
+    parsed from its bytes, as the interpreter reads it, coding cookie included,
+    and not decoded with the locale's encoding first.
     """
     try:
         listed = lister(root)
     except subprocess.CalledProcessError as error:
-        return {}, [f"`git ls-files` exited {error.returncode}: {(error.stderr or '').strip()}"]
-    except OSError as error:
-        return {}, [f"`git ls-files` could not run: {error}"]
+        stderr = (error.stderr or b"").decode(errors="replace").strip()
+        return {}, [f"`git ls-files` exited {error.returncode}: {stderr}"]
+    except Exception as error:
+        return {}, [f"`git ls-files` could not run: {type(error).__name__}: {error}"]
+    if not listed:
+        # Empty is not success: every floor below would go red and blame the
+        # files themselves (#494 review round 1, N4).
+        return {}, ["`git ls-files` listed no tracked `.py` file under src/ or scripts/"]
     trees, errors = {}, []
     for path in sorted(listed):
         try:
-            tree = ast.parse((root / path).read_text(), filename=path)
-        except (SyntaxError, ValueError, OSError) as error:
+            tree = ast.parse((root / path).read_bytes(), filename=path)
+        except Exception as error:
             errors.append(f"{path}: {type(error).__name__}: {error}")
             continue
         if _has_main_guard(tree):
@@ -194,32 +230,88 @@ def _runs_a_loop(tree: ast.Module) -> bool:
     )
 
 
-_LOOP_LIBRARIES = {"anyio", "trio"}
-_LOOP_CALLS = {"run_until_complete", "run_forever", "Runner"}
+_LOOP_LIBRARIES = {"anyio", "trio", "uvloop"}
+_LOOP_NAMES = {"run_until_complete", "run_forever", "Runner"}
+_IMPORTERS = {"import_module", "__import__"}
+
+
+def _name_of(node: ast.AST) -> str | None:
+    """The name a ``Name`` or ``Attribute`` spells, called or not."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _rooted_at_asyncio(node: ast.AST) -> bool:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return isinstance(node, ast.Name) and node.id == "asyncio"
 
 
 def _unreadable_loop_markers(tree: ast.Module) -> list[str]:
     """
     What in the file could run a loop by some spelling other than the literal
-    ``asyncio.run`` through ``import asyncio``. Imports and loop-specific call
-    names, never the name ``run``, which ``chunker.run(...)`` also has.
+    ``asyncio.run(...)`` through ``import asyncio``, each with the edit that
+    removes it. Imports, names and references, never a call named ``run`` on
+    some other receiver, which ``chunker.run(...)`` is. A name is a marker
+    whether it is called or only referenced, because ``r = asyncio.run`` then
+    ``r(main())`` runs the same loop (#494 review round 1, G2's sweep).
     """
+    attribute_values = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     markers = []
     for node in ast.walk(tree):
+        name = _name_of(node)
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
                 if top == "asyncio" and alias.asname not in (None, "asyncio"):
-                    markers.append((node.lineno, f"`import {alias.name} as {alias.asname}`"))
+                    markers.append((node.lineno, (
+                        f"`import {alias.name} as {alias.asname}`: import it as `asyncio`, no alias"
+                    )))
                 elif top in _LOOP_LIBRARIES:
-                    markers.append((node.lineno, f"`import {alias.name}`"))
+                    markers.append((node.lineno, _library_marker(f"import {alias.name}", top)))
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             top = node.module.split(".")[0]
-            if top == "asyncio" or top in _LOOP_LIBRARIES:
-                markers.append((node.lineno, f"`from {node.module} import ...`"))
-        elif _called_name(node) in _LOOP_CALLS:
-            markers.append((node.lineno, f"a call to `{_called_name(node)}`"))
-    return [f"line {line}: {what}" for line, what in sorted(markers)]
+            if top == "asyncio":
+                markers.append((node.lineno, (
+                    f"`from {node.module} import ...`: spell each name `asyncio.<name>` instead"
+                )))
+            elif top in _LOOP_LIBRARIES:
+                markers.append((node.lineno, _library_marker(f"from {node.module} import ...", top)))
+        elif name in _LOOP_NAMES:
+            markers.append((node.lineno, (
+                f"`{name}`: run the loop as `asyncio.run(...)`; if this `{name}` is a "
+                "name of your own and not asyncio's, rename it"
+            )))
+        elif name in _IMPORTERS:
+            markers.append((node.lineno, (
+                f"`{name}`: a module imported by a name this test cannot read; "
+                "import it with an `import` statement"
+            )))
+        elif name == "asyncio" and isinstance(node, ast.Name) and id(node) not in attribute_values:
+            markers.append((node.lineno, (
+                "`asyncio` used as an object, not as `asyncio.<name>`: spell the use "
+                "`asyncio.<name>`, or patch it by its string, `mock.patch(\"asyncio.<name>\")`"
+            )))
+        elif name == "run" and isinstance(node, ast.Attribute) and _rooted_at_asyncio(node) and not (
+            isinstance(node.value, ast.Name) and id(node) in called
+        ):
+            markers.append((node.lineno, (
+                f"`{ast.unparse(node)}` other than as the call `asyncio.run(...)`: call "
+                "`asyncio.run(...)` itself"
+            )))
+    return [f"line {line}: {what}" for line, what in sorted(set(markers))]
+
+
+def _library_marker(statement: str, library: str) -> str:
+    return (
+        f"`{statement}`: if {library} runs the loop, run it with `asyncio.run(...)` "
+        f"instead; if it does not, use {library} from a module this file imports, "
+        "because this test reads only the entry point's own file"
+    )
 
 
 def _loop_shape(tree: ast.Module) -> tuple[str, list[str]]:
@@ -317,11 +409,31 @@ def _assignment_targets(node: ast.AST) -> list[ast.AST]:
     return []
 
 
+def _names_send(value: object) -> bool:
+    return isinstance(value, str) and (value == "send" or value.endswith(".send"))
+
+
+def _defines_send(body: list[ast.stmt]) -> bool:
+    """Whether a class body defines ``send``, by ``def`` or by assignment."""
+    return any(
+        isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "send"
+        or any(
+            isinstance(part, ast.Name) and part.id == "send"
+            for target in _assignment_targets(stmt) for part in ast.walk(target)
+        )
+        for stmt in body
+    )
+
+
 def _patches_send(tree: ast.Module) -> bool:
     """
-    Whether the file may write a ``send`` attribute: any assignment to an
-    attribute named ``send``, on any receiver however spelled, or any call
-    passing the string ``"send"`` (``setattr``, ``patch.object``).
+    Whether the file may write a ``send`` attribute: an assignment to an
+    attribute named ``send``, on any receiver however spelled; a string
+    anywhere that is ``"send"`` or ends in ``".send"`` (``setattr``,
+    ``patch.object``, the dotted ``mock.patch("httpx.AsyncClient.send")``, a
+    ``{"send": ...}`` key); a keyword named ``send`` (``patch.multiple``); or a
+    class that defines its own ``send``, which a subclass of the client uses to
+    sit outside the seam's patch exactly as a wrapper does.
     """
     for node in ast.walk(tree):
         for target in _assignment_targets(node):
@@ -330,10 +442,11 @@ def _patches_send(tree: ast.Module) -> bool:
                 for part in ast.walk(target)
             ):
                 return True
-        if isinstance(node, ast.Call) and any(
-            isinstance(arg, ast.Constant) and arg.value == "send"
-            for arg in [*node.args, *(keyword.value for keyword in node.keywords)]
-        ):
+        if isinstance(node, ast.Constant) and _names_send(node.value):
+            return True
+        if isinstance(node, ast.keyword) and node.arg == "send":
+            return True
+        if isinstance(node, ast.ClassDef) and _defines_send(node.body):
             return True
     return False
 
@@ -361,8 +474,11 @@ ENTRY_POINTS = list(TREES)
 def _unless_the_enumeration_failed() -> str:
     """A floor's failure message, naming the enumeration's error if it had one."""
     if not ENUMERATION_ERRORS:
-        return "The enumeration read every tracked file; the files themselves changed."
-    return "The enumeration failed, so this floor cannot be met:\n" + "\n".join(ENUMERATION_ERRORS)
+        return (
+            "The enumeration reported no error, so the files themselves changed: "
+            "compare this floor with `git ls-files`."
+        )
+    return "The enumeration had errors, which may explain this:\n" + "\n".join(ENUMERATION_ERRORS)
 
 
 def test_the_enumeration_finds_the_entry_points_a_list_once_missed():
@@ -397,7 +513,7 @@ def test_the_enumeration_read_every_tracked_file():
 def test_a_failing_git_is_reported_with_its_stderr(tmp_path):
     def failing_git(root):
         raise subprocess.CalledProcessError(
-            128, ["git", "ls-files"], stderr="fatal: not a git repository: '/nonexistent'\n",
+            128, ["git", "ls-files"], stderr=b"fatal: not a git repository: '/nonexistent'\n",
         )
 
     trees, errors = _enumerate(tmp_path, failing_git)
@@ -416,8 +532,119 @@ def test_a_missing_git_is_reported(tmp_path):
 
     assert trees == {}
     assert errors == [
-        "`git ls-files` could not run: [Errno 2] No such file or directory: 'git'",
+        "`git ls-files` could not run: FileNotFoundError: [Errno 2] No such file or directory: 'git'",
     ]
+
+
+def test_a_lister_that_raises_anything_is_reported(tmp_path):
+    """
+    N1 of #494's review: a non-UTF-8 tracked name raised ``UnicodeDecodeError``
+    out of the lister, which the ``except`` did not name, and collection
+    stopped. The clause is ``Exception`` now; this drives it with that error.
+    """
+    def undecodable(root):
+        raise UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid continuation byte")
+
+    trees, errors = _enumerate(tmp_path, undecodable)
+
+    assert trees == {}
+    assert errors == [
+        "`git ls-files` could not run: UnicodeDecodeError: 'utf-8' codec can't decode "
+        "byte 0xe9 in position 0: invalid continuation byte",
+    ]
+
+
+def test_a_lister_that_lists_nothing_is_reported(tmp_path):
+    trees, errors = _enumerate(tmp_path, lambda root: [])
+
+    assert trees == {}
+    assert errors == ["`git ls-files` listed no tracked `.py` file under src/ or scripts/"]
+
+
+def test_a_tracked_name_that_is_not_utf8_is_read(tmp_path, monkeypatch):
+    """
+    The real lister, on a git repository of one file named ``caf\\xe9.py`` —
+    the Latin-1 byte that interrupted collection at ``5b4789b``. It must be
+    read, not reported: the name is decoded as the filesystem decodes it.
+    ``GIT_*`` is cleared so a hook's ``GIT_INDEX_FILE``, or the git-less
+    run's ``GIT_DIR``, does not point this at another repository.
+    """
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / os.fsdecode(b"scripts/caf\xe9.py")).write_text(
+        "if __name__ == '__main__':\n    main()\n",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+
+    trees, errors = _enumerate(tmp_path)
+
+    assert errors == []
+    assert list(trees) == ["scripts/caf\udce9.py"]
+
+
+def test_a_file_whose_bytes_are_not_utf8_is_reported(tmp_path):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "latin.py").write_bytes(
+        b"if __name__ == '__main__':\n    x = '\xe9'\n",
+    )
+
+    trees, errors = _enumerate(tmp_path, lambda root: ["scripts/latin.py"])
+
+    assert trees == {}
+    assert errors == [
+        "scripts/latin.py: SyntaxError: (unicode error) 'utf-8' codec can't decode "
+        "byte 0xe9 in position 0: unexpected end of data (latin.py, line 2)",
+    ]
+
+
+def test_a_file_too_deep_to_parse_is_reported(tmp_path):
+    """
+    ``RecursionError`` is neither of the types the ``except`` once named, and a
+    tracked file can raise it: a chain of 200,000 ``+1`` did, measured on
+    Python 3.12. This is the row that drives the per-file ``Exception``.
+    """
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "deep.py").write_text("x = 1" + "+1" * 200_000 + "\n")
+
+    trees, errors = _enumerate(tmp_path, lambda root: ["scripts/deep.py"])
+
+    assert trees == {}
+    assert errors == [
+        "scripts/deep.py: RecursionError: maximum recursion depth exceeded during ast construction",
+    ]
+
+
+def test_a_file_with_a_coding_cookie_is_read_as_python_reads_it(tmp_path):
+    """Parsed from bytes, so the cookie decides, not the locale."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "latin.py").write_bytes(
+        b"# -*- coding: latin-1 -*-\nif __name__ == '__main__':\n    x = '\xe9'\n",
+    )
+
+    trees, errors = _enumerate(tmp_path, lambda root: ["scripts/latin.py"])
+
+    assert errors == []
+    assert list(trees) == ["scripts/latin.py"]
+
+
+def test_a_floor_names_the_errors_that_may_explain_it(monkeypatch):
+    """N3 of #494's review: an error is a possible cause, not a certain one."""
+    monkeypatch.setattr(sys.modules[__name__], "ENUMERATION_ERRORS", ["scripts/x.py: SyntaxError: e"])
+
+    assert _unless_the_enumeration_failed() == (
+        "The enumeration had errors, which may explain this:\nscripts/x.py: SyntaxError: e"
+    )
+
+
+def test_a_floor_with_no_errors_blames_the_files(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "ENUMERATION_ERRORS", [])
+
+    assert _unless_the_enumeration_failed() == (
+        "The enumeration reported no error, so the files themselves changed: "
+        "compare this floor with `git ls-files`."
+    )
 
 
 def test_a_file_that_does_not_parse_is_reported_and_the_rest_are_read(tmp_path):
@@ -459,9 +686,8 @@ def test_every_entry_point_enters_the_seam_of_its_shape(path):
     shape, markers = _loop_shape(tree)
     assert shape != "unrecognised", (
         f"{path} may run an event loop in a way this test cannot read, so it "
-        "cannot say which seam the file needs: " + "; ".join(markers) + ". Run the "
-        "loop as the literal `asyncio.run(...)`, through `import asyncio` and no "
-        "alias, and import nothing from asyncio by name; see this test's docstring."
+        "cannot say which seam the file needs. Each line says what to change; "
+        "see this test's docstring.\n" + "\n".join(markers)
     )
     expected = ("async with", "call_log_run") if shape == "loop" else ("with", "call_log_run_sync")
 
@@ -577,6 +803,55 @@ LOOP_SHAPES = {
         "def main():\n    from anyio import run\n    run(f)\n",
         "unrecognised",
     ),
+    "uvloop.run": (
+        "import uvloop\nuvloop.run(f())\n",
+        "unrecognised",
+    ),
+    # G2 of #494's review and its sweep: a loop reached through a name rooted
+    # at `asyncio` that is not the call `asyncio.run(...)` itself.
+    "asyncio.runners.run, through the submodule": (
+        "import asyncio\nasyncio.runners.run(f())\n",
+        "unrecognised",
+    ),
+    "import asyncio.runners, then asyncio.runners.run": (
+        "import asyncio.runners\nasyncio.runners.run(f())\n",
+        "unrecognised",
+    ),
+    "asyncio.run referenced, called by another name": (
+        "import asyncio\nr = asyncio.run\nr(f())\n",
+        "unrecognised",
+    ),
+    "asyncio.run handed to another call": (
+        "import asyncio, functools\nfunctools.partial(asyncio.run, f())()\n",
+        "unrecognised",
+    ),
+    "getattr on the asyncio module": (
+        "import asyncio\ngetattr(asyncio, 'run')(f())\n",
+        "unrecognised",
+    ),
+    "asyncio.Runner referenced, called by another name": (
+        "import asyncio\nR = asyncio.Runner\nwith R() as r:\n    r.run(f())\n",
+        "unrecognised",
+    ),
+    "run_until_complete referenced, called by another name": (
+        "import asyncio\nruc = asyncio.new_event_loop().run_until_complete\nruc(f())\n",
+        "unrecognised",
+    ),
+    "importlib.import_module": (
+        "import importlib\nimportlib.import_module('asyncio').run(f())\n",
+        "unrecognised",
+    ),
+    "__import__": (
+        "__import__('asyncio').run(f())\n",
+        "unrecognised",
+    ),
+    # The guard on the rules above: asyncio's other names, used as names, are
+    # read, so an `except asyncio.TimeoutError` beside the literal is a loop.
+    "asyncio's other names beside asyncio.run": (
+        "import asyncio\nasync def f():\n    try:\n        await asyncio.sleep(1)\n"
+        "    except asyncio.TimeoutError:\n        pass\nasyncio.run(f())\n",
+        "loop",
+    ),
     # The trade: any `from asyncio import` is unreadable, even beside a literal
     # `asyncio.run`, because the rule is on the import and not on what the
     # imported name is used for. The fix is one edit: `asyncio.Semaphore`.
@@ -585,6 +860,42 @@ LOOP_SHAPES = {
         "asyncio.run(f())\n",
         "unrecognised",
     ),
+    # The trade: `Runner` is read as asyncio's whoever defined it, so a class of
+    # the caller's own named so is refused. The fix is a rename.
+    "TRADE: a class of the caller's own named Runner": (
+        "from src.eval.batch import Runner\nRunner().go()\n",
+        "unrecognised",
+    ),
+    # The trade: a loop library imported for something else is refused, since
+    # the import cannot say what it is for. The fix is to use it from a module
+    # the entry point imports.
+    "TRADE: anyio imported for something other than a loop": (
+        "import anyio\npath = anyio.Path('x')\n",
+        "unrecognised",
+    ),
+    # The trade: `asyncio` as an object, not `asyncio.<name>`, is refused
+    # whatever it is handed to, `patch.object` included. The fix is
+    # `mock.patch("asyncio.sleep")`.
+    "TRADE: asyncio patched by object": (
+        "import asyncio\nfrom unittest import mock\nasync def f():\n    pass\n"
+        "with mock.patch.object(asyncio, 'sleep'):\n    asyncio.run(f())\n",
+        "unrecognised",
+    ),
+    # What it cannot read, each a loop that reads as sync and passes with the
+    # sync seam: an object reached without the name `asyncio` at its root, a
+    # `getattr` on one of asyncio's submodules, a loop library not named here.
+    "UNREADABLE: asyncio reached through sys.modules": (
+        "import sys\nsys.modules['asyncio'].run(f())\n",
+        "sync",
+    ),
+    "UNREADABLE: getattr on an asyncio submodule": (
+        "import asyncio\ngetattr(asyncio.runners, 'run')(f())\n",
+        "sync",
+    ),
+    "UNREADABLE: a loop library not named here": (
+        "import curio\ncurio.run(f)\n",
+        "sync",
+    ),
 }
 
 
@@ -592,6 +903,44 @@ LOOP_SHAPES = {
 def test_a_loop_is_read_only_through_the_literal_asyncio_run(shape):
     source, expected = LOOP_SHAPES[shape]
     assert _loop_shape(ast.parse(source))[0] == expected
+
+
+def test_each_unreadable_marker_says_what_to_change():
+    """
+    N3 of #494's review: the failure once told every unrecognised file to
+    "import nothing from asyncio by name", which is the wrong advice for an
+    ``anyio`` import or a class of the caller's own named ``Runner``. Each
+    marker now carries its own edit, and each kind's text is pinned here.
+    """
+    source = (
+        "import asyncio as aio\n"
+        "from asyncio import sleep\n"
+        "import anyio\n"
+        "from trio import run\n"
+        "Runner()\n"
+        "importlib.import_module('m')\n"
+        "getattr(asyncio, 'x')\n"
+        "r = asyncio.runners.run\n"
+    )
+
+    assert _unreadable_loop_markers(ast.parse(source)) == [
+        "line 1: `import asyncio as aio`: import it as `asyncio`, no alias",
+        "line 2: `from asyncio import ...`: spell each name `asyncio.<name>` instead",
+        "line 3: `import anyio`: if anyio runs the loop, run it with `asyncio.run(...)` "
+        "instead; if it does not, use anyio from a module this file imports, because "
+        "this test reads only the entry point's own file",
+        "line 4: `from trio import ...`: if trio runs the loop, run it with `asyncio.run(...)` "
+        "instead; if it does not, use trio from a module this file imports, because "
+        "this test reads only the entry point's own file",
+        "line 5: `Runner`: run the loop as `asyncio.run(...)`; if this `Runner` is a "
+        "name of your own and not asyncio's, rename it",
+        "line 6: `import_module`: a module imported by a name this test cannot read; "
+        "import it with an `import` statement",
+        "line 7: `asyncio` used as an object, not as `asyncio.<name>`: spell the use "
+        "`asyncio.<name>`, or patch it by its string, `mock.patch(\"asyncio.<name>\")`",
+        "line 8: `asyncio.runners.run` other than as the call `asyncio.run(...)`: call "
+        "`asyncio.run(...)` itself",
+    ]
 
 
 SEND_SHAPES = {
@@ -630,6 +979,50 @@ SEND_SHAPES = {
         "    main()\n",
         True,
     ),
+    # G1 of #494's review and its sweep: `send` named by a string other than
+    # the bare word, by a keyword, or by a definition in a class body.
+    "mock.patch with the dotted target": (
+        "from unittest import mock\n"
+        "with mock.patch('httpx.AsyncClient.send', new=wrapped):\n    main()\n",
+        True,
+    ),
+    "mock.patch as a decorator": (
+        "from unittest import mock\n@mock.patch('httpx.Client.send')\ndef main(m):\n    pass\n",
+        True,
+    ),
+    "monkeypatch.setattr with the dotted target": (
+        "import pytest\npytest.MonkeyPatch().setattr('httpx.AsyncClient.send', wrapped)\n",
+        True,
+    ),
+    "patch.multiple with send as a keyword": (
+        "import httpx\nfrom unittest import mock\n"
+        "with mock.patch.multiple(httpx.AsyncClient, send=wrapped):\n    main()\n",
+        True,
+    ),
+    "the name held in a variable before setattr": (
+        "import httpx\nattribute = 'send'\nsetattr(httpx.AsyncClient, attribute, wrapped)\n",
+        True,
+    ),
+    "a send key in a dict of attributes": (
+        "import httpx\nClient = type('Client', (httpx.AsyncClient,), {'send': wrapped})\n",
+        True,
+    ),
+    "a subclass that defines its own send": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n"
+        "    async def send(self, request, **kwargs):\n"
+        "        return await super().send(request, **kwargs)\n",
+        True,
+    ),
+    "a subclass that assigns send in its body": (
+        "import httpx\nclass Timed(httpx.Client):\n    send = wrapped\n",
+        True,
+    ),
+    # The guard on the string rule: a word that merely contains send is not one.
+    "prose that mentions send": (
+        "\"\"\"Times each send.\"\"\"\nimport logging\n"
+        "logging.getLogger(__name__).info('sending %s', 'resend')\n",
+        False,
+    ),
     "an entry point that writes no send": (
         "import httpx\nasync def main():\n    async with httpx.AsyncClient() as c:\n"
         "        await c.get('https://example.invalid')\n",
@@ -646,11 +1039,33 @@ SEND_SHAPES = {
         "import logging\nlogging.getLogger(__name__).info('send')\n",
         True,
     ),
+    "TRADE: a string ending in .send for another reason": (
+        "events = ['request.send']\n",
+        True,
+    ),
+    "TRADE: a keyword named send for another reason": (
+        "notify(send=True)\n",
+        True,
+    ),
+    "TRADE: some other object's send attribute": (
+        "class Relay:\n    def __init__(self, callback):\n        self.send = callback\n",
+        True,
+    ),
+    "TRADE: a class with an unrelated send method": (
+        "class Mailer:\n    def send(self, message):\n        pass\n",
+        True,
+    ),
+    # What it cannot read: a name built at run time, which no string in the
+    # file spells. Every patcher measured spells it whole.
+    "UNREADABLE: the name built from pieces": (
+        "import httpx\nsetattr(httpx.AsyncClient, 'se' + 'nd', wrapped)\n",
+        False,
+    ),
 }
 
 
 @pytest.mark.parametrize("shape", SEND_SHAPES)
-def test_a_write_to_send_is_found_by_any_spelling(shape):
+def test_a_write_to_send_is_found_by_any_spelling_that_names_it(shape):
     source, expected = SEND_SHAPES[shape]
     assert _patches_send(ast.parse(source)) is expected
 
@@ -704,8 +1119,12 @@ def test_an_unreadable_loop_fails_its_entry_point_even_with_the_sync_seam(monkey
         "        main()\n"
     ))
 
-    with pytest.raises(AssertionError, match="may run an event loop in a way this test cannot read"):
+    with pytest.raises(AssertionError, match="may run an event loop in a way this test cannot read") as failure:
         test_every_entry_point_enters_the_seam_of_its_shape("scripts/probe_zz_witness.py")
+    assert (
+        "line 1: `from asyncio import ...`: spell each name `asyncio.<name>` instead"
+        in str(failure.value)
+    )
 
 
 def test_the_issue_witness_that_wraps_send_by_setattr_is_asked_to_choose(monkeypatch):

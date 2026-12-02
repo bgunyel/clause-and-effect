@@ -763,8 +763,11 @@ list, since the seam costs a third of a second where it is unnecessary.
 `ast`, derives the flavour from whether the file calls `asyncio.run`, and
 fails on any that does not enter the right one — and on any that may run a loop
 some other way (an `asyncio` alias, a `from asyncio` import, `anyio`, `trio`,
-`run_until_complete`, `run_forever`, `Runner`), which it cannot classify. A failure to enumerate is a
-named failing test, not a collection error (#453). At run time
+`uvloop`, `run_until_complete`, `run_forever`, `Runner`, `import_module`,
+`__import__`, `asyncio` used as an object, or a `run` rooted at `asyncio` that is
+not the call `asyncio.run(...)`), which it cannot classify. A failure to
+enumerate, an empty listing included, is a named failing test, not a collection
+error (#453). At run time
 `build_structured_llm` warns once per process when the log is enabled and
 `entered()` is false — the seam's own flag, not the installer's.
 `.github/scripts/check_hooks_ci.py` has a `__main__` and is outside that scope:
