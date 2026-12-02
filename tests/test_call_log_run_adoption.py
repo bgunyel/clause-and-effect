@@ -159,7 +159,8 @@ after each widening #494's review asked for. **The trade**: a file that has ``"s
 ``capture_attempts=`` too. That costs one keyword and never a permission.
 **The boundary is the loop rule's**: ``send`` is read wherever the file spells
 it whole, as an attribute in an assignment target, a ``send=`` keyword, a
-``send`` defined in a class body, or a string that is ``"send"`` or a dotted
+``send`` defined anywhere in a class body, its ``if``, ``try`` and ``with``
+blocks included, or a string that is ``"send"`` or a dotted
 name ending in it; a name built at run time (``"se" + "nd"``) is outside, by
 that rule. ``SEND_SHAPES`` pins the trade, and pins the measured evasion as an
 example and not as the boundary.
@@ -523,15 +524,25 @@ def _names_send(value: object) -> bool:
 
 
 def _defines_send(body: list[ast.stmt]) -> bool:
-    """Whether a class body defines ``send``, by ``def`` or by assignment."""
-    return any(
-        isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "send"
-        or any(
+    """
+    Whether a class body defines ``send``, by ``def`` or by assignment,
+    anywhere in it: under an ``if``, ``try`` or ``with`` too, since those run
+    when the class body does (#495's second shape). Not inside a nested
+    definition, whose body is not the class's.
+    """
+    stack = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "send":
+            return True
+        if any(
             isinstance(part, ast.Name) and part.id == "send"
-            for target in _assignment_targets(stmt) for part in ast.walk(target)
-        )
-        for stmt in body
-    )
+            for target in _assignment_targets(node) for part in ast.walk(target)
+        ):
+            return True
+        if not isinstance(node, _DEFINITIONS):
+            stack.extend(ast.iter_child_nodes(node))
+    return False
 
 
 def _send_writes(tree: ast.Module) -> list[str]:
@@ -1294,6 +1305,23 @@ SEND_SHAPES = {
         "    async def send(self, request, **kwargs):\n"
         "        return await super().send(request, **kwargs)\n",
         True,
+    ),
+    # #495's second shape: the class body's own blocks run with it.
+    "a subclass that defines send under an if in its body": (
+        "import httpx\nclass Timed(httpx.AsyncClient):\n    if True:\n"
+        "        async def send(self, request, **kwargs):\n"
+        "            return await super().send(request, **kwargs)\n",
+        True,
+    ),
+    "a subclass that assigns send in a try in its body": (
+        "import httpx\nclass Timed(httpx.Client):\n    try:\n        pass\n"
+        "    except ImportError:\n        send = wrapped\n",
+        True,
+    ),
+    # The guard: a `send` local to one of the class's methods is not the class's.
+    "a send local to a method is not the class's": (
+        "class Mailer:\n    def deliver(self):\n        send = print\n        send('x')\n",
+        False,
     ),
     "a subclass that assigns send in its body": (
         "import httpx\nclass Timed(httpx.Client):\n    send = wrapped\n",
