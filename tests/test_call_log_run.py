@@ -1388,11 +1388,44 @@ def _redactor_cannot_import_either(check_fault):
     return fault
 
 
+class UnprintableError(RuntimeError):
+    """An exception whose message cannot be rendered: ``redact`` raises on it."""
+
+    def __str__(self):
+        raise ValueError("str broke")
+
+
+def _raises_unprintable(monkeypatch):
+    """
+    A check fault the redactor loads for and still cannot redact: ``redact``
+    calls ``str()`` outside its own guard, so the handler's guard must cover the
+    call and not only the import (#492's review round 1, R1-2).
+    """
+    def broken(*args, **kwargs):
+        raise UnprintableError()
+
+    monkeypatch.setattr(seam, "entered", broken)
+
+
+def _raises_attribute_error_naming(monkeypatch):
+    """
+    A check fault that carries ``.name`` and is not an ``ImportError``: since
+    Python 3.10 an ``AttributeError`` does. The handler names ``exc.name`` only
+    for an import, so this one is withheld plain (#492's review round 1, M5).
+    """
+    def broken(*args, **kwargs):
+        raise AttributeError(f"{SECRET_URL} has no attribute", name="not_a_module")
+
+    monkeypatch.setattr(seam, "entered", broken)
+
+
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log. The URL rows are redacted. The settings
-# row is withheld in `redact`'s own words, and the two rows whose redactor
-# cannot load are withheld in `_failed`'s (#451). The `_entry_point` row fails
-# after the main path has lowered the flag, so it does not reach the handler's.
+# with the one warning two builds log, then the handler's own guard: the
+# redactor's call failing, and a `.name` on an exception that is not an import.
+# The URL rows are redacted. The settings row is withheld in `redact`'s own
+# words, and the four rows whose redactor cannot load or cannot be called are
+# withheld in `_failed`'s (#451). The `_entry_point` row fails after the main
+# path has lowered the flag, so it does not reach the handler's.
 SEAM_CHECK_FAULTS = {
     "the seam's import": (
         _cannot_import("src.call_log_run"),
@@ -1433,6 +1466,18 @@ SEAM_CHECK_FAULTS = {
     "the redactor, not an import": (
         _redactor_cannot_import_either(_raises_quoting_the_url(seam, "entered")),
         "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    # The redactor loads and its call raises. The words are `_failed`'s and are
+    # wrong here, since the redactor did load: #493 owns them on both sides.
+    "the redactor's call": (
+        _raises_unprintable,
+        "Could not check for the call log seam (UnprintableError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name that is not an import's": (
+        _redactor_cannot_import_either(_raises_attribute_error_naming),
+        "Could not check for the call log seam (AttributeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
 }

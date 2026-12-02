@@ -64,7 +64,7 @@ _warned_outside_the_seam = False
 # What the seam check's failure line says in place of a message it cannot
 # redact. `src.call_log_run._failed`'s words, restated rather than imported:
 # that module's import is the check's first step, so it can be what failed
-# (#452). `test_the_seam_checks_withheld_wording_is_the_seams` holds the two
+# (#452). `test_the_seam_checks_withheld_wording_matches_faileds` holds the two
 # to one literal.
 WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 WITHHELD_NO_REDACTOR_MODULE = (
