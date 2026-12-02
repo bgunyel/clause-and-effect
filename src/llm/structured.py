@@ -271,7 +271,7 @@ def build_structured_llm(
         # a single entry eroding across repeated builds of *itself*.
         model_args=dict(model_params["model_args"]),
         # This project's OpenRouter attribution rather than LangChain's
-        # defaults; ignored by every other provider. See the module.
+        # defaults; ignored by every other provider. See src.llm.attribution.
         app_url=APP_URL,
         app_title=APP_TITLE,
     )

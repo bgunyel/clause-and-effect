@@ -22,6 +22,7 @@ rather than with itself.
 import ast
 import asyncio
 import json
+import socket
 from pathlib import Path
 
 import httpx
@@ -89,6 +90,15 @@ def wire(monkeypatch):
         seen["async"].append(request)
         return _replayed()
 
+    # Fail closed. Should the library ever send through something other than
+    # httpx's default transports, the patches below would never fire and the
+    # request would go to openrouter.ai; this refuses the connection instead.
+    def refuse(*args, **kwargs):
+        raise AssertionError("a request left the patched transports for the network")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
