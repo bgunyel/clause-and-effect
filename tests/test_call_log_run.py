@@ -1354,3 +1354,136 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
         seam._sweep_sync()
 
     assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1)]
+
+
+# --------------------------------------------------------------------------
+# The runtime net's own failure: redacted, and once per process (#452)
+# --------------------------------------------------------------------------
+
+# A DSN with a password, as a driver's connection error quotes one. No current
+# path is known to put it in the check's exception (#452); the faults below that
+# carry it are stand-ins for the shape, not for a known failure.
+SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
+
+
+def _raises_quoting_the_url(module, name: str):
+    """A check fault: ``module.name`` raises with the URL and its password in the message."""
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise RuntimeError(f"could not connect to {SECRET_URL}; password hunter2 rejected")
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
+
+
+def _redactor_cannot_import_either(first):
+    """
+    A check fault that is not an import, with the redactor's module gone too.
+    ``first`` fails the check before it reaches ``src.db.engine``, so only the
+    handler's own import of the redactor meets the ``None``.
+    """
+    def fault(monkeypatch):
+        first(monkeypatch)
+        monkeypatch.setitem(sys.modules, "src.db.engine", None)
+    return fault
+
+
+# Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
+# with the one warning two builds log. The URL rows are redacted; the rows whose
+# redactor cannot run withhold, in `_failed`'s words (#451).
+SEAM_CHECK_FAULTS = {
+    "the seam's import": (
+        _cannot_import("src.call_log_run"),
+        "Could not check for the call log seam (ModuleNotFoundError: "
+        "import of src.call_log_run halted; None in sys.modules).",
+    ),
+    "entered": (
+        _raises_quoting_the_url(seam, "entered"),
+        "Could not check for the call log seam (RuntimeError: "
+        "could not connect to <DB_URL>; password *** rejected).",
+    ),
+    "the engine's import": (
+        _engine_cannot_import,
+        "Could not check for the call log seam (ModuleNotFoundError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.db.engine).",
+    ),
+    "is_enabled": (
+        _raises_quoting_the_url(engine_module, "is_enabled"),
+        "Could not check for the call log seam (RuntimeError: "
+        "could not connect to <DB_URL>; password *** rejected).",
+    ),
+    "settings": (
+        _settings_unreadable,
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>).",
+    ),
+    "the context's import": (
+        _cannot_import("src.db.capture.context"),
+        "Could not check for the call log seam (ModuleNotFoundError: "
+        "import of src.db.capture.context halted; None in sys.modules).",
+    ),
+    "_entry_point": (
+        _raises_quoting_the_url(context_module, "_entry_point"),
+        "Could not check for the call log seam (RuntimeError: "
+        "could not connect to <DB_URL>; password *** rejected).",
+    ),
+    "the redactor, not an import": (
+        _redactor_cannot_import_either(_raises_quoting_the_url(seam, "entered")),
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+}
+
+
+@pytest.fixture
+def secret_url(monkeypatch):
+    """The log enabled through the gate's own inputs, on a URL with a password."""
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: SECRET_URL)),
+    )
+
+
+@pytest.mark.parametrize("fault", list(SEAM_CHECK_FAULTS))
+def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
+    secret_url, builds, monkeypatch, caplog, fault
+):
+    """
+    The check sits on every model build's path, so its own failure must cost
+    one line per process and no build (#452). The line names the exception's
+    class and carries its message through ``redact``, as every other call-log
+    failure line does; when the redactor cannot load, the message is withheld
+    in ``_failed``'s words, and an ``ImportError`` names its module.
+
+    Two builds and one warning: before #452 the handler never lowered the flag,
+    so a check failing for good warned on every build of a panel run.
+    """
+    inject, warning = SEAM_CHECK_FAULTS[fault]
+    inject(monkeypatch)
+
+    with caplog.at_level(logging.DEBUG, logger="src.llm.structured"):
+        assert builds() == "runnable"
+        assert builds() == "runnable"
+
+    assert structured_records(caplog) == [("WARNING", warning)]
+    assert "hunter2" not in caplog.text
+    assert SECRET_URL not in caplog.text
+
+
+def test_the_seam_checks_withheld_wording_is_the_seams():
+    """
+    The check restates ``_failed``'s withheld strings rather than importing
+    them from the module whose import may be what failed (#452). Literals on
+    both sides: a drift in either turns this red.
+    """
+    from src.llm import structured
+
+    expected = (
+        "<message withheld: the redactor could not be loaded>",
+        "<message withheld: the redactor could not be loaded>; the import named {name}",
+    )
+
+    assert (structured.WITHHELD_NO_REDACTOR, structured.WITHHELD_NO_REDACTOR_MODULE) == expected
+    assert (seam.WITHHELD_NO_REDACTOR, seam.WITHHELD_NO_REDACTOR_MODULE) == expected

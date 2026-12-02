@@ -61,6 +61,16 @@ logger = logging.getLogger(__name__)
 # Lowered once per process by `_warn_outside_the_seam`; see it.
 _warned_outside_the_seam = False
 
+# What the seam check's failure line says in place of a message it cannot
+# redact. `src.call_log_run._failed`'s words, restated rather than imported:
+# that module's import is the check's first step, so it can be what failed
+# (#452). `test_the_seam_checks_withheld_wording_is_the_seams` holds the two
+# to one literal.
+WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
+WITHHELD_NO_REDACTOR_MODULE = (
+    "<message withheld: the redactor could not be loaded>; the import named {name}"
+)
+
 
 def _warn_outside_the_seam() -> None:
     """
@@ -97,6 +107,18 @@ def _warn_outside_the_seam() -> None:
     ``is_enabled()``, so the suite and a fresh clone stay quiet. The entry point
     is named by ``_entry_point()`` and not by the run row, whose construction
     shells out to git. **Never raises**: it is on every model build's path.
+
+    **A check that fails says so once, redacted** (#452). The failure lowers the
+    flag before it logs, as the warning does: a failure that persists — an
+    ``is_enabled()`` that keeps raising — would otherwise log on every build,
+    and a panel run builds hundreds. Its message goes through
+    :func:`~src.db.engine.redact`, as every other call-log failure line's does,
+    because a driver's error can quote ``DB_URL``. The redactor is imported
+    inside a guard, as :func:`src.call_log_run._failed` imports it (#451): the
+    failure being handled can be :mod:`src.db.engine` failing to import, and an
+    unguarded import would raise out of the handler. Then the message is
+    withheld in ``_failed``'s words, naming ``exc.name`` for an ``ImportError``
+    that carries one, and the exception's class is still named.
     """
     global _warned_outside_the_seam
     if _warned_outside_the_seam:
@@ -120,8 +142,18 @@ def _warn_outside_the_seam() -> None:
             _entry_point(),
         )
     except Exception as exc:  # noqa: BLE001 — a diagnostic never fails a build
+        _warned_outside_the_seam = True
+        try:
+            from src.db.engine import redact
+
+            detail = redact(exc)
+        except Exception:  # noqa: BLE001 — a failure path's helper; see above
+            name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+            detail = (
+                WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+            )
         logger.warning(
-            "Could not check for the call log seam (%s: %s).", type(exc).__name__, exc
+            "Could not check for the call log seam (%s: %s).", type(exc).__name__, detail
         )
 
 
