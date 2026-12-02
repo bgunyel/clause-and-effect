@@ -1376,21 +1376,23 @@ def _raises_quoting_the_url(module, name: str):
     return fault
 
 
-def _redactor_cannot_import_either(first):
+def _redactor_cannot_import_either(check_fault):
     """
     A check fault that is not an import, with the redactor's module gone too.
-    ``first`` fails the check before it reaches ``src.db.engine``, so only the
+    ``check_fault`` fails the check before it reaches ``src.db.engine``, so only the
     handler's own import of the redactor meets the ``None``.
     """
     def fault(monkeypatch):
-        first(monkeypatch)
+        check_fault(monkeypatch)
         monkeypatch.setitem(sys.modules, "src.db.engine", None)
     return fault
 
 
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log. The URL rows are redacted; the rows whose
-# redactor cannot run withhold, in `_failed`'s words (#451).
+# with the one warning two builds log. The URL rows are redacted. The settings
+# row is withheld in `redact`'s own words, and the two rows whose redactor
+# cannot load are withheld in `_failed`'s (#451). The `_entry_point` row fails
+# after the main path has lowered the flag, so it does not reach the handler's.
 SEAM_CHECK_FAULTS = {
     "the seam's import": (
         _cannot_import("src.call_log_run"),
@@ -1472,7 +1474,7 @@ def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
     assert SECRET_URL not in caplog.text
 
 
-def test_the_seam_checks_withheld_wording_is_the_seams():
+def test_the_seam_checks_withheld_wording_matches_faileds():
     """
     The check restates ``_failed``'s withheld strings rather than importing
     them from the module whose import may be what failed (#452). Literals on
@@ -1487,3 +1489,31 @@ def test_the_seam_checks_withheld_wording_is_the_seams():
 
     assert (structured.WITHHELD_NO_REDACTOR, structured.WITHHELD_NO_REDACTOR_MODULE) == expected
     assert (seam.WITHHELD_NO_REDACTOR, seam.WITHHELD_NO_REDACTOR_MODULE) == expected
+
+
+def test_a_seam_check_that_failed_once_silences_the_warning_for_good(
+    secret_url, builds, monkeypatch, caplog
+):
+    """
+    The trade #452 took, pinned: one flag serves both lines, so a check that
+    failed only once still lowers it, and a later build outside the seam, with
+    the check working again, says nothing. Before #452 that build warned.
+    """
+    calls = []
+
+    def flaky():
+        calls.append("entered")
+        if len(calls) == 1:
+            raise RuntimeError("a transient defect")
+        return False
+
+    monkeypatch.setattr(seam, "entered", flaky)
+
+    with caplog.at_level(logging.DEBUG, logger="src.llm.structured"):
+        builds()
+        builds()
+
+    assert calls == ["entered"]
+    assert structured_records(caplog) == [
+        ("WARNING", "Could not check for the call log seam (RuntimeError: a transient defect)."),
+    ]

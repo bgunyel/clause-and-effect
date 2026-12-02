@@ -111,7 +111,13 @@ def _warn_outside_the_seam() -> None:
     **A check that fails says so once, redacted** (#452). The failure lowers the
     flag before it logs, as the warning does: a failure that persists — an
     ``is_enabled()`` that keeps raising — would otherwise log on every build,
-    and a panel run builds hundreds. Its message goes through
+    and a panel run builds a model on every stage call of every case. **The
+    trade:** it is one flag, so a failure that was only transient also silences
+    the warning above for the rest of the process, which a later build outside
+    the seam would have logged before #452. A check that failed once is not one
+    to trust on the next build, and the failure line has already said the seam
+    was not checked; ``test_a_seam_check_that_failed_once_silences_the_warning_for_good``
+    pins it. Its message goes through
     :func:`~src.db.engine.redact`, as every other call-log failure line's does,
     because a driver's error can quote ``DB_URL``. The redactor is imported
     inside a guard, as :func:`src.call_log_run._failed` imports it (#451): the
