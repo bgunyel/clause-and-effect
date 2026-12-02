@@ -9,7 +9,8 @@ modules over five runs on 2026-12-01, and no torch — each a fresh
 ``uv run python -c``, ``sys.modules`` and ``time.perf_counter()`` read just
 before ``import ai_common.enums`` and just after). Nor is it the repository's
 only route to ``get_llm``: ``tests/test_openrouter_attribution.py`` lists
-every file that imports or names it. And ``compliance_agent.py`` and some
+every file outside ``tests/`` and ``scripts/probe_*.py`` that imports or
+names it. And ``compliance_agent.py`` and some
 scripts import ``ai_common`` themselves —
 ``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
 every importer. Keeping it alone here

@@ -163,8 +163,10 @@ def test_the_async_client_sends_this_projects_attribution(wire):
 # the rename above. Write the call out, under its own name.
 #
 # **What it cannot read**, by design: a name spelled at run time
-# (``getattr(ai_common, "get_llm")``), an endpoint or a key assembled at run
-# time, and the OpenAI SDK's own ``OPENAI_BASE_URL`` environment variable.
+# (``getattr(ai_common, "get_llm")``), an endpoint or a key not spelled in the
+# file (assembled at run time, or passed in, as with ``httpx.post(url, ...)``
+# whose ``url`` is a parameter), and the OpenAI SDK's own ``OPENAI_BASE_URL``
+# environment variable.
 # ``test_every_other_route_to_openrouter_is_a_known_one`` holds the routes that
 # do not pass through ``get_llm`` to the spellings it can read.
 
