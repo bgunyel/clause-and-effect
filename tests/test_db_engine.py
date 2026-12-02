@@ -193,7 +193,7 @@ def test_safe_target_survives_settings_that_cannot_be_read(monkeypatch):
     assert safe_target() == "<DB_URL unreadable>"
 
 
-def testredact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
+def test_redact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
     """Nothing to strip it against, so nothing of it is let through."""
     monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
     assert engine_module.redact(f"auth failed for {FAKE_URL}") == (

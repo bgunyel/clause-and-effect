@@ -2176,7 +2176,99 @@ def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeyp
     warned = [r for r in caplog.records if r.levelname == "WARNING"]
     assert [r.getMessage() for r in warned] == [
         "Call log gate raised on a request the socket does not capture "
-        "(RuntimeError: settings defect); it passes through uncounted, and "
-        "further ones are logged at debug.",
+        "(RuntimeError; its message is not logged, since a settings error can "
+        "quote a secret); it passes through uncounted, and further ones are "
+        "logged at debug.",
     ]
     assert LEDGER.failed == 0
+
+
+# A value a settings error quotes back. Never a real secret: the point is that
+# it must appear in the fault and in no log record.
+QUOTED_SECRET = "sk-secret-probe-449"
+
+
+@pytest.fixture
+def settings_quoting_a_secret(rows, monkeypatch, tmp_path):
+    """
+    The real settings fault, not a stand-in (#488's review round 2, G4): the
+    repository's own ``Settings`` reading a ``.env`` with an undeclared key,
+    which pydantic-settings refuses with the key's value in its message.
+    """
+    from src.config import Settings
+
+    env = tmp_path / ".env"
+    env.write_text(f"UNDECLARED_PROBE_KEY={QUOTED_SECRET}\n")
+
+    def settings():
+        return Settings(_env_file=env)
+
+    # The fault must really quote the value, or the absence asserted below
+    # would hold for any logging at all.
+    with pytest.raises(Exception, match=QUOTED_SECRET):
+        settings()
+    monkeypatch.setattr(engine_module, "get_settings", settings)
+
+
+@pytest.mark.parametrize("client", ["async", "sync"])
+@pytest.mark.parametrize("url", [GROQ, COMPLETIONS], ids=["unmatched", "matched"])
+def test_a_secret_a_settings_fault_quotes_reaches_no_log_record(
+    settings_quoting_a_secret, monkeypatch, caplog, client, url,
+):
+    """
+    #488's review round 2, G4: the unmatched gate's warning logged the
+    exception's text, so an undeclared ``.env`` key's value reached a WARNING.
+    Two requests each, so the once-per-process warning and the debug lines
+    after it are both read, at every level.
+    """
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    transport = Transport(ok if url == COMPLETIONS else lambda r: httpx.Response(200, content=b"{}"))
+
+    with caplog.at_level("DEBUG"):
+        for _ in range(2):
+            if client == "async":
+                asyncio.run(post_async(transport, url=url))
+            else:
+                post_sync(transport, url=url)
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"]
+    assert QUOTED_SECRET not in caplog.text
+    assert not [r for r in caplog.records if QUOTED_SECRET in r.getMessage()]
+
+
+# The counting failure's own message. Raised through a name, never written in
+# the `raise` line: `format_tb` prints source lines, and the frames are logged.
+LEDGER_FAULT_MESSAGE = "ledger-fault-probe-449"
+
+
+def test_a_count_that_fails_logs_types_and_frames_and_no_message(
+    settings_quoting_a_secret, monkeypatch, caplog,
+):
+    """
+    #488's review round 2, sweep of C6: the counting fallback was a
+    ``logger.exception``, and it runs inside the gate's handler, so the
+    traceback carried the settings error as chained context, quoted value
+    included. It logs both exceptions' types and the failing frames now.
+    """
+    from src.db.repos import ledger as ledger_module
+
+    def a_broken_count(self, exc, **kwargs):
+        raise OSError(LEDGER_FAULT_MESSAGE)
+
+    monkeypatch.setattr(ledger_module.WriteLedger, "record_failed", a_broken_count)
+
+    with caplog.at_level("DEBUG"):
+        response = post_sync(Transport(ok))
+
+    assert response.status_code == 200
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    first, _, frames = errors[0].partition("\n")
+    assert first == (
+        "Call log: an attempt was lost (ValidationError) and could not be counted "
+        "(OSError), at:"
+    )
+    assert "in a_broken_count" in frames
+    assert QUOTED_SECRET not in caplog.text
+    assert LEDGER_FAULT_MESSAGE not in caplog.text
+    assert not [r for r in caplog.records if r.exc_info]

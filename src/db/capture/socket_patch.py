@@ -186,6 +186,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -496,6 +497,13 @@ def _say_unmatched_gate_failed(exc: Exception) -> None:
     backstop that must not depend on its installer having asked the gate
     first. Once per process, since every unmatched request — Qdrant's — would
     otherwise repeat it.
+
+    **The exception's type is logged, never its message** (#488's review
+    round 2, G4). The gate reads nothing but settings, and a settings error
+    quotes what it refused: pydantic-settings rejects an undeclared ``.env``
+    key with ``input_value='<its value>'`` in the message, so the message can
+    carry a secret. :func:`~src.db.engine.redact` would not help: it strips
+    only the DSN, and on this path it cannot read the DSN either.
     """
     global _unmatched_gate_warned
     if _unmatched_gate_warned:
@@ -503,9 +511,10 @@ def _say_unmatched_gate_failed(exc: Exception) -> None:
         return
     _unmatched_gate_warned = True
     logger.warning(
-        "Call log gate raised on a request the socket does not capture (%s: %s); "
-        "it passes through uncounted, and further ones are logged at debug.",
-        type(exc).__name__, exc,
+        "Call log gate raised on a request the socket does not capture (%s; its "
+        "message is not logged, since a settings error can quote a secret); it "
+        "passes through uncounted, and further ones are logged at debug.",
+        type(exc).__name__,
     )
 
 
@@ -649,17 +658,25 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     counting fails, the loss is still logged — never silent, and never raised.
     The target and the redaction read settings, which is what a raising gate
     could not read; both return a placeholder rather than raise (#449), so
-    a ``gate`` failure is counted and not only logged.
+    a ``gate`` failure is counted and not only logged. **The fallback logs
+    exception types and the failing frames, never a message**: it runs
+    inside the handler of ``exc``, whose text can quote a secret, and
+    ``logger.exception`` printed it as the chained context.
     """
     try:
         from src.db import engine as engine_module
         from src.db.repos.ledger import LEDGER
 
         LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "Call log: an attempt was lost (%s) and could not be counted.",
-            type(exc).__name__,
+    except Exception as counting:  # noqa: BLE001
+        # Types and frames, never a message (#488's review round 2, C6). A
+        # `logger.exception` printed this exception's message, and the one it
+        # was raised while handling — measured: a settings fault's quoted
+        # `.env` value reached an ERROR through the chain.
+        logger.error(
+            "Call log: an attempt was lost (%s) and could not be counted (%s), at:\n%s",
+            type(exc).__name__, type(counting).__name__,
+            "".join(traceback.format_tb(counting.__traceback__)).rstrip(),
         )
 
 
