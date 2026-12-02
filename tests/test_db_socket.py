@@ -1951,3 +1951,40 @@ def test_a_request_a_closed_client_refuses_is_no_attempt(rows, client):
     assert rows == []
     assert transport.seen == []
     assert (RUN.seam_matched, RUN.seam_unmatched) == (0, 0)
+
+
+def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
+    """
+    Round 5's item 2: ``install()`` read the mark off the outermost function
+    only, so a wrapper laid over ours — one that names what it wraps through
+    ``__wrapped__`` without copying our attributes — made a second install
+    wrap again, and every request wrote two rows. The install now follows the
+    ``__wrapped__`` chain.
+    """
+    import functools
+
+    def foreign_sync(original):
+        @functools.wraps(original, updated=())
+        def send(self, request, **kwargs):
+            return original(self, request, **kwargs)
+        return send
+
+    def foreign_async(original):
+        @functools.wraps(original, updated=())
+        async def send(self, request, **kwargs):
+            return await original(self, request, **kwargs)
+        return send
+
+    # Both restored by `rows`' monkeypatch.
+    httpx.Client.send = foreign_sync(httpx.Client.send)
+    httpx.AsyncClient.send = foreign_async(httpx.AsyncClient.send)
+    assert not hasattr(httpx.Client.send, socket_patch._MARK)
+    assert not hasattr(httpx.AsyncClient.send, socket_patch._MARK)
+    assert socket_patch.installed() is True
+
+    socket_patch.install()
+    post_sync(Transport(ok))
+    asyncio.run(post_async(Transport(ok)))
+
+    assert len(rows) == 2
+    assert RUN.seam_matched == 2

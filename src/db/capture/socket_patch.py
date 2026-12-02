@@ -703,9 +703,30 @@ def _wrap_sync(original):
     return send
 
 
+def _carries_mark(send) -> bool:
+    """
+    Whether this patch is anywhere in ``send``'s ``__wrapped__`` chain.
+
+    Not only on the outermost function (#449): a wrapper laid over ours that
+    names what it wraps through ``__wrapped__`` but does not copy our
+    attributes would otherwise read as unwrapped, and a second install would
+    wrap again — two rows per request, ``SUM(cost)`` doubled.
+    ``functools.wraps`` copies both, so it was never the case; one that sets
+    neither cannot be seen through, and is not. The walk is bounded, because
+    a ``__wrapped__`` cycle is a foreign defect this must not hang on.
+    """
+    for _ in range(64):
+        if hasattr(send, _MARK):
+            return True
+        send = getattr(send, "__wrapped__", None)
+        if send is None:
+            return False
+    return False
+
+
 def installed() -> bool:
     """Whether both ``send`` methods currently carry this patch."""
-    return hasattr(httpx.AsyncClient.send, _MARK) and hasattr(httpx.Client.send, _MARK)
+    return _carries_mark(httpx.AsyncClient.send) and _carries_mark(httpx.Client.send)
 
 
 def install() -> None:
@@ -714,7 +735,9 @@ def install() -> None:
 
     The guard is the mark on the method itself rather than a module flag, so it
     holds even against a second copy of this module: a method already wrapped is
-    left alone, and two installs leave one wrapping.
+    left alone, and two installs leave one wrapping. The mark is looked for down
+    the ``__wrapped__`` chain, not only on the outermost function
+    (:func:`_carries_mark`).
 
     **There is no uninstall, and that is deliberate.** The patch's lifetime is
     the process's, as the run's is: an uninstall mid-process would let every
@@ -723,7 +746,7 @@ def install() -> None:
     the original methods itself (``monkeypatch``); production code has no
     reason to.
     """
-    if not hasattr(httpx.AsyncClient.send, _MARK):
+    if not _carries_mark(httpx.AsyncClient.send):
         httpx.AsyncClient.send = _wrap_async(httpx.AsyncClient.send)  # type: ignore[method-assign]
-    if not hasattr(httpx.Client.send, _MARK):
+    if not _carries_mark(httpx.Client.send):
         httpx.Client.send = _wrap_sync(httpx.Client.send)  # type: ignore[method-assign]
