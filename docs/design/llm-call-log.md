@@ -2081,8 +2081,10 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   the rule. So is a cause's reach that is not a non-empty set of
   `(channel, provider)` pairs, each name canonicalised as the cell's is,
   because a reach that missed its cell on spelling would leave a pass standing
-  that the cause should lapse. Behind the equality refusal, the read refuses a
-  k\* below 1 in either regime before it touches a row, as a second check.
+  that the cause should lapse. Behind the equality refusal, the shaping
+  refuses a k\* below 1 in either regime before it builds a row, as a second
+  check. Through the repository that is after the query, so it would come
+  back as a failed read and not as a `ValueError`.
 - **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
   when the binomial CDF at t is below the level, so rule-in, the share and
   k\* compare `Fraction`s. The pre-registration records 782 false exceptions

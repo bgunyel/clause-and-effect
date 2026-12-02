@@ -147,7 +147,11 @@ def k_star(n: int, tolerance: object, at: Fraction) -> int:
     (:func:`binding_n`). The early stop then never fires.
     :func:`validate_declaration` refuses both, the first as an n off the
     binding rule and the second as its equality case, and
-    :func:`shape_pin_read` refuses a k\\* below 1 before it reads a row (#442).
+    :func:`shape_pin_read` refuses a k\\* below 1 before it builds a row
+    (#442). Through ``SyncCallLog.pin_read`` and ``AsyncCallLog.pin_read`` the
+    shaping runs after the query, so there that refusal would come back as a
+    failed read, ``None``, and not as a ``ValueError``. Only the equality
+    refusal is reached before the query.
     """
     k = 0
     while bound_below(k, n + k, tolerance, at):
@@ -1105,7 +1109,10 @@ def shape_pin_read(
     has no answer. ``ancestry(a, b)`` says whether commit ``a`` is ``b`` or an
     ancestor of it, and is called only when the declaration names a cause.
 
-    In order, each step citing the pre-registration rather than restating it:
+    First, on the declaration's own numerals and before a row is built, a k\\*
+    below 1 is refused in either regime: zero failures at n would not clear
+    rule-in (#442). Then, in order, each step citing the pre-registration
+    rather than restating it:
 
     1. **Scope.** Rows on the cell's channel are the family (R-e). Under a
        re-test only rows descending from its cause count (R-i); the rest are
@@ -1141,6 +1148,8 @@ def shape_pin_read(
         # non-served attempt with nothing saying so. Refused in both regimes,
         # on the declaration's own numerals, before a row is built or
         # ``ancestry`` is called on one (#479 round 1, N3; round 2, W3, N7).
+        # Through the repository the query has already run by now, so this
+        # comes back as a failed read (#479 round 3, N10).
         raise ValueError(
             f"k* is {kstar} at n {d.n}: zero failures at n do not clear rule-in, "
             "so no read can rule in, and a forced run's early stop could never fire"

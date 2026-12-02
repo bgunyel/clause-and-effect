@@ -1648,14 +1648,13 @@ def test_the_pin_reads_regime_parameter_has_no_default(flavour):
 @pytest.mark.parametrize(
     "fields, message",
     [
-        ({"regime": "both"}, "regime must be"),
         ({"run_ids": []}, "non-empty"),
         ({"declaration": declaration(n=N + 1)}, "binding rule"),
         # The equality refusal is the repository's, before it reads a row,
         # and not a query followed by a refused shaping (#479 round 2, N9).
         ({"declaration": declaration(**EQUALITIES[0].values[0])}, "binding rule's equality case"),
     ],
-    ids=["regime not a member", "no run ids", "n off the binding rule", "n at the binding rule's equality"],
+    ids=["no run ids", "n off the binding rule", "n at the binding rule's equality"],
 )
 def test_a_malformed_pin_read_raises_before_any_query(flavour, enabled, regime, fields, message):
     """Each in both regimes (#479 round 2, W3's class swept): validation is regime-blind."""
@@ -1663,6 +1662,16 @@ def test_a_malformed_pin_read_raises_before_any_query(flavour, enabled, regime, 
 
     with pytest.raises(ValueError, match=message):
         resolve(flavour().pin_read(**kwargs))
+    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
+
+
+def test_a_pin_read_whose_regime_is_not_a_member_raises_before_any_query(flavour, enabled):
+    """
+    Out of the regime-parametrised table, because it replaces the regime: in
+    there its forced and organic ids ran one case twice (#479 round 3, N12).
+    """
+    with pytest.raises(ValueError, match="regime must be"):
+        resolve(flavour().pin_read(declaration=declaration(), regime="both", run_ids=[RUN]))
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
@@ -1679,6 +1688,24 @@ def test_the_pin_read_runs_its_attempts_then_its_bypass_and_shapes_both(flavour,
     assert "JOIN llm_call" in sql(connection.executed[0])
     assert "llm_attempt.call_id IS NULL" in sql(connection.executed[1])
     assert connection.options == [{"isolation_level": "REPEATABLE READ"}]
+
+
+@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
+def test_a_k_star_below_one_through_the_repository_is_a_failed_read(flavour, enabled, monkeypatch, regime):
+    """
+    The k* refusal is the shaping's, and the repository shapes after its
+    query, so there it is a failed read and not a ``ValueError``: the prose at
+    :func:`k_star` and in the design doc says so (#479 round 3, N10). Reached
+    only by handing the shaping k* = 0, as in the shaping's own test.
+    """
+    connection = answering(monkeypatch, flavour, [cell(), []])
+    monkeypatch.setattr(pr, "k_star", lambda n, tolerance, at: 0)
+
+    result = resolve(flavour().pin_read(declaration=declaration(), regime=regime, run_ids=[RUN], ancestry=ancestry))
+
+    assert result is None
+    assert len(connection.executed) == 2
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
 
 
 def test_a_git_that_cannot_answer_fails_the_read_and_not_the_caller(flavour, enabled, monkeypatch):
@@ -2045,7 +2072,6 @@ def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled, regime)
     with pytest.raises(ValueError, match="tuples"):
         resolve(flavour().pin_read(declaration=bad, regime=regime, run_ids=[RUN], ancestry=ancestry))
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
-
 
 
 # --------------------------------------------------------------------------
