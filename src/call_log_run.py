@@ -28,7 +28,7 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   storage layer's imports, the resets, ``is_enabled()`` and the settings it reads — is
   guarded the way every exit step is: on a failure the seam warns once, naming
   the step, yields ``False`` with nothing warmed up or installed, and does
-  nothing at exit. No disabled line: a log that could not be opened was not
+  nothing at exit. No disabled line: a log that could not be set up was not
   switched off. Before #451 the failure propagated before ``main()`` ran, so an
   entry point that never calls a model — ``generate_chunks``, ``golden_qa`` —
   failed on a storage layer it does not use. **The trade, for an entry point
@@ -36,10 +36,12 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   removed. ``llm_call`` and ``llm_call_sync`` import the same storage layer and
   ask the same gate, unguarded, so the body's first model call raises what
   entering used to — after the body has done whatever work comes before it,
-  where before #451 nothing had run. Guarding the wrappers is #491's. An entry
-  point that would rather not work unlogged acts on the ``False``, before its
-  work; ``test_a_body_that_calls_a_model_still_raises_at_the_call`` pins the
-  raise, and #491 flips it. The warm-up is not guarded here, because it cannot
+  where before #451 nothing had run. Guarding the wrappers is #491's, and
+  the yielded ``False`` is no way round it until then: it is also what every
+  clone with no ``DB_URL`` gets, and the seam exposes nothing that tells the
+  two apart, so an entry point that refused on it would refuse every unlogged
+  run, not only a broken one (#451's review round 2). ``test_a_body_that_calls_a_model_still_raises_at_the_call``
+  pins the raise, and #491 flips it. The warm-up is not guarded here, because it cannot
   raise once the run is set up: the one step outside its own ``try`` that can
   is ``is_enabled()``, which has just answered, on settings that are
   ``lru_cache``'d; the rest are a clock, arithmetic and a log line whose
@@ -83,8 +85,10 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   and warning once. The one exception is a reset that raised, and the resets
   are in-memory counters: then the gate was never asked, and on an enabled log
   the body's model calls, and a patch an earlier lifecycle left on, write rows
-  that no exit finishes or reports. Accepted rather than acted on, because
-  acting on a partial set-up would mean an exit that guesses which steps ran.
+  that no exit finishes or reports, through an engine they build and no exit
+  disposes, so its pool is held until the process ends. Accepted rather than
+  acted on, because acting on a partial set-up would mean an exit that guesses
+  which steps ran.
 
 **``finish_run`` is the normal path's and never the ``finally``'s.** A run with
 no ``finished_at`` is a run that did not finish (``statements.finish_run``), and

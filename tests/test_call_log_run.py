@@ -30,6 +30,7 @@ import pytest
 
 from src import call_log_run as seam
 from src import logging_setup
+import src.db as db_package
 from src.db import engine as engine_module
 from src.db.capture import context as context_module
 from src.db.capture import socket_patch
@@ -38,6 +39,7 @@ from src.db.capture.context import (
 )
 from src.db.models import LlmRun
 from src.db.repos import LEDGER, call_log, reset_ledger
+from src.db.repos import ledger as ledger_module
 from src.llm.call import llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("66666666-6666-4666-8666-666666666666")
@@ -1025,19 +1027,58 @@ def _settings_unreadable(monkeypatch):
     monkeypatch.setattr(engine_module, "get_settings", unreadable)
 
 
-# Every step of `_set_up_run` that can fail, earliest first, with the warning
-# each one logs. The first is the first statement inside the `try`, so a gate
-# lowered anywhere but before it is driven by this table (review round 1, G2).
+def _raises(module, name: str):
+    """A set-up fault that is not an import: ``module.name`` raises when called."""
+    def fault(monkeypatch):
+        def broken():
+            raise RuntimeError(f"{name} defect")
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
+
+
+def _engine_cannot_import(monkeypatch):
+    """
+    A set-up fault: ``src.db.engine`` cannot import, which is what a broken
+    SQLAlchemy does to it. ``from src.db import engine`` reads the package's
+    attribute before ``sys.modules``, so both are taken away.
+    """
+    monkeypatch.delattr(db_package, "engine")
+    monkeypatch.setitem(sys.modules, "src.db.engine", None)
+
+
+# Every step of `_set_up_run` that can fail, in the order it runs, with the
+# warning each one logs (review round 2, N9). The first is the first statement
+# inside the `try`, so a gate lowered anywhere but before it is driven by this
+# table (review round 1, G2); each later one is a step the guard must cover.
 SET_UP_FAULTS = {
     "context": (
         _cannot_import("src.db.capture.context"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "import of src.db.capture.context halted; None in sys.modules).",
     ),
+    "reset_run": (
+        _raises(context_module, "reset_run"),
+        "Call log: setting up the run failed (RuntimeError: reset_run defect).",
+    ),
+    "reset_forgotten": (
+        _raises(context_module, "reset_forgotten"),
+        "Call log: setting up the run failed (RuntimeError: reset_forgotten defect).",
+    ),
     "ledger": (
         _cannot_import("src.db.repos.ledger"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "import of src.db.repos.ledger halted; None in sys.modules).",
+    ),
+    "reset_ledger": (
+        _raises(ledger_module, "reset_ledger"),
+        "Call log: setting up the run failed (RuntimeError: reset_ledger defect).",
+    ),
+    "engine": (
+        _engine_cannot_import,
+        "Call log: setting up the run failed (ModuleNotFoundError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the module was src.db.engine).",
     ),
     "gate": (
         _settings_unreadable,
@@ -1061,8 +1102,8 @@ def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_ru
     sweep, report or dispose on the first one's state, whichever step fails:
     the gate is lowered before the first of them (review round 1, G2, whose
     mutant moved the lowering inside the ``try`` and stayed green while only
-    the gate was driven). And no disabled line — a log that could not be
-    opened is not one that was switched off.
+    the gate was driven). And no disabled line — a log that could not be set
+    up is not one that was switched off.
     """
     inject, warning = SET_UP_FAULTS[fault]
     run_seam(flavour)
@@ -1118,14 +1159,6 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
     assert not seam.entered()
 
 
-def _reset_run_raises(monkeypatch):
-    """A set-up fault that is not an import: the run's reset raises."""
-    def broken():
-        raise RuntimeError("reset defect")
-
-    monkeypatch.setattr(context_module, "reset_run", broken)
-
-
 # What the guard's warning says when the redactor cannot load: the module, when
 # the failure is an import and so has one to name, and nothing more otherwise.
 WITHHELD_FAULTS = {
@@ -1136,7 +1169,7 @@ WITHHELD_FAULTS = {
         "the module was src.db.repos.ledger).",
     ),
     "not an import": (
-        _reset_run_raises,
+        _raises(context_module, "reset_run"),
         "Call log: setting up the run failed (RuntimeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
