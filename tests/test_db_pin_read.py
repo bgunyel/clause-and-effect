@@ -1644,16 +1644,22 @@ def test_the_pin_reads_regime_parameter_has_no_default(flavour):
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
 
 
+@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
 @pytest.mark.parametrize(
     "fields, message",
     [
         ({"regime": "both"}, "regime must be"),
         ({"run_ids": []}, "non-empty"),
         ({"declaration": declaration(n=N + 1)}, "binding rule"),
+        # The equality refusal is the repository's, before it reads a row,
+        # and not a query followed by a refused shaping (#479 round 2, N9).
+        ({"declaration": declaration(**EQUALITIES[0].values[0])}, "binding rule's equality case"),
     ],
+    ids=["regime not a member", "no run ids", "n off the binding rule", "n at the binding rule's equality"],
 )
-def test_a_malformed_pin_read_raises_before_any_query(flavour, enabled, fields, message):
-    kwargs = {"declaration": declaration(), "regime": pr.Regime.FORCED, "run_ids": [RUN], **fields}
+def test_a_malformed_pin_read_raises_before_any_query(flavour, enabled, regime, fields, message):
+    """Each in both regimes (#479 round 2, W3's class swept): validation is regime-blind."""
+    kwargs = {"declaration": declaration(), "regime": regime, "run_ids": [RUN], **fields}
 
     with pytest.raises(ValueError, match=message):
         resolve(flavour().pin_read(**kwargs))
@@ -2032,25 +2038,14 @@ def test_a_malformed_reach_is_refused(reaches, message):
         pr.validate_declaration(declaration(causes=(pr.Cause(sha=CAUSE, reaches=reaches),)))
 
 
-def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled):
+@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
+def test_a_malformed_reach_is_refused_before_any_query(flavour, enabled, regime):
     bad = declaration(causes=(pr.Cause(sha=CAUSE, reaches=frozenset({VENICE})),))
 
     with pytest.raises(ValueError, match="tuples"):
-        resolve(flavour().pin_read(declaration=bad, regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ancestry))
+        resolve(flavour().pin_read(declaration=bad, regime=regime, run_ids=[RUN], ancestry=ancestry))
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
-
-@pytest.mark.parametrize("regime", [pr.Regime.FORCED, pr.Regime.ORGANIC], ids=["forced", "organic"])
-def test_a_declaration_at_the_binding_rules_equality_is_refused_before_any_query(flavour, enabled, regime):
-    """
-    The equality refusal is the repository's, before it reads a row, and not
-    a query followed by a refused shaping (#479 round 2, N9).
-    """
-    at_equality = declaration(**EQUALITIES[0].values[0])
-
-    with pytest.raises(ValueError, match="binding rule's equality case"):
-        resolve(flavour().pin_read(declaration=at_equality, regime=regime, run_ids=[RUN], ancestry=ancestry))
-    assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
 # --------------------------------------------------------------------------
