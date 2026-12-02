@@ -19,6 +19,8 @@ handed to ``finish_run``.
 """
 import asyncio
 import logging
+import sys
+import traceback
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -36,6 +38,7 @@ from src.db.capture.context import (
 )
 from src.db.models import LlmRun
 from src.db.repos import LEDGER, call_log, reset_ledger
+from src.llm.call import llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("66666666-6666-4666-8666-666666666666")
 WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -1002,27 +1005,69 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
     ]
 
 
+def _cannot_import(module: str):
+    """A set-up fault: ``None`` in ``sys.modules`` makes ``module``'s import raise, as a broken module would."""
+    def fault(monkeypatch):
+        monkeypatch.setitem(sys.modules, module, None)
+    return fault
+
+
+def _settings_unreadable(monkeypatch):
+    """
+    A set-up fault: the gate raises the way it really can, from ``get_settings``
+    (#451's review round 1, N1; ``test_db_socket``'s ``_raise_from_the_settings``
+    says why). Replacing ``is_enabled`` instead left the redactor reading
+    settings, and pinned a message no real run can log.
+    """
+    def unreadable():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+
+
+# Every step of `_set_up_run` that can fail, earliest first, with the warning
+# each one logs. The first is the first statement inside the `try`, so a gate
+# lowered anywhere but before it is driven by this table (review round 1, G2).
+SET_UP_FAULTS = {
+    "context": (
+        _cannot_import("src.db.capture.context"),
+        "Call log: setting up the run failed (ModuleNotFoundError: "
+        "import of src.db.capture.context halted; None in sys.modules).",
+    ),
+    "ledger": (
+        _cannot_import("src.db.repos.ledger"),
+        "Call log: setting up the run failed (ModuleNotFoundError: "
+        "import of src.db.repos.ledger halted; None in sys.modules).",
+    ),
+    "gate": (
+        _settings_unreadable,
+        "Call log: setting up the run failed (RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>).",
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", list(SET_UP_FAULTS))
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_run(
-    enabled, events, monkeypatch, caplog, flavour
+    enabled, events, monkeypatch, caplog, flavour, fault
 ):
     """
-    A gate that raises is a call-log failure, and the call log never raises
+    A set-up that raises is a call-log failure, and the call log never raises
     into a run (#451): the body runs, the verdict is ``False``, and one warning
     names the step. Before #451 this test pinned the raise.
 
     After an enabled lifecycle, the second one must not warm up, finish,
-    sweep, report or dispose on the first one's state: the gate is lowered
-    before it is asked. And no disabled line — a log that could not be opened
-    is not one that was switched off.
+    sweep, report or dispose on the first one's state, whichever step fails:
+    the gate is lowered before the first of them (review round 1, G2, whose
+    mutant moved the lowering inside the ``try`` and stayed green while only
+    the gate was driven). And no disabled line — a log that could not be
+    opened is not one that was switched off.
     """
+    inject, warning = SET_UP_FAULTS[fault]
     run_seam(flavour)
     events.clear()
-
-    def broken_gate():
-        raise RuntimeError("settings defect")
-
-    monkeypatch.setattr(engine_module, "is_enabled", broken_gate)
+    inject(monkeypatch)
 
     def body():
         events.append("body")
@@ -1034,7 +1079,7 @@ def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_ru
     assert verdict is False
     assert events == ["setup_logging", "body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
-        ("WARNING", "Call log: setting up the run failed (RuntimeError: settings defect)."),
+        ("WARNING", warning),
     ]
     assert not seam.entered()
 
@@ -1051,8 +1096,6 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
     that the absence of ``warm_up`` from the events is evidence and not the
     disabled log's own short cut.
     """
-    import sys
-
     monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
 
     def body():
@@ -1075,24 +1118,50 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
     assert not seam.entered()
 
 
+def _reset_run_raises(monkeypatch):
+    """A set-up fault that is not an import: the run's reset raises."""
+    def broken():
+        raise RuntimeError("reset defect")
+
+    monkeypatch.setattr(context_module, "reset_run", broken)
+
+
+# What the guard's warning says when the redactor cannot load: the module, when
+# the failure is an import and so has one to name, and nothing more otherwise.
+WITHHELD_FAULTS = {
+    "an import": (
+        _cannot_import("src.db.repos.ledger"),
+        "Call log: setting up the run failed (ModuleNotFoundError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the module was src.db.repos.ledger).",
+    ),
+    "not an import": (
+        _reset_run_raises,
+        "Call log: setting up the run failed (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", list(WITHHELD_FAULTS))
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
-    enabled, events, monkeypatch, caplog, flavour
+    enabled, events, monkeypatch, caplog, flavour, fault
 ):
     """
     The guard's own warning redacts through ``src.db.engine``, so a storage
     layer that cannot import can take the redactor down with it (#451). The
     warning still names the step and the exception's class, and withholds the
     message, which may quote ``DB_URL`` and cannot be redacted (#449's reason).
+    An ``ImportError`` names its module as well, which cannot quote the URL and
+    is the one thing #451's own case needs said (review round 1, N4).
     """
-    import sys
-
-    # Two modules, because each breaks one thing. The ledger fails the set-up.
+    inject, warning = WITHHELD_FAULTS[fault]
+    inject(monkeypatch)
     # ``src.db.engine`` fails only the redactor's import: the set-up's own
     # ``from src.db import engine`` is answered from the package's attribute
-    # and never consults ``sys.modules`` — which is also why the ledger is
+    # and never consults ``sys.modules`` — which is also why a second fault is
     # needed, since this one alone fails nothing.
-    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
     monkeypatch.setitem(sys.modules, "src.db.engine", None)
 
     def body():
@@ -1104,34 +1173,116 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     assert verdict is False
     assert events == ["setup_logging", "body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
-        (
-            "WARNING",
-            "Call log: setting up the run failed (ModuleNotFoundError: "
-            "<message withheld: the redactor could not be loaded>).",
-        ),
+        ("WARNING", warning),
     ]
     assert not seam.entered()
 
 
+# What the body reads after the set-up failed at each step: RUN's row and
+# match count, both forgotten-context registers' totals, the ledger's attempts.
+# A ledger that cannot import cannot be reset, and nothing writes through it.
+FRESH_AFTER = {
+    "ledger": (False, 0, 0, 0, 1),
+    "gate": (False, 0, 0, 0, 0),
+}
+
+
+@pytest.mark.parametrize("fault", list(FRESH_AFTER))
 @pytest.mark.parametrize("flavour", ["async", "sync"])
-def test_a_ledger_that_cannot_import_still_leaves_the_run_fresh(
-    enabled, events, monkeypatch, flavour
+def test_a_set_up_that_fails_still_leaves_every_register_it_reached_fresh(
+    enabled, events, monkeypatch, flavour, fault
 ):
     """
+    Each register is counted into after a later set-up step fails, so each must
+    be reset before that step is tried (#451's self-review; review round 1, G2).
     An earlier lifecycle can leave the socket patch on, and the patch writes
-    under ``RUN``; so a set-up that fails at the ledger must already have reset
-    the run, or the body's attempts land under the last lifecycle's run row
-    (#451's review). The body reads ``RUN`` as the patch would.
+    under ``RUN`` and counts a raising gate into the ledger; ``stage_call``
+    counts into the forgotten registers whether or not a row is written. A
+    stale ``RUN`` puts the body's attempts under the last lifecycle's run row; a
+    stale ledger or register swallows the first-of-its-kind warning. The body
+    reads them as those writers would.
     """
-    import sys
+    def first_body():
+        a_run_that_wrote(matched=1, unmatched=0, written=1)
+        UNATTRIBUTED.observe("A", forgotten=True)
+        UNDECLARED_DEADLINES.observe("A", forgotten=True)
 
-    run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
-    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
+    run_seam(flavour, first_body)
+    SET_UP_FAULTS[fault][0](monkeypatch)
 
     seen = []
-    run_seam(flavour, lambda: seen.append((RUN.written, RUN.seam_matched)))
+    run_seam(flavour, lambda: seen.append((
+        RUN.written, RUN.seam_matched,
+        UNATTRIBUTED.total(), UNDECLARED_DEADLINES.total(),
+        LEDGER.attempted,
+    )))
 
-    assert seen == [(False, 0)]
+    assert seen == [FRESH_AFTER[fault]]
+
+
+class _ModelThatAnswersNothing:
+    """A runnable that records being invoked. The trade is that it never is."""
+
+    def __init__(self, events):
+        self._events = events
+
+    def invoke(self, prompt):
+        self._events.append("model")
+
+    async def ainvoke(self, prompt):
+        self._events.append("model")
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_body_that_calls_a_model_still_raises_at_the_call(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    The trade #451 makes, pinned (review round 1, G1): for an entry point that
+    calls a model, the storage layer's failure is moved, not removed. The seam
+    warns and runs the body, the body does its work, and its first model call
+    raises what entering used to, from the wrapper's own unguarded import,
+    before the model is invoked. Before #451 nothing had run. #491 owns the
+    wrappers, and flips this test.
+
+    ``src.db.capture.context`` is the module broken because the set-up and both
+    wrappers import it by name, so it fails both whatever this process has
+    already imported.
+    """
+    monkeypatch.setitem(sys.modules, "src.db.capture.context", None)
+    model = _ModelThatAnswersNothing(events)
+
+    def sync_main():
+        with seam.call_log_run_sync() as verdict:
+            events.append(("work", verdict))
+            llm_call_sync(model, "the prompt", model_params={"model": "m"})
+
+    async def async_main():
+        async with seam.call_log_run() as verdict:
+            events.append(("work", verdict))
+            await llm_call(model, "the prompt", model_params={"model": "m"})
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        with pytest.raises(ModuleNotFoundError) as raised:
+            if flavour == "sync":
+                sync_main()
+            else:
+                asyncio.run(async_main())
+
+    assert str(raised.value) == "import of src.db.capture.context halted; None in sys.modules"
+    assert any(
+        frame.filename.endswith("src/llm/call.py")
+        for frame in traceback.extract_tb(raised.value.__traceback__)
+    )
+    assert events == ["setup_logging", ("work", False)]
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        (
+            "WARNING",
+            "Call log: setting up the run failed (ModuleNotFoundError: "
+            "import of src.db.capture.context halted; None in sys.modules).",
+        ),
+    ]
+    assert not seam.entered()
 
 
 # --------------------------------------------------------------------------
