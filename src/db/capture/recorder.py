@@ -110,7 +110,9 @@ def build_call_row(
         # its predecessor — so their write seconds sum without overlap; a call
         # that sent two requests concurrently would be over-corrected, and none
         # does. Floored at 0 all the same, with a warning (`_less_writes`, #449).
-        call_seconds=_less_writes(call_seconds, context.tally.write_seconds),
+        call_seconds=_less_writes(
+            call_seconds, context.tally.write_seconds, call_id=context.call_id
+        ),
         started_at=started_at,
         generation_id=response_reader.generation_id_of(raw),
         cost=response_reader.cost_of(raw),
@@ -145,7 +147,7 @@ def build_call_row(
     )
 
 
-def _less_writes(call_seconds: float, write_seconds: float) -> float:
+def _less_writes(call_seconds: float, write_seconds: float, *, call_id: uuid.UUID) -> float:
     """
     The caller's seconds less the socket's, floored at 0 (#449).
 
@@ -156,14 +158,15 @@ def _less_writes(call_seconds: float, write_seconds: float) -> float:
     so it is clamped and the excess warned about rather than written. The 0 is
     not a measurement — the call's own seconds are unknown once the tally
     exceeds them — and null would say so honestly, but ``call_seconds`` is
-    ``NOT NULL``; the warning is what marks the row.
+    ``NOT NULL``; the warning is what marks the row, so it names the row's
+    ``call_id``.
     """
     if write_seconds <= call_seconds:
         return call_seconds - write_seconds
     logger.warning(
         "Call log: attempt writes of %.3f s exceed the call's %.3f s by %.3f s; "
-        "call_seconds is written as 0.",
-        write_seconds, call_seconds, write_seconds - call_seconds,
+        "call_seconds is written as 0 on llm_call %s.",
+        write_seconds, call_seconds, write_seconds - call_seconds, call_id,
     )
     return 0.0
 

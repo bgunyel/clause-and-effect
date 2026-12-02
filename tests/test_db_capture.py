@@ -438,7 +438,11 @@ def test_write_seconds_past_the_call_s_own_floor_it_at_zero_and_say_so(caplog):
     row = build(context=context, call_seconds=2.0)
 
     assert row.call_seconds == 0.0
-    assert "exceed the call's 2.000 s by 0.500 s" in caplog.text
+    # Review round 1 (F3): the warning is what marks the row, so it names it.
+    assert (
+        "Call log: attempt writes of 2.500 s exceed the call's 2.000 s by 0.500 s; "
+        "call_seconds is written as 0 on llm_call 55555555-5555-4555-8555-555555555555."
+    ) in caplog.text
 
 
 def test_write_seconds_equal_to_the_call_s_are_a_zero_and_no_warning(caplog):

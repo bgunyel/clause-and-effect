@@ -179,6 +179,28 @@ def test_safe_target_survives_an_absent_url(db_url):
     assert safe_target() == "<no DB_URL>"
 
 
+def _unreadable_settings():
+    raise RuntimeError("settings defect")
+
+
+def test_safe_target_survives_settings_that_cannot_be_read(monkeypatch):
+    """
+    #449, review round 1 (G1): the gate raises only when settings cannot be
+    read, and the count of that failure asked this for its target, which read
+    the same settings and raised, so the count was lost.
+    """
+    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    assert safe_target() == "<DB_URL unreadable>"
+
+
+def testredact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
+    """Nothing to strip it against, so nothing of it is let through."""
+    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    assert engine_module.redact(f"auth failed for {FAKE_URL}") == (
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>"
+    )
+
+
 def testredact_removes_the_password_from_a_driver_error(db_url):
     db_url()
     message = f'connection to server failed: password "{FAKE_PASSWORD}" rejected'

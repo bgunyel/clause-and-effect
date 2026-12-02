@@ -1312,7 +1312,10 @@ wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
-counted and appear in the report. The total is the number that matters, and it
+counted and appear in the report. Settings that cannot be read give a
+placeholder target and a withheld message rather than raising, since a settings
+defect is also what makes the gate raise, and its count asked for both
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
 
 Two things about the boundary are worth stating, because both were wrong in the
@@ -1469,8 +1472,9 @@ warns when it writes one, and the trade is stated in `socket_patch.pool_of`
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). It is not an `assert` — nothing in the call log
 raises — and not a `WriteLedger` counter, which counts the writes that landed
 and did not and the reads that ran and did not (#440), how the log itself fared,
-and would acquire a second meaning with an opposite remedy. The socket names the model and the
-distinct spellings in a `logger.warning` (`socket_patch.pool_of`, #432). Measured cost of the degraded form:
+and would acquire a second meaning with an opposite remedy. The socket names the model, the
+row (`attempt_id` and `generation_id`, #449) and the distinct spellings in a `logger.warning`
+(`socket_patch.pool_of`, #432). Measured cost of the degraded form:
 **1,998 bytes against 988**.
 
 **Order in `available` is preserved and is not a ranking.** Positions 0-4 were

@@ -1856,23 +1856,109 @@ def test_entries_that_agree_beside_one_without_a_permaslug_are_not_called_a_disa
     assert "1 of 23 entries carry no string permaslug" in caplog.text
 
 
-def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog):
+HDR_1_GENERATION = "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+OWN_KEY = (
+    "the pool carries its own 'model' key, which a reader cannot tell from a "
+    "hoisted permaslug"
+)
+NOT_ENTRIES = "its available is not a list of entries"
+
+
+def _set_available(value):
+    def edit(pool):
+        pool["available"] = value
+    return edit
+
+
+def _drop_available(pool):
+    del pool["available"]
+
+
+def _a_string_entry(pool):
+    pool["available"].append("str-entry")
+
+
+def _one_disagrees(pool):
+    pool["available"][2]["model"] = "other/slug"
+
+
+def _pool_warnings(caplog):
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelname == "WARNING" and r.getMessage().startswith("OpenRouter pool for ")
+    ]
+
+
+def _pool_warning(row, *said):
+    return (
+        f"OpenRouter pool for deepseek/deepseek-v4-flash-0731, llm_attempt "
+        f"{row.attempt_id} (generation {HDR_1_GENERATION}): {'; '.join(said)}; "
+        "endpoints is stored as sent, nothing hoisted."
+    )
+
+
+@pytest.mark.parametrize(
+    "edit, said",
+    [
+        (lambda pool: None, [OWN_KEY]),
+        (_set_available([]), [OWN_KEY]),
+        (_drop_available, [OWN_KEY]),
+        (_set_available("nope"), [OWN_KEY, NOT_ENTRIES]),
+        (_a_string_entry, [OWN_KEY, NOT_ENTRIES]),
+        (
+            _one_disagrees,
+            [OWN_KEY, f"entries disagree on the permaslug ({HDR_1_PERMASLUG}, other/slug)"],
+        ),
+    ],
+    ids=["entries-agree", "empty", "absent", "not-a-list", "non-dict-entry", "entries-disagree"],
+)
+def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog, edit, said):
     """
     M05, and round 3's item 3. The pool's own ``model`` is kept as sent and
     nothing is hoisted over it — and since the hoisted sibling has that same
-    name, a reader cannot tell the two apart, so the write says so.
+    name, a reader cannot tell the two apart, so the write says so, and names
+    the row. Review round 1 (G2): the warning sat behind the early returns, so
+    four of these shapes wrote the key silently; and what the entries say is
+    appended (F5), which the own-key path used to drop.
     """
-    def edit(pool):
+    def own_key(pool):
         pool["model"] = "the pool's own"
+        edit(pool)
 
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(own_key))))
+
+    assert rows[0].endpoints["model"] == "the pool's own"
+    assert _pool_warnings(caplog) == [_pool_warning(rows[0], *said)]
+
+
+@pytest.mark.parametrize(
+    "edit", [_set_available("nope"), _a_string_entry], ids=["not-a-list", "non-dict-entry"],
+)
+def test_an_available_that_is_not_a_list_of_entries_is_stored_as_sent_and_named(
+    rows, caplog, edit,
+):
+    """
+    Review round 1's sibling sweep of G2: ``pool_of``'s docstring said every
+    shape it does not hoist is named by a warning, and these two returned
+    before it.
+    """
     asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
 
-    endpoints = rows[0].endpoints
-    assert endpoints["model"] == "the pool's own"
-    assert endpoints["available"][0] == {
-        "provider": "Baidu", "model": HDR_1_PERMASLUG, "selected": True,
-    }
-    assert "pool carries its own 'model' key" in caplog.text
+    assert "model" not in rows[0].endpoints
+    assert _pool_warnings(caplog) == [_pool_warning(rows[0], NOT_ENTRIES)]
+
+
+@pytest.mark.parametrize(
+    "edit, kept",
+    [(_set_available([]), {"available": []}), (_drop_available, {})],
+    ids=["empty", "absent"],
+)
+def test_a_pool_with_no_entries_is_stored_as_sent_without_a_warning(rows, caplog, edit, kept):
+    """No permaslug to hoist or to disagree about, so nothing is anomalous."""
+    asyncio.run(post_async(Transport(lambda r: a_pool_edited(edit))))
+
+    assert rows[0].endpoints == {"total": 30, **kept}
+    assert _pool_warnings(caplog) == []
 
 
 # --------------------------------------------------------------------------
@@ -1880,8 +1966,19 @@ def test_a_pool_that_carries_its_own_model_key_is_kept_and_named(rows, caplog):
 # --------------------------------------------------------------------------
 
 
-def _a_raising_gate():
-    raise RuntimeError("settings defect")
+def _raise_from_the_settings(monkeypatch):
+    """
+    Make the gate raise the way it really can: ``get_settings`` itself fails.
+
+    Not ``is_enabled`` replaced (review round 1, G1). Every failure path that
+    counts or describes the loss reads the same settings, so a fault injected
+    one level up left those paths working and the test green while the count
+    was lost for every real input.
+    """
+    def unreadable():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "get_settings", unreadable)
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])
@@ -1892,7 +1989,7 @@ def test_a_raising_gate_costs_an_unmatched_request_nothing(rows, monkeypatch, cl
     Capture is asked first now, and an unmatched request has no row to lose.
     """
     monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
-    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    _raise_from_the_settings(monkeypatch)
     transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
 
     if client == "async":
@@ -1909,8 +2006,12 @@ def test_a_raising_gate_costs_an_unmatched_request_nothing(rows, monkeypatch, cl
 def test_a_raising_gate_on_a_matched_request_is_counted_under_its_own_label(
     rows, monkeypatch, caplog, client,
 ):
-    """The row is lost and counted, under ``gate`` rather than ``attempt``; the request is not."""
-    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    """
+    The row is lost and counted, under ``gate`` rather than ``attempt``; the
+    request is not. The warning names a placeholder target and withholds the
+    message, since both are read from the settings that failed.
+    """
+    _raise_from_the_settings(monkeypatch)
     transport = Transport(ok)
 
     with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
@@ -1923,7 +2024,12 @@ def test_a_raising_gate_on_a_matched_request_is_counted_under_its_own_label(
     assert "x-openrouter-metadata" not in transport.seen[0].headers
     assert rows == []
     assert LEDGER.failures == {"RuntimeError": 1}
-    assert "Call log write failed (gate)" in caplog.text
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        "Call log write failed (gate) at <DB_URL unreadable> — RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>. "
+        "Further failures of this kind are counted, not logged.",
+    ]
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])
@@ -1976,11 +2082,18 @@ def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
             return await original(self, request, **kwargs)
         return send
 
+    # The mark's spelling as a literal (review round 1, G3): `install()` relies
+    # on it to hold against a second copy of the module. Asserted present
+    # here, because the absence below holds for any spelling once `_MARK` is
+    # renamed, and the rename survived the literal alone.
+    assert hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
+    assert hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+
     # Both restored by `rows`' monkeypatch.
     httpx.Client.send = foreign_sync(httpx.Client.send)
     httpx.AsyncClient.send = foreign_async(httpx.AsyncClient.send)
-    assert not hasattr(httpx.Client.send, socket_patch._MARK)
-    assert not hasattr(httpx.AsyncClient.send, socket_patch._MARK)
+    assert not hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
+    assert not hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
     assert socket_patch.installed() is True
 
     socket_patch.install()
@@ -2009,7 +2122,12 @@ def test_an_openrouter_attempt_past_smallint_costs_that_column_and_not_the_row(
 
     assert rows[0].openrouter_attempt is None
     assert rows[0].cost == 1.0705716e-05
-    assert f"openrouter_metadata.attempt {attempt} is outside SMALLINT" in caplog.text
+    # Review round 1 (F3): the warning is where the value survives, so it
+    # names the row it was left off.
+    assert (
+        f"openrouter_metadata.attempt {attempt} is outside SMALLINT; the column is "
+        f"left null on llm_attempt {rows[0].attempt_id} (generation {HDR_1_GENERATION})."
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("attempt", [32767, -32768])
@@ -2048,7 +2166,7 @@ def test_an_install_under_a_wrapper_that_hides_ours_wraps_again(rows):
 def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeypatch, caplog):
     """No row lost, so no ``LEDGER`` count — but not silent: one warning per process."""
     monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
-    monkeypatch.setattr(engine_module, "is_enabled", _a_raising_gate)
+    _raise_from_the_settings(monkeypatch)
     transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
 
     with caplog.at_level("WARNING", logger="src.db.capture.socket_patch"):

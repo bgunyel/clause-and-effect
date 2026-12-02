@@ -330,20 +330,22 @@ def resolve_served_provider(body: Any) -> ServedProvider:
     return ServedProvider(None, None, None)
 
 
-def pool_of(body: Any) -> dict | None:
+def pool_of(body: Any, *, who: str) -> dict | None:
     """
     ``llm_attempt.endpoints``: the pool, with the permaslug hoisted when constant.
 
     Hoisted to the sibling key :data:`~src.db.capture.response.HOISTED_PERMASLUG`
     only when every entry carries the same **string** ``model`` (#20), and the
-    pool carries no key of that name itself. Otherwise the entries are kept
-    verbatim with their own ``model`` and nothing is hoisted, so the anomaly is
-    carried in the data — and a ``logger.warning`` names it. **Never an
-    assertion**: this runs on a judged call. Every other key, on the pool and
-    on each entry, is kept as sent; ``available``'s order is preserved and is
-    not a ranking.
+    pool carries no key of that name itself. Otherwise the pool is kept as
+    sent, each entry with its own ``model``, so the anomaly is carried in the
+    data — and a ``logger.warning`` names it, and names the row (``who``).
+    **Never an assertion**: this runs on a judged call. Every other key, on the
+    pool and on each entry, is kept as sent; ``available``'s order is
+    preserved and is not a ranking. An absent, ``null`` or empty
+    ``available`` is the one shape stored as sent with no warning: it holds no
+    permaslug to hoist or to disagree about.
 
-    Three shapes, none of them observed, are decided here (#449):
+    Four shapes, none of them observed, are decided here (#449):
 
     - **A ``model`` that is not a string** — absent, ``null``, a dict — is never
       hoisted. Hoisting a ``null`` would write ``{"model": null}`` beside the
@@ -354,47 +356,54 @@ def pool_of(body: Any) -> dict | None:
       distinct strings are present, and a count of the entries that carry no
       string otherwise. One missing ``model`` beside 22 that agree is not a
       disagreement.
+    - **An ``available`` that is not a list of entries** — a string, a list
+      holding a non-object — is warned about rather than read.
     - **A pool that carries its own ``model``** keeps it, and nothing is hoisted
       over it. That key is spelled the way a hoisted permaslug is, so a reader
       (``pin_read._permaslug``) cannot tell the two apart from the row. **The
       trade is stated rather than fixed**: renaming either key would make this
       writer rewrite what OpenRouter sent, or move a key every reader already
-      uses. What this does instead is warn, so the anomaly is never silent.
+      uses. What this does instead is warn on every shape of ``available``,
+      naming the row, so the anomaly is never silent and can be joined back;
+      what the entries say is appended to the same warning.
     """
     endpoints = wire.endpoints_of_body(body)
     if endpoints is None:
         return None
     pool = dict(endpoints)
     available = pool.get("available")
-    if not isinstance(available, list) or not available:
-        return pool
-    if not all(isinstance(e, dict) for e in available):
-        return pool
-    model = wire.model_of_body(body)
+    entries = available if isinstance(available, list) else None
+    said = []
     if wire.HOISTED_PERMASLUG in pool:
-        logger.warning(
-            "OpenRouter pool for %s: the pool carries its own %r key; nothing is "
-            "hoisted, and a reader cannot tell it from a hoisted permaslug.",
-            model, wire.HOISTED_PERMASLUG,
+        said.append(
+            f"the pool carries its own {wire.HOISTED_PERMASLUG!r} key, which a reader "
+            "cannot tell from a hoisted permaslug"
         )
-        return pool
-    slugs = [e.get(wire.HOISTED_PERMASLUG) for e in available]
-    strings = sorted({s for s in slugs if isinstance(s, str)})
-    without = sum(1 for s in slugs if not isinstance(s, str))
-    if len(strings) != 1 or without:
-        said = []
+    if available is not None and (
+        entries is None or not all(isinstance(e, dict) for e in entries)
+    ):
+        said.append("its available is not a list of entries")
+        entries = None
+    strings = []
+    if entries:
+        slugs = [e.get(wire.HOISTED_PERMASLUG) for e in entries]
+        strings = sorted({s for s in slugs if isinstance(s, str)})
+        without = sum(1 for s in slugs if not isinstance(s, str))
         if len(strings) > 1:
             said.append(f"entries disagree on the permaslug ({', '.join(strings)})")
         if without:
-            said.append(f"{without} of {len(available)} entries carry no string permaslug")
+            said.append(f"{without} of {len(entries)} entries carry no string permaslug")
+    if said:
         logger.warning(
-            "OpenRouter pool for %s: %s; endpoints is stored with each entry's own model.",
-            model, "; ".join(said),
+            "OpenRouter pool for %s, %s: %s; endpoints is stored as sent, nothing hoisted.",
+            wire.model_of_body(body), who, "; ".join(said),
         )
+        return pool
+    if not entries:
         return pool
     pool[wire.HOISTED_PERMASLUG] = strings[0]
     pool["available"] = [
-        {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in available
+        {k: v for k, v in e.items() if k != wire.HOISTED_PERMASLUG} for e in entries
     ]
     return pool
 
@@ -404,23 +413,34 @@ def pool_of(body: Any) -> dict | None:
 _SMALLINT = range(-32768, 32768)
 
 
-def _smallint(value: int | None) -> int | None:
+def _smallint(value: int | None, *, who: str) -> int | None:
     """
     ``value``, or ``None`` with a warning when ``SMALLINT`` cannot hold it.
 
     A value past the column made the database refuse **the whole row**, cost
     included, for one counter OpenRouter reports (#449). **This bends
     *null means the provider did not report it***: here the provider did, and
-    the warning is the only place the value survives. The other choice was to
+    the warning is the only place the value survives, and it names the row
+    (``who``) so the value can be joined back to it. The other choice was to
     widen the column, a migration for a value never observed, which is
     OpenRouter's count of upstream tries for one request.
     """
     if value is None or value in _SMALLINT:
         return value
     logger.warning(
-        "openrouter_metadata.attempt %d is outside SMALLINT; the column is left null.", value
+        "openrouter_metadata.attempt %d is outside SMALLINT; the column is left null on %s.",
+        value, who,
     )
     return None
+
+
+def _who(row) -> str:
+    """
+    The row a warning is about, as a reader joins it back: ``attempt_id`` is the
+    row's key, and ``generation_id`` the body's, which OpenRouter's own records
+    carry too.
+    """
+    return f"llm_attempt {row.attempt_id} (generation {row.generation_id})"
 
 
 @dataclass
@@ -599,8 +619,9 @@ def _finish(
         row.served_provider_alt = served.alt
         row.model_alias = wire.model_of_body(body)
         row.system_fingerprint = wire.system_fingerprint_of_body(body)
-        row.endpoints = pool_of(body)
-        row.openrouter_attempt = _smallint(wire.openrouter_attempt_of_body(body))
+        who = _who(row)
+        row.endpoints = pool_of(body, who=who)
+        row.openrouter_attempt = _smallint(wire.openrouter_attempt_of_body(body), who=who)
         row.cost = wire.cost_of_body(body)
         row.prompt_tokens = wire.prompt_tokens_of_body(body)
         row.completion_tokens = wire.completion_tokens_of_body(body)
@@ -623,10 +644,12 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     The one other label is ``"gate"``, for a row lost because the log's gate
     raised (:func:`_begin`). (``LEDGER.report()`` groups by exception type and
     shows no label at all.)
-    **Guarded itself**, because every safety net in this module calls it: the
-    target and the redaction read settings, and a settings failure here would
-    otherwise escape the net it sits in, into a judged call. If counting fails,
-    the loss is still logged — never silent, and never raised.
+    **Guarded itself**, because every safety net in this module calls it, and
+    an exception here would escape the net it sits in, into a judged call. If
+    counting fails, the loss is still logged — never silent, and never raised.
+    The target and the redaction read settings, which is what a raising gate
+    could not read; both return a placeholder rather than raise (#449), so
+    a ``gate`` failure is counted and not only logged.
     """
     try:
         from src.db import engine as engine_module
@@ -806,6 +829,13 @@ def _carries_mark(send) -> bool:
     here: the one probe that wraps ``send`` runs with the patch off. The
     walk is bounded, because a ``__wrapped__`` cycle is a foreign defect this
     must not hang on.
+
+    **The walk reads presence in the chain, not presence on the call path.**
+    A replacement that names ours through ``__wrapped__`` and never calls it
+    reads as installed, and every install is then skipped: silent
+    under-capture, the direction the class marker was rejected for. Accepted
+    because nothing here builds one, and the chain is all a reader of the
+    method can see without calling it.
     """
     for _ in range(_MAX_WRAPPED_DEPTH):
         if hasattr(send, _MARK):
