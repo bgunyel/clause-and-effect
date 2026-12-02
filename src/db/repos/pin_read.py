@@ -591,6 +591,15 @@ def require_pinned_cases(cases: Any) -> Any:
     """
     ``cases`` if it was read from a pinned tree, or ``ValueError``.
 
+    An ``isinstance`` check is enough because ``PinnedCases`` cannot be built
+    except by :func:`src.eval.pinned.load_pinned_cases`: its constructor, and
+    ``dataclasses.replace`` through it, raise ``TypeError`` without the
+    loader's private sentinel (#444), and defining a subclass raises too
+    (#483 round 2). The deliberate routes the class names as not stopped
+    are the exception. So an instance here is one whose
+    ``tree`` attests its text, and the guard this function enforces lives in
+    the class.
+
     The import is deferred on purpose. ``src.eval``'s ``__init__`` loads the
     golden-set modules, and ``src/db`` serves the product path as well as the
     judge, so the repository layer takes no import-time dependency on it.

@@ -10,7 +10,10 @@ pinned tree out of this repository's object store.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -31,7 +34,7 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def article(number: int, quotes: list[str]) -> str:
+def article(number: int | str, quotes: list[str]) -> str:
     return json.dumps(
         {
             "article_number": number,
@@ -189,3 +192,124 @@ def test_an_article_number_as_the_golden_set_writes_it_names_the_same_case(repo)
     _, tree = commit_tier1(repo, {"article_05_test_cases.json": as_text})
 
     assert list(pinned.load_pinned_cases(tree, repo=repo).cases) == ["gdpr_art5_case1"]
+
+
+# --------------------------------------------------------------------------
+# A repeated case id, and the loader as the sole constructor (#444)
+# --------------------------------------------------------------------------
+
+# The refusals' whole messages, as literals: a fragment would let the rest
+# change unread, and the rest says what to do instead (#483 round 2, N5).
+ONLY_BY_THE_LOADER = (
+    "PinnedCases is built only by load_pinned_cases, so that its tree "
+    "attests its text; read the tree instead of building one"
+)
+NO_SUBCLASS = (
+    "PinnedCases cannot be subclassed: a subclass could build from any "
+    "tree and any text and still pass as one read by load_pinned_cases"
+)
+
+
+def whole(message: str) -> str:
+    """A ``pytest.raises`` pattern that matches ``message`` and nothing longer."""
+    return f"^{re.escape(message)}$"
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("article_05_test_cases.json", "article_5_test_cases.json"),
+        # Names that share nothing: the id comes from the number inside, not the file.
+        ("article_alpha_test_cases.json", "article_omega_test_cases.json"),
+    ],
+)
+def test_two_files_that_build_one_case_id_are_refused_naming_the_id_and_both_files(repo, first, second):
+    """
+    An int 5 and a string "5" build the same id. Before #444 the second file
+    sorted overwrote the first, and the difficulty read counted the wrong quote.
+    """
+    _, tree = commit_tier1(repo, {first: article(5, ["FIRST quote"]), second: article("5", ["SECOND"])})
+
+    with pytest.raises(ValueError) as refused:
+        pinned.load_pinned_cases(tree, repo=repo)
+
+    # Whole, so the files cannot swap: the earlier in name order is named
+    # first (#483 round 2, N5).
+    assert str(refused.value) == (
+        f"gdpr_art5_case1 at tree {tree} is built by both {first} "
+        f"and {second}: their article_numbers build one id"
+    )
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [
+        pytest.param({}, id="omitted"),
+        # Not None and not the sentinel: a guard that refused only None, or
+        # only a falsy value, accepts this (#483 round 1, G1).
+        pytest.param({"_loader": object()}, id="another-object"),
+    ],
+)
+def test_the_loader_is_the_only_constructor(loader):
+    """``tree`` attests ``cases`` only if nothing else can pair the two."""
+    case = pinned.PinnedCase("gdpr_art5_case1", "q", "a", "working-copy text")
+
+    with pytest.raises(TypeError, match=whole(ONLY_BY_THE_LOADER)):
+        pinned.PinnedCases(tree="f" * 40, cases={"gdpr_art5_case1": case}, **loader)
+
+
+def test_a_subclass_cannot_be_defined():
+    """
+    A subclass that skipped the guard would build from any tree and any text
+    and still pass ``require_pinned_cases``'s ``isinstance`` (#483 round 2, G2).
+    """
+    with pytest.raises(TypeError, match=whole(NO_SUBCLASS)):
+        class TestDouble(pinned.PinnedCases):
+            def __post_init__(self, _loader: object) -> None:
+                pass
+
+
+@pytest.mark.parametrize("replace", [dataclasses.replace, copy.replace], ids=["dataclasses", "copy"])
+@pytest.mark.parametrize("change", ["tree", "cases", "nothing"])
+def test_replace_cannot_repoint_a_loaded_set_at_another_tree_or_other_text(repo, replace, change):
+    """
+    ``replace`` builds through ``__init__``, so a guard that only copied a
+    field along would hand back an accepted object with a different tree or
+    different text. It raises with no change too, as the class says: the
+    init-only sentinel is not copied whether or not a field moves.
+    """
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+    changes = {
+        "tree": {"tree": "f" * 40},
+        "cases": {"cases": {"gdpr_art5_case1": pinned.PinnedCase("gdpr_art5_case1", "q1", "a1", "edited")}},
+        "nothing": {},
+    }[change]
+
+    with pytest.raises(TypeError, match=whole(ONLY_BY_THE_LOADER)):
+        replace(loaded, **changes)
+
+
+def test_a_shallow_copy_is_not_refused_and_pairs_nothing_new(repo):
+    """
+    The class says ``copy.copy`` gets past the guard and why that is harmless:
+    it skips ``__init__``, and what it returns holds the same tree and text.
+    """
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+
+    copied = copy.copy(loaded)
+
+    assert copied.tree == tree
+    assert copied.cases is loaded.cases
+    assert copied.cases["gdpr_art5_case1"].supporting_quote == "as committed"
+
+
+def test_a_loaded_set_is_accepted_by_the_reads(repo):
+    """The control for the refusals above: what the loader returns still passes."""
+    from src.db.repos.pin_read import require_pinned_cases
+
+    _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
+    loaded = pinned.load_pinned_cases(tree, repo=repo)
+
+    assert require_pinned_cases(loaded) is loaded

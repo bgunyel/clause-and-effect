@@ -2185,7 +2185,14 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   copy, and builds case ids exactly as `load_tier1` does. It is stricter than
   `load_tier1`: a question, answer or quote that is missing, null or not text
   is refused, and so is an article number that is not a string or an integer,
-  so that no missing value is ever measured as a quote of 0 tokens.
+  so that no missing value is ever measured as a quote of 0 tokens. Two files
+  whose article numbers build one case id (`5` and `"5"`) are refused rather
+  than letting the later overwrite the earlier, and the loader is the only
+  constructor of `PinnedCases`: the direct constructor, `dataclasses.replace`
+  and defining a subclass raise, so a `tree` the reads accept attests the text
+  it carries (#444). The class docstring names the deliberate routes past it
+  that are not stopped (the private sentinel by hand, `object.__setattr__`,
+  `object.__new__`), because the standard is a mistake, not an adversary.
 
 Decided here, and flagged on the pull request rather than settled silently:
 
