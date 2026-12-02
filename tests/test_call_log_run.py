@@ -1399,10 +1399,12 @@ def _raises_unprintable(monkeypatch):
     """
     A check fault the redactor loads for and still cannot redact: ``redact``
     calls ``str()`` outside its own guard, so the handler's guard must cover the
-    call and not only the import (#492's review round 1, R1-2).
+    call and not only the import (#492's review round 1, R1-2). It carries the
+    URL in its args, so the row's leak checks can fail on a line that renders
+    the exception some other way, ``repr`` among them (round 2, R2-1).
     """
     def broken(*args, **kwargs):
-        raise UnprintableError()
+        raise UnprintableError(SECRET_URL)
 
     monkeypatch.setattr(seam, "entered", broken)
 
