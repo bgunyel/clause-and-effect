@@ -1117,8 +1117,8 @@ def shape_pin_read(
     ``git merge-base --is-ancestor`` subprocess, measured at triage at 2.1 ms
     a call: 300 calls in 0.64 s on one pair of commits 40 apart, from the
     main checkout, at load average 1.42, on 2026-12-01. Uncached, a re-test
-    over 3,000 on-channel rows was 3,000 subprocesses, about 6 s at that
-    rate. The cache is this call's and dies with it, never the module's or a
+    over 3,000 on-channel rows would be 3,000 subprocesses, about 6 s at that
+    rate: a projection from the rate, not a measurement. The cache is this call's and dies with it, never the module's or a
     repository's: ``ancestry`` is injected, and a cache that outlived the
     call would outlive the history it describes. A raise is never stored,
     so a pair git cannot place raises out of this call as it always did.

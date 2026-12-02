@@ -394,9 +394,11 @@ class AsyncCallLog:
         (``docs/design/llm-call-log.md``, trap 1). A caller's ``ancestry``
         therefore runs off the calling thread. A shaping that raises in the
         thread still costs the read, counted, as on the loop. Only this read
-        is shaped off the loop: the others call no ``ancestry``, and a thread
-        hop for them would buy nothing. :class:`SyncCallLog` has no loop to
-        block and shapes in place.
+        is shaped off the loop, because only its blocking is measured. The
+        difficulty read also runs a callable the caller injects,
+        ``count_tokens``, and still shapes on the loop: whether that blocks
+        has not been measured, and #443 did not change it.
+        :class:`SyncCallLog` has no loop to block and shapes in place.
         """
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)
@@ -761,7 +763,11 @@ class SyncCallLog:
         *,
         what: str,
     ) -> T | None:
-        """See :meth:`AsyncCallLog._read`."""
+        """
+        See :meth:`AsyncCallLog._read`, less its ``off_loop``: there is no
+        event loop here to keep a blocking shaping off, so every read shapes
+        in place (#443).
+        """
         if not engine_module.is_enabled():
             return None
         try:
