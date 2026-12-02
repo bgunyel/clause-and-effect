@@ -28,6 +28,7 @@ import asyncio
 import inspect
 import itertools
 import logging
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -2371,3 +2372,202 @@ def test_a_full_hash_git_cannot_place_still_costs_the_read():
             cell(commit_sha="4" * 40), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, ancestry=git_is_ancestor,
         )
+
+
+# --------------------------------------------------------------------------
+# Ancestry is asked once per (cause, commit) within one shaping, and the async
+# repository shapes off the event loop (#443)
+# --------------------------------------------------------------------------
+
+
+def counting(answer=ancestry):
+    """A fake ``ancestry`` that records every pair it is asked, in order."""
+    calls = []
+
+    def ask(ancestor, descendant):
+        calls.append((ancestor, descendant))
+        return answer(ancestor, descendant)
+
+    return ask, calls
+
+
+def test_ancestry_is_asked_once_per_distinct_cause_and_commit():
+    """
+    41 rows on two commits under a re-test, then two declared causes over the
+    36 acquisition rows. Three pairs are distinct, written out below: the
+    re-test's cause against each commit, then the second cause against the
+    acquisition's one commit. The first declared cause is the re-test's own,
+    against the same commit, so it is already known. The commit-less row is
+    never asked about at all.
+    """
+    ask, calls = counting()
+    rows = cell(5, commit_sha=BEFORE) + cell(36, commit_sha=AFTER) + [attempt(case_id=CASES[0], commit_sha=None)]
+
+    result = pr.shape_pin_read(
+        rows, (),
+        declaration=declaration(
+            j=1, n=36, re_test_cause=CAUSE,
+            causes=(pr.Cause(sha=CAUSE, reaches=None), pr.Cause(sha=BEFORE, reaches=None)),
+        ),
+        regime=pr.Regime.FORCED, ancestry=ask,
+    )
+
+    assert calls == [(CAUSE, BEFORE), (CAUSE, AFTER), (BEFORE, AFTER)]
+    assert result.outcome is pr.Outcome.MEMBER
+    assert (result.n, result.n_before_cause, result.n_descent_unknown) == (36, 5, 1)
+
+
+def test_the_ancestry_cache_does_not_outlive_one_shaping():
+    ask, calls = counting()
+    kwargs = dict(declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)), regime=pr.Regime.FORCED, ancestry=ask)
+
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
+
+    assert calls == [(CAUSE, AFTER), (CAUSE, AFTER)]
+
+
+def raising_on(pair):
+    """A counting fake that raises, every time, on ``pair`` and answers the rest."""
+
+    def answer(ancestor, descendant):
+        if (ancestor, descendant) == pair:
+            raise ValueError("git cannot read the ancestry")
+        return ancestry(ancestor, descendant)
+
+    return counting(answer)
+
+
+def test_an_ancestry_raise_reaches_the_caller_at_the_first_ask():
+    """
+    ``(CAUSE, AFTER)`` would come up once per acquisition row, 29 times, but
+    the first raise ends the shaping: it reaches the caller and is not read as
+    *does not descend*, and the shaping does not go on to the next row. So the
+    pair is asked once with a cache or without one, and this test says nothing
+    about the cache (#481 review round 1, N3).
+    """
+    ask, calls = raising_on((CAUSE, AFTER))
+
+    with pytest.raises(ValueError, match="git cannot read the ancestry"):
+        pr.shape_pin_read(
+            cell(commit_sha=AFTER), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, ancestry=ask,
+        )
+    assert calls == [(CAUSE, AFTER)]
+
+
+def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatch):
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    threads = []
+
+    def ask(ancestor, descendant):
+        threads.append(threading.get_ident())
+        return ancestry(ancestor, descendant)
+
+    async def read_on_a_loop():
+        loop_thread = threading.get_ident()
+        result = await AsyncCallLog().pin_read(
+            declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
+        )
+        return loop_thread, result
+
+    loop_thread, result = asyncio.run(read_on_a_loop())
+
+    assert threads and loop_thread not in threads
+    assert len(threads) == 1
+    assert result.outcome is pr.Outcome.MEMBER
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+
+
+def on_the_loop(read):
+    """Run ``read()`` on a fresh event loop: that loop's thread, and the result."""
+
+    async def run():
+        return threading.get_ident(), await read()
+
+    return asyncio.run(run())
+
+
+def test_the_async_difficulty_read_counts_tokens_on_the_event_loop(enabled, monkeypatch):
+    """
+    The off-the-loop test's mirror (#481 review round 1, W1): only the pin
+    read is shaped in a worker thread. The difficulty read runs the caller's
+    ``count_tokens``, whose blocking is not measured, on the loop as before
+    #443.
+    """
+    answering(monkeypatch, AsyncCallLog, [[served("gdpr_art6_case1")]])
+    threads = []
+
+    def counted(quote):
+        threads.append(threading.get_ident())
+        return words(quote)
+
+    loop_thread, result = on_the_loop(lambda: AsyncCallLog().failure_rate_against_difficulty(
+        regime=pr.Regime.ORGANIC, run_ids=[RUN], cases=QUOTES, count_tokens=counted,
+    ))
+
+    assert threads and set(threads) == {loop_thread}
+    assert result.points == (pr.DifficultyPoint("gdpr_art6_case1", 1, 1, 0),)
+
+
+def test_the_async_positive_control_shapes_on_the_event_loop(enabled, monkeypatch):
+    """The same mirror for the third read that shares the pin read's module."""
+    answering(monkeypatch, AsyncCallLog, [[]])
+    threads = []
+
+    def shape(rows, **_):
+        threads.append(threading.get_ident())
+        return "shaped"
+
+    monkeypatch.setattr(pr, "shape_positive_control", shape)
+
+    loop_thread, result = on_the_loop(lambda: AsyncCallLog().positive_control(
+        model=MODEL, channel=CHANNEL, reference=PARASAIL, comparisons=[VENICE], run_ids=[RUN],
+    ))
+
+    assert (threads, result) == ([loop_thread], "shaped")
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["answers", "raises"])
+def test_a_pin_read_cancelled_while_it_shapes_is_counted_neither_way_and_its_thread_runs_on(
+    enabled, monkeypatch, caplog, raises
+):
+    """
+    The accepted cost of shaping off the loop (#481 review round 1, N5): a
+    cancel ends the await and not the thread. The cancel reaches the caller,
+    the read is counted neither ran nor failed, and ``asyncio.run`` waits for
+    the thread's git to finish, so its one ask lands after the cancel. What
+    the thread ends in, an answer or a raise, is neither counted nor logged
+    (round 2, N7): the call log's *never silent* rule, excepted here.
+    """
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    asked, release = threading.Event(), threading.Event()
+    finished = []
+
+    def ask(ancestor, descendant):
+        asked.set()
+        release.wait(5)
+        finished.append((ancestor, descendant))
+        if raises:
+            raise ValueError("git cannot read the ancestry")
+        return ancestry(ancestor, descendant)
+
+    async def cancel_while_shaping():
+        read = asyncio.create_task(AsyncCallLog().pin_read(
+            declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
+        ))
+        assert await asyncio.to_thread(asked.wait, 5)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        assert finished == []
+        release.set()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(cancel_while_shaping())
+
+    assert finished == [(CAUSE, AFTER)]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (0, 0, 0)
+    assert [r for r in caplog.records if r.name.startswith("src.")] == []

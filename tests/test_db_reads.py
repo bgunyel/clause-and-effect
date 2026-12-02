@@ -21,6 +21,7 @@ was there.
 import asyncio
 import inspect
 import logging
+import threading
 import uuid
 from decimal import Decimal
 from enum import Enum
@@ -1196,3 +1197,38 @@ def test_candidate_sets_given_as_a_generator_are_read_and_not_used_up(
             n_covering=1, n_joint_refusal=1, n_not_covering=0
         )
     }
+
+
+# Each read's shaping function and its statement count, written out (#443,
+# #481 review round 1, W1): the async repository shapes every one of these on
+# the event loop. Only the pin read is shaped off it, and a default that sent
+# every shaping to a worker thread, or one read that opted in, is red here.
+SHAPES = {
+    "attempts_per_call": ("shape_attempts_per_call", 1),
+    "bypass_by_entry_point": ("shape_bypass", 1),
+    "true_cost_per_run": ("shape_true_cost", 2),
+    "joint_refusal": ("shape_joint_refusal", 1),
+    "provider_variance": ("shape_provider_variance", 1),
+    "generation_id_agreement": ("shape_generation_id_agreement", 1),
+    "identity_floor": ("shape_identity_floor", 1),
+}
+
+
+@pytest.mark.parametrize("method, kwargs", READ_METHODS)
+def test_the_async_repository_shapes_every_read_on_the_event_loop(enabled, monkeypatch, method, kwargs):
+    name, statements = SHAPES[method]
+    answering(monkeypatch, AsyncCallLog, [[] for _ in range(statements)])
+    threads = []
+
+    def shape(*row_sets, **_):
+        threads.append(threading.get_ident())
+        return "shaped"
+
+    monkeypatch.setattr(reads, name, shape)
+
+    async def read_on_a_loop():
+        return threading.get_ident(), await getattr(AsyncCallLog(), method)(**kwargs)
+
+    loop_thread, result = asyncio.run(read_on_a_loop())
+
+    assert (threads, result) == ([loop_thread], "shaped")

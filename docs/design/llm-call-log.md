@@ -1168,10 +1168,11 @@ and no rows — which is the only way to see the two properties below at all.
 
 `AsyncCallLog` serves the judge path and `SyncCallLog` the product path, written
 out separately rather than sharing a base. The duplication is deliberate: the
-bodies differ only by `await`, and both alternatives — a base class with a hook
-per statement, or one class branching on a flag — hide which path a reader is
-on, in the layer whose whole purpose is that a failure on one path must not
-reach the other.
+bodies differ only by `await`, save the async `_read`'s `off_loop`, which shapes
+the pin read in a worker thread where the sync side has no loop to keep it off
+(#443). Both alternatives — a base class with a hook per statement, or one
+class branching on a flag — hide which path a reader is on, in the layer whose
+whole purpose is that a failure on one path must not reach the other.
 
 **Three rules live here rather than in the callers.** A rule a caller has to
 remember is a rule that holds until the next call site is written, and all three
@@ -2168,7 +2169,12 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   and a cause's place against the rows, are read by
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
   tell* as *does not descend*. A git that cannot answer about a full hash
-  costs the read. A row whose run names no full hash has nothing to ask git
+  costs the read. Within one shaping git is asked once per distinct cause and
+  commit, and never again for the same pair. Nothing is kept between reads.
+  A raise from git ends the shaping, and the cache ends with it, so a pair git
+  cannot place is never answered. The async repository shapes this read, and
+  no other, in a worker thread, so git's subprocesses do not block the event
+  loop (#443). A row whose run names no full hash has nothing to ask git
   of. That is a null `commit_sha`, which a failed `llm_run` write leaves, or
   the `"unknown"` that `git_state` writes into the `NOT NULL` column when git
   is unavailable. Such a row is counted in `n_no_commit` and, where a cause

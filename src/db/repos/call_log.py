@@ -6,10 +6,13 @@ because an asyncpg connection is bound to the event loop that opened it and only
 one of the two engines is ever built in a given process — save the socket
 patch's accepted exception, a process sending through both ``httpx`` clients
 (see :mod:`src.db.engine`). The two classes are deliberately parallel and the
-duplication is deliberate: the bodies differ only by ``await``, and the
-alternatives — a shared base with a hook per statement, or one class branching
-on a flag — both hide which path a reader is on, in a layer whose whole purpose
-is that a failure on one path must not reach the other.
+duplication is deliberate: the bodies differ only by ``await``, save one
+stated difference, ``AsyncCallLog._read``'s ``off_loop``, which shapes the pin
+read in a worker thread and has no sync counterpart because there is no event
+loop to keep it off (#443). The alternatives — a shared base with a hook per
+statement, or one class branching on a flag — both hide which path a reader is
+on, in a layer whose whole purpose is that a failure on one path must not reach
+the other.
 
 **Nothing here raises**, with one stated exception. Design §Failure policy: a
 logging failure must never fail a judged call, and must never be silent. Every
@@ -69,6 +72,7 @@ key (departure 3).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime
@@ -382,6 +386,34 @@ class AsyncCallLog:
         forced and organic never pool, so omitting it is a ``TypeError`` at
         the call site. ``ancestry`` defaults to git's, read in the shaping, so
         a git that cannot answer costs the read and not the caller.
+
+        **The shaping runs in a worker thread**, through ``asyncio.to_thread``,
+        and not on the event loop (#443). Its ``ancestry`` calls block: git's
+        is a subprocess, measured at triage at 2.1 ms a call (300 calls in
+        0.64 s, load average 1.42, 2026-12-01). The shaping asks once per
+        distinct ``(cause, commit_sha)``, which keeps that to a few calls, but
+        this process runs concurrent panelists on its loop, and a blocking
+        call there makes them take turns with no error to say so
+        (``docs/design/llm-call-log.md``, trap 1). A caller's ``ancestry``
+        therefore runs off the calling thread. A shaping that raises in the
+        thread still costs the read, counted, as on the loop. Only this read
+        is shaped off the loop, because only its blocking is measured. The
+        difficulty read also runs a callable the caller injects,
+        ``count_tokens``, and still shapes on the loop: whether that blocks
+        has not been measured, and #443 did not change it.
+        :class:`SyncCallLog` has no loop to block and shapes in place.
+
+        A caller that cancels this read while it shapes, on a deadline say,
+        ends the await and not the thread: git's subprocesses run on to an
+        answer, or a raise, that nobody reads or counts, an exception to this
+        module's *never silent* rule. ``asyncio.run``'s executor shutdown waits
+        for the thread up to 300 s (``THREAD_JOIN_TIMEOUT``, Python 3.13), then
+        warns and returns, and the interpreter's exit joins it with no bound. A
+        git that hangs would hold either, because its subprocess has no timeout
+        (#482). Before #443 the shaping could not be interrupted halfway. That
+        is accepted, as this read has no production caller yet. The cancel
+        propagates and the read is counted neither ran nor failed, as a cancel
+        during its queries already was.
         """
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)
@@ -395,6 +427,7 @@ class AsyncCallLog:
                 attempts, bypass, declaration=declared, regime=regime, ancestry=is_ancestor
             ),
             what="pin read",
+            off_loop=True,
         )
 
     async def positive_control(
@@ -448,9 +481,13 @@ class AsyncCallLog:
         shape: Callable[..., T],
         *,
         what: str,
+        off_loop: bool = False,
     ) -> T | None:
         """
         Run each statement in order on one connection, then shape the row sets.
+
+        ``off_loop`` shapes in a worker thread, for a shaping that blocks: only
+        :meth:`pin_read`'s, whose docstring says why.
 
         Built inside the ``try`` for :meth:`_write`'s reason. The shaping is
         inside it too: a row the shaping cannot read costs the read, counted,
@@ -467,7 +504,7 @@ class AsyncCallLog:
                 for statement in build():
                     result = await conn.execute(statement)
                     row_sets.append([tuple(row) for row in result.all()])
-            shaped = shape(*row_sets)
+            shaped = await asyncio.to_thread(shape, *row_sets) if off_loop else shape(*row_sets)
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
@@ -504,8 +541,10 @@ class SyncCallLog:
     """
     The product path's repository, on psycopg.
 
-    Parallel to :class:`AsyncCallLog` line for line. See this module's docstring
-    for why that is written out twice rather than shared.
+    Parallel to :class:`AsyncCallLog` line for line, save ``off_loop`` and the
+    ``asyncio.to_thread`` it selects, which only the async ``_read`` has
+    (#443). See this module's docstring for why that is written out twice
+    rather than shared.
     """
 
     def record_run(self, run: LlmRun) -> bool:
@@ -741,7 +780,11 @@ class SyncCallLog:
         *,
         what: str,
     ) -> T | None:
-        """See :meth:`AsyncCallLog._read`."""
+        """
+        See :meth:`AsyncCallLog._read`, less its ``off_loop``: there is no
+        event loop here to keep a blocking shaping off, so every read shapes
+        in place (#443).
+        """
         if not engine_module.is_enabled():
             return None
         try:
