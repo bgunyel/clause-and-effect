@@ -405,9 +405,13 @@ class AsyncCallLog:
 
         A caller that cancels this read while it shapes, on a deadline say,
         ends the await and not the thread: git's subprocesses run on to an
-        answer nobody reads, and ``asyncio.run``'s executor shutdown waits for
-        them. Before #443 the shaping could not be interrupted halfway. That is
-        accepted, as this read has no production caller yet. The cancel
+        answer, or a raise, that nobody reads or counts, an exception to this
+        module's *never silent* rule. ``asyncio.run``'s executor shutdown waits
+        for the thread up to 300 s (``THREAD_JOIN_TIMEOUT``, Python 3.13), then
+        warns and returns, and the interpreter's exit joins it with no bound. A
+        git that hangs would hold either, because its subprocess has no timeout
+        (#482). Before #443 the shaping could not be interrupted halfway. That
+        is accepted, as this read has no production caller yet. The cancel
         propagates and the read is counted neither ran nor failed, as a cancel
         during its queries already was.
         """
