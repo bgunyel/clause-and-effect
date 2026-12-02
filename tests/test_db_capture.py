@@ -426,6 +426,31 @@ def test_a_call_no_attempt_reached_keeps_the_caller_s_seconds():
     assert build(call_seconds=12.5).call_seconds == 12.5
 
 
+def test_write_seconds_past_the_call_s_own_floor_it_at_zero_and_say_so(caplog):
+    """
+    #449, round 4: the subtraction had no floor. A tally charged after the
+    caller's timer stopped, or by two overlapping writes, would write a
+    negative duration. It is clamped at 0 and the excess is warned about.
+    """
+    context = a_context()
+    context.tally.spent_writing(2.5)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 0.0
+    assert "exceed the call's 2.000 s by 0.500 s" in caplog.text
+
+
+def test_write_seconds_equal_to_the_call_s_are_a_zero_and_no_warning(caplog):
+    context = a_context()
+    context.tally.spent_writing(2.0)
+
+    row = build(context=context, call_seconds=2.0)
+
+    assert row.call_seconds == 0.0
+    assert caplog.text == ""
+
+
 def test_the_call_row_carries_what_the_socket_published_into_its_tally():
     """`seam_matched` and `request_timeouts` are the call's tally, not constants (#432)."""
     context = a_context()

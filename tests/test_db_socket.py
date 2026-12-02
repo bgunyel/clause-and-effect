@@ -1988,3 +1988,35 @@ def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
 
     assert len(rows) == 2
     assert RUN.seam_matched == 2
+
+
+@pytest.mark.parametrize("attempt", [32768, -32769])
+def test_an_openrouter_attempt_past_smallint_costs_that_column_and_not_the_row(
+    rows, caplog, attempt,
+):
+    """
+    Round 4's item 2: ``openrouter_attempt`` is a ``SMALLINT``, and a value
+    past it made the database refuse the whole row, cost included. The value
+    is left out now — null, and warned about, because the provider did
+    report it — and the row lands.
+    """
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["attempt"] = attempt
+
+    asyncio.run(post_async(Transport(lambda r: replay(wire, body=body))))
+
+    assert rows[0].openrouter_attempt is None
+    assert rows[0].cost == 1.0705716e-05
+    assert f"openrouter_metadata.attempt {attempt} is outside SMALLINT" in caplog.text
+
+
+@pytest.mark.parametrize("attempt", [32767, -32768])
+def test_an_openrouter_attempt_at_the_smallint_bounds_is_kept(rows, attempt):
+    wire = observed("hdr-1")
+    body = json.loads(json.dumps(wire["response_body"]))
+    body["openrouter_metadata"]["attempt"] = attempt
+
+    asyncio.run(post_async(Transport(lambda r: replay(wire, body=body))))
+
+    assert rows[0].openrouter_attempt == attempt

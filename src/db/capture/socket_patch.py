@@ -376,6 +376,27 @@ def pool_of(body: Any) -> dict | None:
 
 
 
+# ``SMALLINT``'s range, which ``llm_attempt.openrouter_attempt`` is stored in.
+_SMALLINT = range(-32768, 32768)
+
+
+def _smallint(value: int | None, what: str) -> int | None:
+    """
+    ``value``, or ``None`` with a warning when ``SMALLINT`` cannot hold it.
+
+    A value past the column made the database refuse **the whole row**, cost
+    included, for one counter OpenRouter reports (#449). **This bends
+    *null means the provider did not report it***: here the provider did, and
+    the warning is the only place the value survives. The other choice was to
+    widen the column, a migration for a value never observed, which is
+    OpenRouter's count of upstream tries for one request.
+    """
+    if value is None or value in _SMALLINT:
+        return value
+    logger.warning("%s %d is outside SMALLINT; the column is left null.", what, value)
+    return None
+
+
 @dataclass
 class _Pending:
     """One captured request, from the count to the row."""
@@ -525,7 +546,9 @@ def _finish(
         row.model_alias = wire.model_of_body(body)
         row.system_fingerprint = wire.system_fingerprint_of_body(body)
         row.endpoints = pool_of(body)
-        row.openrouter_attempt = wire.openrouter_attempt_of_body(body)
+        row.openrouter_attempt = _smallint(
+            wire.openrouter_attempt_of_body(body), "openrouter_metadata.attempt"
+        )
         row.cost = wire.cost_of_body(body)
         row.prompt_tokens = wire.prompt_tokens_of_body(body)
         row.completion_tokens = wire.completion_tokens_of_body(body)
