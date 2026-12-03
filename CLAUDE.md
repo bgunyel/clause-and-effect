@@ -13,8 +13,8 @@ kept. Two halves live side by side and are held to different standards —
 
 The eval is the durable asset; the RAG pipeline is replaceable. A defect in
 `src/eval/` corrupts every decision taken on its output, so eval components
-require tests and measured evidence. The generator and agent staying untested is
-an accepted state.
+require tests and measured evidence. The generator and agent being tested only
+where a specific property has to be pinned, and no further, is an accepted state.
 
 ## Commands
 

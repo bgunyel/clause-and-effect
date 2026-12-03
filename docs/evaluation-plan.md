@@ -18,7 +18,7 @@ The retrieval-and-generation pipeline does not have to be the best available, or
 
 The right to improve the algorithm is therefore something the project *earns*, by first holding an eval it trusts. Four consequences follow, and this document should be read through them:
 
-- **Eval components are tested; product components need not be.** `chunk_store.py` and the scorers are eval infrastructure and must be covered by the suite. `generator.py` and `compliance_agent.py` carrying one regression test each and no more is an accepted state, not a matching debt.
+- **Eval components are tested; product components need not be.** `chunk_store.py` and the scorers are eval infrastructure and must be covered by the suite. `generator.py` and `compliance_agent.py` being tested only where a specific property has to be pinned, and no further, is an accepted state, not a matching debt.
 - **A gate that has never been observed to fail is not known to work.** The project's existing lesson (from `span_is_verbatim`, and from the corpus invariant that was run against the old parser to watch it reject 42 articles) is a direct corollary: every check must be mutation-tested, not merely observed passing.
 - **Judges are calibrated before they are trusted.** An LLM judge is an eval component, so agreement with human labels is reported before its verdicts are used — §6.2 and §7.3.
 - **The golden set is part of the eval, not an input to it.** That is why §7 gives it its own quality bar, and why an unvalidated golden set is an eval defect rather than a data limitation.
