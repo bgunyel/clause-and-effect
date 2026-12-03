@@ -191,7 +191,12 @@ def _load_articles(source: str, paths: Dict[str, Path], parser: GDPRParser) -> L
     return parser.get_articles(file_path=paths["pdf"])
 
 
-def main(argv: List[str] | None = None) -> int:
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--source",
@@ -207,8 +212,10 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="validate and report, but do not write the output file",
     )
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(args: argparse.Namespace) -> int:
     settings = get_settings()
     paths = {
         "pdf": Path(settings.REGULATIONS_DIR) / "gdpr.pdf",
@@ -251,8 +258,11 @@ def main(argv: List[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # The exit code leaves after the seam: a `sys.exit` inside it would read as
-    # a run that did not finish.
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
     with call_log_run_sync():
-        code = main()
+        code = main(arguments)
     sys.exit(code)

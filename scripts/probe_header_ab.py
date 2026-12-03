@@ -573,7 +573,12 @@ def build_report(pairs: List[Tuple[Call, Call]], requested: int, smoke: bool) ->
     return "\n".join(lines)
 
 
-async def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before ``asyncio.run`` and so before the
+    seam is entered (#462), so ``--help`` and an unknown flag leave through
+    argparse's ``SystemExit`` without warming up the call log.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=REGISTERED_PAIRS)
     parser.add_argument(
@@ -582,8 +587,10 @@ async def main() -> None:
         help="label the run as the discarded wiring run of pre-registration §A.2",
     )
     parser.add_argument("--out", type=str, default=None, help="write the report here")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+async def main(args: argparse.Namespace) -> None:
     setup_logging()
     entry = panelist(get_llm_config()["sufficiency_judge"], SUBJECT_MODEL)
 
@@ -609,9 +616,9 @@ async def main() -> None:
         logger.info("report written to %s", args.out)
 
 
-async def _run() -> None:
+async def _run(args: argparse.Namespace) -> None:
     """
-    ``main()`` inside the call-log seam, which must open inside the loop, with
+    ``main(args)`` inside the call-log seam, which must open inside the loop, with
     the seam's socket patch left off. This probe's own wrapper of ``send``
     measures whether ``X-OpenRouter-Metadata`` is on the wire and how long the
     send took, and the patch would sit inside that wrapper: it writes the same
@@ -619,8 +626,12 @@ async def _run() -> None:
     (``src/call_log_run.py`` has the measurement).
     """
     async with call_log_run(capture_attempts=False):
-        await main()
+        await main(args)
 
 
 if __name__ == "__main__":
-    asyncio.run(_run())
+    # Parsed before the loop and the seam, so `--help` or a refused argument
+    # leaves through argparse's `SystemExit` before the call log warms up and
+    # without the seam's report lines (#462).
+    arguments = parse_args()
+    asyncio.run(_run(arguments))

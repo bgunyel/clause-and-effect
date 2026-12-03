@@ -133,17 +133,22 @@ seam through an edit unless something checks.
 not enough: a seam in a function nothing calls, or a ``with`` whose body does
 nothing beside a bare ``main()``, both mention it and neither enters it — and
 both passed this test once (#450 review round 1, G2). So the seam counts only
-where it is **reached** from the ``__main__`` block, through calls to the
-file's own module-level functions — ``asyncio.run(_run())`` is a call to
+where it is **reached** from the ``__main__`` block, through calls by a bare
+name to the file's own functions in scope — ``asyncio.run(_run())`` is a call to
 ``_run`` like any other — and only when its body **calls one of those
-functions**. That takes in all three shapes the entry points use today: the
-seam in the ``__main__`` block (``with call_log_run_sync(): code = main()``),
+functions**. In scope means a module-level function wherever its ``def``
+stands, inside the ``__main__`` block or under a module-level ``if`` or ``try``
+included, and a function nested in a reached one where its name is visible. A
+definition is reached only through a call, wherever it stands, never by being
+walked past: a ``def`` that was a direct statement of a walked body once had its
+body read as running, and one under an ``if`` did not (#462 review round 1, B).
+That takes in all three shapes the entry points use today: the
+seam in the ``__main__`` block (``with call_log_run_sync(): code = main(arguments)``),
 in a coroutine ``asyncio.run`` is handed (``_run``), and in a coroutine handed
 to ``asyncio.run`` by a ``main()`` the block calls
-(``gdpr_test_data_generation.py``). It refuses one correct shape, a seam in a
-function defined *inside* the ``__main__`` block, because reachability follows
-module-level functions only; no entry point is written that way, and the fix
-is to move the function out. ``SHAPES`` pins each, the trade included.
+(``gdpr_test_data_generation.py``). Not followed: a method, a function handed on
+by reference rather than called, and a lambda called through the name it is
+bound to (#503). ``SHAPES`` pins each.
 
 **What this cannot prove**: that the function the seam's body calls is the one
 that reaches models, that nothing calls it again after the block, or that a
@@ -155,6 +160,56 @@ only net there is (the product path builds through ``build_structured_llm``
 since #434, and ``main_dev.py`` is warned on that path). This one is worth
 having beside it because a probe run spends money, and commit time is before
 the spend.
+
+**Arguments are parsed before the seam** (#462). argparse leaves by raising
+``SystemExit`` — on ``--help``, on an argument it refuses, and on the parser's
+own ``error`` or ``exit`` — and the seam re-raises it, so a parse inside the
+block breaks the CLAUDE.md rule "call ``sys.exit`` after the block, not inside
+it" in the same way a ``sys.exit`` does, by an exit from inside the run. Its
+cost is not the same today: measured by #462's triage, it leaves no unfinished
+row, because the run row is written at the first call and a
+parse comes before any; what it does cost is a ``--help`` that waits for the
+warm-up — a connect timeout on an unreachable database — and is followed by
+the seam's report lines. The order does not lean on the lazy write, and this
+test holds it. Every entry point that takes arguments has one shape:
+``parse_args(argv)`` returns the namespace, validation included, ``main(args)``
+runs it, and the ``__main__`` block calls the first before the seam — before
+``asyncio.run`` in a probe — and hands its result in. **The rule**: nothing
+that can raise argparse's ``SystemExit`` is reached from a seam's body, where
+reached is what it is for the seam itself — the body, and the file's own
+functions it calls, transitively — and also any ``with`` item listed after the
+seam's, which is evaluated after the seam is entered. Read in these forms and no
+others: a call of ``parse_args``, ``parse_known_args``,
+``parse_intermixed_args`` or ``parse_known_intermixed_args`` by that name, bare
+or on any receiver; and a call of ``error`` or ``exit`` on a receiver read as a
+parser. A receiver is read as a parser when it is a call of ``ArgumentParser``,
+``add_parser`` or a class the file derives from one; a call of a function of
+the file's own that returns one; or a name the file binds to one. A name is
+bound to one by ``=``, an annotated assignment or a walrus, a tuple's element by
+position included, one level deep; and as a parameter, by a call of a function
+of the file's own that hands it a parser by position or by keyword, or by its
+default. A function returns one when a ``return`` of its own hands one back,
+whole or as a tuple's element, one level deep. Each route can feed another, so
+they are read to a fixed point
+(#462 review round 1, A: a parser handed to a validator as ``parser`` was not
+read, because only the name it was made under counted). **The trades**, each
+refusing and each one edit: an object of the caller's own with a ``parse_args``
+method, called inside the seam, is read as a parse (rename it); a parser's name
+is read file-wide, not per scope, so a name that is a parser in one function and
+something else in another is read as a parser in both (use another name); and a
+function is matched to a call by its name, so a parser handed to any function
+of that name makes the parameter a parser name everywhere. Outside, by that
+rule: a parser made by a factory the file does not define
+(``make_parser().error(...)`` with ``make_parser`` imported), held in an
+attribute or a container (``self.parser.error(...)``), or bound any other way —
+a ``for`` or ``with`` target, a starred unpacking, a ``*`` or ``**`` splat, a
+lambda's parameter; a parse in a method, in a function handed on by reference,
+or in a lambda called through its name (#503); and a parse reached through a
+module the file imports, where reachability stops at the file's edge.
+Nor is a seam whose body calls none of the file's own functions read, by either
+check, since it is not counted as entered at all; the seam check above refuses
+that file, unless a second seam elsewhere in it calls into the file.
+``PARSE_SHAPES`` pins the trades and those examples.
 
 **A probe that wraps ``send`` says which side of the seam's patch it wants.**
 The seam's patch is installed before ``main()``, so it sits inside any wrapper
@@ -477,40 +532,137 @@ def _main_block(tree: ast.Module) -> ast.If:
     )
 
 
-def _module_functions(tree: ast.Module) -> dict[str, ast.AST]:
-    return {
-        node.name: node for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_DEFINITIONS = (*_FUNCTIONS, ast.Lambda, ast.ClassDef)
 
 
-_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-
-
-def _executed(root: ast.AST):
+def _runs_with(node: ast.AST) -> list[ast.AST]:
     """
-    The nodes that run when ``root`` does: ``ast.walk`` without descending into
-    a nested definition, whose body runs only if something calls it. A
-    function's own body is walked, since reaching it is what calling it means.
+    The children of ``node`` that run when it does. A definition runs its
+    definition-time parts — a function its decorators, defaults and
+    annotations, a lambda its defaults, a class its decorators, bases,
+    keywords and body — and not a function's or a lambda's own body, which
+    runs only if something calls it. Annotations are read as running, as they
+    do on 3.13; under ``from __future__ import annotations`` they do not, and a
+    call written in one is read anyway. Every other node runs all its children.
     """
-    stack = list(root.body) if isinstance(root, (ast.FunctionDef, ast.AsyncFunctionDef)) else [root]
+    if isinstance(node, _FUNCTIONS):
+        return [*node.decorator_list, node.args, *([node.returns] if node.returns else [])]
+    if isinstance(node, ast.Lambda):
+        return [node.args]
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords, *node.body]
+    return list(ast.iter_child_nodes(node))
+
+
+def _executed(nodes: list[ast.AST]):
+    """
+    The nodes that run when ``nodes`` do, by ``_runs_with``. A definition is
+    read the same wherever it stands — a statement of a body, or under an
+    ``if``, a ``try`` or a ``with`` — and its body is reached only through a
+    call (#462 review round 1, B: a ``def`` that was a direct statement of a
+    reached function had its body walked, and one under an ``if`` did not).
+    So a caller that reaches a function hands in its body, not the function.
+    """
+    stack = list(nodes)
     while stack:
         node = stack.pop()
         yield node
-        stack.extend(
-            child for child in ast.iter_child_nodes(node) if not isinstance(child, _DEFINITIONS)
-        )
+        stack.extend(_runs_with(node))
 
 
-def _calls_into(nodes: list[ast.AST], functions: dict[str, ast.AST]) -> set[str]:
-    """The file's own module-level functions called wherever ``nodes`` run."""
+def _bound_functions(scope: ast.AST) -> dict[str, list[ast.AST]]:
+    """
+    The functions a ``def`` binds by name in ``scope``'s own namespace —
+    wherever the statement stands in it, under an ``if``, a ``try`` or a
+    ``with`` included — and not those of a class body or of a nested function,
+    which bind in their own. A name bound twice, in two branches, maps to both,
+    since either may be the one bound when it is called.
+    """
+    found: dict[str, list[ast.AST]] = {}
+    stack = list(scope.body) if isinstance(scope, _FUNCTIONS) else [scope]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _FUNCTIONS):
+            found.setdefault(node.name, []).append(node)
+        if not isinstance(node, _DEFINITIONS):
+            stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+_Scope = dict[str, list[ast.AST]]
+
+
+def _scopes(tree: ast.Module) -> tuple[_Scope, dict[ast.AST, _Scope]]:
+    """
+    The functions visible by a bare name at module level, and in the body of
+    each function reachability follows: its own, then those of the functions
+    around it, then the module's. A method is in no scope, so it is never
+    reached (#503).
+    """
+    module = _bound_functions(tree)
+    inside: dict[ast.AST, _Scope] = {}
+    pending = [(function, module) for functions in module.values() for function in functions]
+    while pending:
+        function, around = pending.pop()
+        own = _bound_functions(function)
+        here = {**around, **own}
+        inside[function] = here
+        pending.extend((inner, here) for inners in own.values() for inner in inners)
+    return module, inside
+
+
+def _calls_into(nodes: list[ast.AST], scope: _Scope) -> set[str]:
+    """The file's own functions, visible in ``scope``, called wherever ``nodes`` run."""
     return {
         node.func.id
-        for root in nodes for node in _executed(root)
+        for node in _executed(nodes)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in functions
+        and node.func.id in scope
     }
+
+
+def _reach(
+    start: list[ast.AST], scope: _Scope, inside: dict[ast.AST, _Scope]
+) -> list[tuple[ast.AST | None, list[ast.AST], _Scope]]:
+    """
+    ``start``, which runs in ``scope``, and every function of the file's own it
+    reaches, transitively, as ``(function, what runs, its scope)``: the function
+    is ``None`` for ``start``, and a function runs its body, in its own scope.
+    """
+    reached: list[tuple[ast.AST | None, list[ast.AST], _Scope]] = [(None, start, scope)]
+    seen: set[ast.AST] = set()
+    index = 0
+    while index < len(reached):
+        _, nodes, visible = reached[index]
+        index += 1
+        for name in sorted(_calls_into(nodes, visible)):
+            for function in visible[name]:
+                if function not in seen:
+                    seen.add(function)
+                    reached.append((function, function.body, inside[function]))
+    return reached
+
+
+def _seam_statements(tree: ast.Module) -> list[tuple[ast.With | ast.AsyncWith, ast.withitem, _Scope]]:
+    """
+    ``(statement, item, scope)`` for every ``with`` item naming a seam that is
+    reached from the ``__main__`` block and whose body calls into the file,
+    with the scope that body runs in.
+    """
+    module, inside = _scopes(tree)
+    found = []
+    for _, nodes, visible in _reach([_main_block(tree)], module, inside):
+        for node in _executed(nodes):
+            if not isinstance(node, (ast.With, ast.AsyncWith)):
+                continue
+            if not _calls_into(node.body, visible):
+                continue
+            for item in node.items:
+                if _called_name(item.context_expr) in SEAMS:
+                    found.append((node, item, visible))
+    return found
 
 
 def _seams_entered(tree: ast.Module) -> list[tuple[str, str, ast.AST]]:
@@ -518,29 +670,206 @@ def _seams_entered(tree: ast.Module) -> list[tuple[str, str, ast.AST]]:
     ``(statement, called, call)`` for every ``with`` item naming a seam that is
     reached from the ``__main__`` block and whose body calls into the file.
     """
-    functions = _module_functions(tree)
-    reached: list[ast.AST] = [_main_block(tree)]
-    seen: set[str] = set()
-    frontier = _calls_into(reached, functions)
-    while frontier - seen:
-        name = (frontier - seen).pop()
-        seen.add(name)
-        reached.append(functions[name])
-        frontier |= _calls_into([functions[name]], functions)
+    return [
+        (
+            "async with" if isinstance(node, ast.AsyncWith) else "with",
+            _called_name(item.context_expr),
+            item.context_expr,
+        )
+        for node, item, _ in _seam_statements(tree)
+    ]
 
+
+# The methods of an argument parser that leave by raising `SystemExit`: the
+# four parsing methods on `--help` or an argument they refuse, and `error` and
+# `exit` themselves.
+_PARSE_METHODS = {"parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args"}
+_PARSER_EXITS = {"error", "exit"}
+_PARSER_MAKERS = {"ArgumentParser", "add_parser"}
+
+
+def _parser_makers(tree: ast.Module) -> set[str]:
+    """
+    ``ArgumentParser`` and ``add_parser``, and every class the file defines on
+    one of them, by the last name of a base, transitively.
+    """
+    makers = set(_PARSER_MAKERS)
+    classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+    while True:
+        more = {
+            node.name for node in classes
+            if any(_name_of(base) in makers for base in node.bases)
+        } - makers
+        if not more:
+            return makers
+        makers |= more
+
+
+def _own_returns(function: ast.AST) -> list[ast.Return]:
+    """The ``return`` statements of ``function`` itself, not of one nested in it."""
     found = []
-    for root in reached:
-        for node in _executed(root):
-            if not isinstance(node, (ast.With, ast.AsyncWith)):
-                continue
-            if not _calls_into(node.body, functions):
-                continue
-            kind = "async with" if isinstance(node, ast.AsyncWith) else "with"
-            for item in node.items:
-                name = _called_name(item.context_expr)
-                if name in SEAMS:
-                    found.append((kind, name, item.context_expr))
+    stack = list(function.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Return) and node.value is not None:
+            found.append(node)
+        if not isinstance(node, _DEFINITIONS):
+            stack.extend(ast.iter_child_nodes(node))
     return found
+
+
+def _handed(arguments: ast.arguments, call: ast.Call) -> list[tuple[str, ast.AST]]:
+    """
+    ``(parameter, value)`` for each parameter ``call`` hands a value by
+    position or by keyword. A position after a ``*`` splat, and a ``**``
+    splat, hand nothing that can be read.
+    """
+    positional = [*arguments.posonlyargs, *arguments.args]
+    handed = []
+    for parameter, value in zip(positional, call.args):
+        if isinstance(value, ast.Starred):
+            break
+        handed.append((parameter.arg, value))
+    by_keyword = {parameter.arg for parameter in [*arguments.args, *arguments.kwonlyargs]}
+    handed += [
+        (keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg in by_keyword
+    ]
+    return handed
+
+
+def _defaulted(arguments: ast.arguments) -> list[tuple[str, ast.AST]]:
+    """``(parameter, default)`` for each parameter with a default."""
+    positional = [*arguments.posonlyargs, *arguments.args]
+    pairs = list(zip(positional[len(positional) - len(arguments.defaults):], arguments.defaults))
+    pairs += [
+        (parameter, default)
+        for parameter, default in zip(arguments.kwonlyargs, arguments.kw_defaults)
+        if default is not None
+    ]
+    return [(parameter.arg, default) for parameter, default in pairs]
+
+
+def _parser_reader(tree: ast.Module) -> Callable[[ast.AST], bool]:
+    """
+    Whether an expression is read as an argument parser: a call of a maker
+    (``_parser_makers``); a name the file binds to a parser anywhere; a call of
+    a function of the file's own that returns one; or a walrus of one.
+
+    A name is bound to a parser by ``=``, an annotated assignment or a walrus,
+    a tuple's element by position included, one level deep; as a parameter, by
+    a call of a function of the file's own that hands it one, by position or by
+    keyword, or by its default; and a function returns one when a ``return`` of
+    its own hands back a parser, whole or as a tuple's element, one level deep
+    (#462 review round 1, A: a parser handed to a validator under another name,
+    ``parser``, was not read). Read to a fixed point, since each route can
+    feed another.
+
+    Names and returns are file-wide, not per scope: a name that is a parser
+    anywhere is read as one everywhere, and a function is matched to a call by
+    its name, whichever of the file's functions of that name it is.
+    """
+    makers = _parser_makers(tree)
+    functions: dict[str, list[ast.AST]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, _FUNCTIONS):
+            functions.setdefault(node.name, []).append(node)
+    names: set[str] = set()
+    returns: dict[str, set[int | None]] = {}
+
+    def is_parser(expression: ast.AST) -> bool:
+        if isinstance(expression, ast.Name):
+            return expression.id in names
+        if isinstance(expression, ast.NamedExpr):
+            return is_parser(expression.value)
+        if isinstance(expression, ast.Call):
+            if _called_name(expression) in makers:
+                return True
+            return isinstance(expression.func, ast.Name) and None in returns.get(expression.func.id, ())
+        return False
+
+    def element_is_parser(expression: ast.AST, position: int) -> bool:
+        if isinstance(expression, (ast.Tuple, ast.List)):
+            elements = expression.elts
+            if any(isinstance(element, ast.Starred) for element in elements):
+                return False
+            return position < len(elements) and is_parser(elements[position])
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
+            return position in returns.get(expression.func.id, ())
+        return False
+
+    def bind(target: ast.AST, value: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            if is_parser(value):
+                names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if any(isinstance(element, ast.Starred) for element in target.elts):
+                return
+            names.update(
+                element.id
+                for position, element in enumerate(target.elts)
+                if isinstance(element, ast.Name) and element_is_parser(value, position)
+            )
+
+    def handed_back(value: ast.AST) -> set[int | None]:
+        if is_parser(value):
+            return {None}
+        if isinstance(value, (ast.Tuple, ast.List)):
+            return {position for position in range(len(value.elts)) if element_is_parser(value, position)}
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            return set(returns.get(value.func.id, ()))
+        return set()
+
+    while True:
+        before = (len(names), sum(len(positions) for positions in returns.values()))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    bind(target, node.value)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                bind(node.target, node.value)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                for function in functions.get(node.func.id, ()):
+                    names.update(
+                        parameter for parameter, value in _handed(function.args, node) if is_parser(value)
+                    )
+            elif isinstance(node, _FUNCTIONS):
+                names.update(parameter for parameter, default in _defaulted(node.args) if is_parser(default))
+                for statement in _own_returns(node):
+                    returns.setdefault(node.name, set()).update(handed_back(statement.value))
+        if (len(names), sum(len(positions) for positions in returns.values())) == before:
+            return is_parser
+
+
+def _exits_inside_the_seam(tree: ast.Module) -> list[str]:
+    """
+    Every argument-parser call that can raise ``SystemExit`` and is reached
+    from inside a seam's body, by line: a call of a parsing method by its name
+    on any receiver, or bare (a helper of the file's own named ``parse_args``
+    included), and a call of ``error`` or ``exit`` on a receiver
+    ``_parser_reader`` reads as a parser. Reached as ``_seam_statements``
+    reaches the seam itself: the body, and the file's own functions it calls,
+    transitively, a nested one included where its name is in scope; and any
+    ``with`` item listed after the seam's, which runs after the seam is entered.
+    """
+    _, inside = _scopes(tree)
+    is_parser = _parser_reader(tree)
+    found = []
+    for statement, item, visible in _seam_statements(tree):
+        # A `with` item after the seam's is evaluated after the seam is entered.
+        later = [each.context_expr for each in statement.items[statement.items.index(item) + 1:]]
+        for function, nodes, _ in _reach([*later, *statement.body], visible, inside):
+            for node in _executed(nodes):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = _called_name(node)
+                if name in _PARSE_METHODS or (
+                    name in _PARSER_EXITS
+                    and isinstance(node.func, ast.Attribute)
+                    and is_parser(node.func.value)
+                ):
+                    where = f"in `{function.name}`" if function is not None else "in the seam's body"
+                    found.append((node.lineno, f"`{ast.unparse(node.func)}(...)` {where}"))
+    return [f"line {line}: {what}" for line, what in sorted(set(found))]
 
 
 def _names_send(value: object) -> bool:
@@ -986,14 +1315,42 @@ SHAPES = {
         "    def _never_called():\n        with call_log_run_sync():\n            main()\n",
         False,
     ),
-    # The trade: reachability follows the file's module-level functions only,
-    # so a seam in a function defined inside the block is refused even when the
-    # block calls it. No entry point is written that way; move the function out.
-    "TRADE: a seam in a function defined in the block, called": (
+    # A function defined in the block is a module-level function, wherever its
+    # `def` stands; refused until #462 review round 1, as a stated trade.
+    "a seam in a function defined in the block, called": (
         "def main():\n    pass\n"
         "if __name__ == '__main__':\n"
         "    def _go():\n        with call_log_run_sync():\n            main()\n"
         "    _go()\n",
+        True,
+    ),
+    "a seam in a function defined under a module-level if, called": (
+        "def main():\n    pass\n"
+        "if True:\n    def _go():\n        with call_log_run_sync():\n            main()\n"
+        "if __name__ == '__main__':\n    _go()\n",
+        True,
+    ),
+    "a seam in a function nested in main, called": (
+        "def work():\n    pass\n"
+        "def main():\n    def _go():\n        with call_log_run_sync():\n            work()\n"
+        "    _go()\n"
+        "if __name__ == '__main__':\n    main()\n",
+        True,
+    ),
+    # A nested definition is reached only through a call, wherever it stands:
+    # both of these counted as entered before #462 review round 1, because a
+    # `def` that was a direct statement of a walked body had its body walked.
+    "a seam in a function nested in main, never called": (
+        "def work():\n    pass\n"
+        "def main():\n    def _go():\n        with call_log_run_sync():\n            work()\n"
+        "    return 0\n"
+        "if __name__ == '__main__':\n    main()\n",
+        False,
+    ),
+    "a seam whose body only defines a function that calls into the file": (
+        "def main():\n    pass\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        def _later():\n            main()\n",
         False,
     ),
 }
@@ -1681,3 +2038,424 @@ def test_each_send_write_is_named():
         "line 3: the keyword `send=`",
         "line 4: class `Timed` defines `send`",
     ]
+
+
+# --------------------------------------------------------------------------
+# Arguments are parsed before the seam (#462)
+# --------------------------------------------------------------------------
+
+
+def _parses_arguments(tree: ast.Module) -> bool:
+    """Whether the file calls a parsing method anywhere, inside a seam or not."""
+    return any(_called_name(node) in _PARSE_METHODS for node in ast.walk(tree))
+
+
+def test_the_entry_points_that_parse_arguments_are_found():
+    """
+    A floor, so the next test cannot pass by reading no parse at all: the ten
+    entry points that took arguments when #462 moved their parsing out of the
+    seam, read as parsing — before the seam now, but parsing.
+    """
+    assert {
+        "scripts/probe_catalogue_vs_pool.py",
+        "scripts/probe_header_ab.py",
+        "scripts/probe_three_shape_pool.py",
+        "scripts/score_retrieval.py",
+        "src/scripts/enrichment_sweep.py",
+        "src/scripts/export_docling_json.py",
+        "src/scripts/export_docling_markdown.py",
+        "src/scripts/generate_chunks.py",
+        "src/scripts/generate_gdpr_articles.py",
+        "src/scripts/index_documents.py",
+    } <= {path for path in ENTRY_POINTS if _parses_arguments(TREES[path])}, (
+        _unless_the_enumeration_failed()
+    )
+
+
+@pytest.mark.parametrize("path", ENTRY_POINTS)
+def test_no_entry_point_parses_its_arguments_inside_the_seam(path):
+    exits = _exits_inside_the_seam(TREES[path])
+
+    assert exits == [], (
+        f"{path} can leave through argparse's `SystemExit` from inside the "
+        "call-log seam: on `--help`, an argument it refuses, or its own "
+        "`.error(...)`. Parse and validate before the seam is entered and hand "
+        "the namespace in; see this test's docstring.\n" + "\n".join(exits)
+    )
+
+
+PARSE_SHAPES = {
+    "parsed in the block, before the seam": (
+        "def parse_args(argv=None):\n    ap = argparse.ArgumentParser()\n"
+        "    args = ap.parse_args(argv)\n    if args.n < 1:\n        ap.error('n')\n"
+        "    return args\n"
+        "def main(args):\n    return 0\n"
+        "if __name__ == '__main__':\n    args = parse_args()\n"
+        "    with call_log_run_sync():\n        code = main(args)\n    sys.exit(code)\n",
+        False,
+    ),
+    "parsed in main, inside the seam": (
+        "def main(argv=None):\n    ap = argparse.ArgumentParser()\n"
+        "    args = ap.parse_args(argv)\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        code = main()\n    sys.exit(code)\n",
+        True,
+    ),
+    "parsed in the seam's body itself": (
+        "def main(args):\n    return 0\n"
+        "if __name__ == '__main__':\n    ap = argparse.ArgumentParser()\n"
+        "    with call_log_run_sync():\n        code = main(ap.parse_args())\n",
+        True,
+    ),
+    "a parse step of the file's own called inside the seam": (
+        "def parse_args(argv=None):\n    return argparse.ArgumentParser().parse_args(argv)\n"
+        "def main(args):\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        code = main(parse_args())\n",
+        True,
+    ),
+    "parsed two calls deep": (
+        "def _parse():\n    return argparse.ArgumentParser().parse_args()\n"
+        "def _setup():\n    return _parse()\n"
+        "def main():\n    args = _setup()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        True,
+    ),
+    "only the validation inside the seam": (
+        "def parse_args(argv=None):\n    ap = argparse.ArgumentParser()\n"
+        "    return ap, ap.parse_args(argv)\n"
+        "def main(ap, args):\n    if args.n < 1:\n        ap.error('n')\n    return 0\n"
+        "if __name__ == '__main__':\n    ap, args = parse_args()\n"
+        "    with call_log_run_sync():\n        code = main(ap, args)\n",
+        True,
+    ),
+    "a parser's exit inside the seam": (
+        "parser = ArgumentParser()\n"
+        "def main(args):\n    parser.exit(2, 'no')\n"
+        "if __name__ == '__main__':\n    args = parser.parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        True,
+    ),
+    "a subparser's error inside the seam": (
+        "def main(sub, args):\n    child = sub.add_parser('x')\n    child.error('no')\n"
+        "if __name__ == '__main__':\n    ap = argparse.ArgumentParser()\n"
+        "    sub = ap.add_subparsers()\n    args = ap.parse_args()\n"
+        "    with call_log_run_sync():\n        main(sub, args)\n",
+        True,
+    ),
+    "a parser bound by an annotated assignment, its error inside the seam": (
+        "def main(args):\n    ap: argparse.ArgumentParser = argparse.ArgumentParser()\n"
+        "    ap.error('no')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "a parser bound by a walrus, its error inside the seam": (
+        "def main(args):\n    if (ap := argparse.ArgumentParser()):\n        ap.error('no')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "parse_known_args inside the seam": (
+        "def main():\n    args, rest = argparse.ArgumentParser().parse_known_args()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        True,
+    ),
+    "the async probe, parsed before asyncio.run": (
+        "async def main(args):\n    pass\n"
+        "async def _run(args):\n    async with call_log_run(capture_attempts=False):\n"
+        "        await main(args)\n"
+        "def parse_args(argv=None):\n    return argparse.ArgumentParser().parse_args(argv)\n"
+        "if __name__ == '__main__':\n    asyncio.run(_run(parse_args()))\n",
+        False,
+    ),
+    "the async probe, parsed in the coroutine the seam awaits": (
+        "async def main():\n    args = argparse.ArgumentParser().parse_args()\n"
+        "async def _run():\n    async with call_log_run(capture_attempts=False):\n"
+        "        await main()\n"
+        "if __name__ == '__main__':\n    asyncio.run(_run())\n",
+        True,
+    ),
+    # Class A of #462 review round 1: a parser is followed to where it goes,
+    # not read by the name it was made under.
+    "a parser handed to a validator under another name": (
+        "def _validate(parser, args):\n    if args.n < 1:\n        parser.error('n')\n"
+        "def parse_args(argv=None):\n    ap = argparse.ArgumentParser()\n"
+        "    return ap.parse_args(argv), ap\n"
+        "def main(args, ap):\n    _validate(ap, args)\n"
+        "if __name__ == '__main__':\n    args, ap = parse_args()\n"
+        "    with call_log_run_sync():\n        main(args, ap)\n",
+        True,
+    ),
+    "a parser handed by keyword": (
+        "def _validate(args, parser=None):\n    parser.error('n')\n"
+        "def main(args, ap):\n    _validate(args, parser=ap)\n"
+        "ap = argparse.ArgumentParser()\n"
+        "if __name__ == '__main__':\n    args = ap.parse_args()\n"
+        "    with call_log_run_sync():\n        main(args, ap)\n",
+        True,
+    ),
+    "a parser as a parameter's default": (
+        "PARSER = argparse.ArgumentParser()\n"
+        "def main(args, cli=PARSER):\n    cli.error('n')\n"
+        "if __name__ == '__main__':\n    args = PARSER.parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        True,
+    ),
+    "a parser returned under another name": (
+        "def _make():\n    ap = argparse.ArgumentParser()\n    return ap\n"
+        "def main(args):\n    cli = _make()\n    cli.error('n')\n"
+        "if __name__ == '__main__':\n    args = _make().parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        True,
+    ),
+    "a parser returned as a tuple's element, unpacked": (
+        "def _make():\n    ap = argparse.ArgumentParser()\n    return 1, ap\n"
+        "def main():\n    return 0\n"
+        "if __name__ == '__main__':\n    n, cli = _make()\n"
+        "    with call_log_run_sync():\n        main()\n        cli.error('n')\n",
+        True,
+    ),
+    "a parser through an alias": (
+        "def main(args):\n    ap = argparse.ArgumentParser()\n    cli = ap\n    cli.error('n')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "a parser bound as a tuple's element": (
+        "def main(args):\n    cli, n = argparse.ArgumentParser(), 1\n    cli.error('n')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "a parser of a class the file derives from ArgumentParser": (
+        "class Cli(argparse.ArgumentParser):\n    pass\n"
+        "def main(args):\n    cli = Cli()\n    cli.error('n')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "error on a parser made in place": (
+        "def main(args):\n    argparse.ArgumentParser().error('n')\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "error on a parser made by a factory of the file's own": (
+        "def make_parser():\n    return argparse.ArgumentParser()\n"
+        "def main(args):\n    make_parser().error('n')\n"
+        "if __name__ == '__main__':\n    args = make_parser().parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        True,
+    ),
+    "a parse in a with item after the seam's": (
+        "def main(f):\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync(), open(parse_args().out) as f:\n        main(f)\n",
+        True,
+    ),
+    # Class B of #462 review round 1: a nested definition is reached only by a
+    # call, wherever its `def` stands. The first was green before, the second
+    # red, the third green: the same construct read three ways by indentation.
+    "a parse in a nested function under an if, called": (
+        "def parse_args():\n    return argparse.ArgumentParser().parse_args()\n"
+        "def main(args):\n    if args is None:\n"
+        "        def _cli():\n            return parse_args()\n        args = _cli()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        True,
+    ),
+    "a parse in a nested function, never called": (
+        "def parse_args():\n    return argparse.ArgumentParser().parse_args()\n"
+        "def main(args):\n    def _cli():\n        return parse_args()\n    return 0\n"
+        "if __name__ == '__main__':\n    args = parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        False,
+    ),
+    "a parse in a function defined under a module-level try, called": (
+        "try:\n    def _setup():\n        return argparse.ArgumentParser().parse_args()\n"
+        "except ImportError:\n    pass\n"
+        "def main():\n    _setup()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        True,
+    ),
+    # A definition runs its definition-time parts where it stands, and a
+    # class its body.
+    "a parse in a default of a function defined in the seam's body": (
+        "def main():\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        def _later(args=argparse.ArgumentParser().parse_args()):\n            pass\n"
+        "        main()\n",
+        True,
+    ),
+    "a parse in a decorator of a nested function": (
+        "def main():\n"
+        "    @register(argparse.ArgumentParser().parse_args())\n    def _later():\n        pass\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        True,
+    ),
+    "a parse in a class body defined inside the seam": (
+        "def main():\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        class Settings:\n            args = argparse.ArgumentParser().parse_args()\n"
+        "        main()\n",
+        True,
+    ),
+    # The guard: `error` is read only on a name bound to a parser, so the
+    # `logger.error(...)` every entry point writes inside its seam is not one.
+    "a logger's error inside the seam": (
+        "logger = logging.getLogger(__name__)\n"
+        "def main(args):\n    logger.error('no snapshot')\n    return 1\n"
+        "if __name__ == '__main__':\n    args = argparse.ArgumentParser().parse_args()\n"
+        "    with call_log_run_sync():\n        code = main(args)\n",
+        False,
+    ),
+    # The guard: a parse reached only after the seam has closed is not inside it.
+    "parsed after the seam": (
+        "def main():\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n"
+        "    argparse.ArgumentParser().parse_args()\n",
+        False,
+    ),
+    # The guard: a function defined in the seam's body runs only if called.
+    "a parse in a function defined in the seam's body and never called": (
+        "def main():\n    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        def _later():\n            argparse.ArgumentParser().parse_args()\n"
+        "        main()\n",
+        False,
+    ),
+    # The trade: a parsing method is read by its name on any receiver, so an
+    # object of the caller's own with a `parse_args` is refused. Rename it.
+    "TRADE: an unrelated object's parse_args inside the seam": (
+        "def main():\n    Config().parse_args(['x'])\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        True,
+    ),
+    # The trade: parser names are read file-wide, so a name that is a parser in
+    # one function and something else in another is read as a parser in both.
+    "TRADE: a name that is a parser elsewhere, used for something else": (
+        "def parse_args():\n    ap = argparse.ArgumentParser()\n    return ap.parse_args()\n"
+        "def main(args):\n    ap = AccessPoint()\n    ap.exit()\n"
+        "if __name__ == '__main__':\n    args = parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        True,
+    ),
+    # Examples of the boundary, not the boundary itself: a parser this file
+    # does not bind by a name to a call of `ArgumentParser` or `add_parser`, and
+    # a parse reached through a module the file imports, where reachability
+    # stops at the file's edge.
+    "UNREADABLE: error on a parser made by a factory the file imports": (
+        "from src.cli import make_parser\n"
+        "def main(args):\n    make_parser().error('no')\n"
+        "if __name__ == '__main__':\n    args = make_parser().parse_args()\n"
+        "    with call_log_run_sync():\n        main(args)\n",
+        False,
+    ),
+    "UNREADABLE: error on a parser handed through a splat": (
+        "def _validate(parser, args):\n    parser.error('n')\n"
+        "def main(args):\n    ap = argparse.ArgumentParser()\n    _validate(*(ap, args))\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main(None)\n",
+        False,
+    ),
+    "UNREADABLE: a parse in a lambda called through its name": (
+        "def main():\n    read = lambda: argparse.ArgumentParser().parse_args()\n    read()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        False,
+    ),
+    "UNREADABLE: a parse in a method of the file's own class": (
+        "class Cli:\n    def read(self):\n        return argparse.ArgumentParser().parse_args()\n"
+        "def main():\n    Cli().read()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        False,
+    ),
+    "UNREADABLE: a parse in a function handed on by reference": (
+        "def _parse():\n    return argparse.ArgumentParser().parse_args()\n"
+        "async def main():\n    await asyncio.to_thread(_parse)\n"
+        "async def _run():\n    async with call_log_run():\n        await main()\n"
+        "if __name__ == '__main__':\n    asyncio.run(_run())\n",
+        False,
+    ),
+    "UNREADABLE: error on a parser held in an attribute": (
+        "def main(cli):\n    cli.parser.error('no')\n"
+        "if __name__ == '__main__':\n    cli = Cli()\n"
+        "    with call_log_run_sync():\n        main(cli)\n",
+        False,
+    ),
+    "UNREADABLE: a seam that parses inline and calls none of the file's own": (
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        args = argparse.ArgumentParser().parse_args()\n        run(args)\n",
+        False,
+    ),
+    "UNREADABLE: a parse reached through an imported function": (
+        "from src.cli import read_arguments\n"
+        "def main():\n    args = read_arguments()\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        main()\n",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", PARSE_SHAPES)
+def test_a_parse_reached_inside_the_seam_is_found(shape):
+    source, inside = PARSE_SHAPES[shape]
+    assert bool(_exits_inside_the_seam(ast.parse(source))) is inside
+
+
+def test_each_exit_inside_the_seam_is_named():
+    source = (
+        "def _validate(ap, args):\n"
+        "    if args.n < 1:\n"
+        "        ap.error('n')\n"
+        "def main(argv=None):\n"
+        "    ap = argparse.ArgumentParser()\n"
+        "    args = ap.parse_args(argv)\n"
+        "    _validate(ap, args)\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        code = main(argparse.ArgumentParser().parse_known_args()[0])\n"
+    )
+
+    assert _exits_inside_the_seam(ast.parse(source)) == [
+        "line 3: `ap.error(...)` in `_validate`",
+        "line 6: `ap.parse_args(...)` in `main`",
+        "line 10: `argparse.ArgumentParser().parse_known_args(...)` in the seam's body",
+    ]
+
+
+def test_a_parse_inside_the_seam_fails_its_entry_point(monkeypatch):
+    """
+    The per-file test itself, on a planted entry point in the shape every
+    entry point that took arguments had before #462: ``main(argv)`` parsing,
+    called from the seam's body.
+    """
+    monkeypatch.setitem(TREES, "scripts/probe_zz_witness.py", ast.parse(
+        "import argparse\n"
+        "def main(argv=None):\n"
+        "    ap = argparse.ArgumentParser()\n"
+        "    args = ap.parse_args(argv)\n"
+        "    return 0\n"
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n        code = main()\n"
+        "    sys.exit(code)\n"
+    ))
+
+    with pytest.raises(AssertionError, match="from inside the call-log seam") as failure:
+        test_no_entry_point_parses_its_arguments_inside_the_seam("scripts/probe_zz_witness.py")
+    message = str(failure.value)
+    assert message.startswith("scripts/probe_zz_witness.py can leave through argparse's `SystemExit`")
+    assert "line 4: `ap.parse_args(...)` in `main`" in message

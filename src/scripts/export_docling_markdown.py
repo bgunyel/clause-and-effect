@@ -35,15 +35,22 @@ def _describe(text: str) -> str:
     return f"{len(text):,} chars, {text.count(chr(10)) + 1:,} lines"
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--force",
         action="store_true",
         help="overwrite an existing export whose content differs",
     )
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(args: argparse.Namespace) -> int:
     settings = get_settings()
     pdf_path = Path(settings.REGULATIONS_DIR) / "gdpr.pdf"
     out_path = Path(settings.REGULATIONS_DIR) / "gdpr.docling.md"
@@ -86,8 +93,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # The exit code leaves after the seam: a `sys.exit` inside it would read as
-    # a run that did not finish.
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
     with call_log_run_sync():
-        code = main()
+        code = main(arguments)
     sys.exit(code)

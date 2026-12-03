@@ -113,7 +113,12 @@ def _compare(vector_db: VectorDatabase, chunks: List[Chunk]) -> Dict[str, Any]:
     }
 
 
-def main(argv: List[str] | None = None) -> int:
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--check",
@@ -126,7 +131,10 @@ def main(argv: List[str] | None = None) -> int:
         default=None,
         help="snapshot to index (default: the newest in CHUNKS_DIR)",
     )
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(args: argparse.Namespace) -> int:
     setup_logging()
 
     settings = get_settings()
@@ -323,8 +331,11 @@ def _check(
 
 
 if __name__ == "__main__":
-    # The exit code leaves after the seam: a `sys.exit` inside it would read as
-    # a run that did not finish.
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
     with call_log_run_sync():
-        code = main()
+        code = main(arguments)
     sys.exit(code)

@@ -99,7 +99,12 @@ column exists for would return nothing. The report and dispose *are* in the
 ``finally``, so a Ctrl-C'd probe still reports and still returns its pooler
 connections. The seam never swallows: the body's exception, ``SystemExit``
 included, is re-raised. So an entry point calls ``sys.exit`` *after* the block,
-or its run reads as unfinished.
+or its run reads as unfinished, and parses its arguments *before* it (#462),
+because argparse leaves by ``SystemExit`` too: inside the block, ``--help`` or
+a refused flag waits for the warm-up and is followed by the report's lines.
+No row is left unfinished by it today, since the run row is written at the
+first call and a parse comes before any; the order does not lean on that, and
+``tests/test_call_log_run_adoption.py`` holds it.
 
 **Two context managers, not one that sniffs for a running loop.** The choice is
 the entry point author's, and ``async with`` on the sync one (or ``with`` on the

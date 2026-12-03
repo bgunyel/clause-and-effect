@@ -66,15 +66,23 @@ from src.logging_setup import setup_logging
 logger = logging.getLogger(__name__)
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed and validated. Called before the seam is entered
+    (#462), so ``--help``, an unknown flag and a refused ``--top-k`` leave
+    through argparse's ``SystemExit`` without warming up the call log.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="score only the first N cases")
     ap.add_argument("--top-k", type=int, default=max(DEFAULT_K),
                     help="retrieval depth; the reported cutoffs follow it")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.top_k < 1:
         ap.error("--top-k must be at least 1")
+    return args
 
+
+def main(args: argparse.Namespace) -> None:
     settings = get_settings()
     cases = load_tier1()
     articles = load_gdpr_articles()
@@ -148,5 +156,9 @@ if __name__ == "__main__":
     # report, silently, which is the failure this line exists to prevent. The
     # same holds for any import-time caller added under `src/`.
     setup_logging(stream=sys.stderr)
+    # Parsed before the seam, so `--help` or a refused argument leaves through
+    # argparse's `SystemExit` before the call log warms up and without the
+    # seam's report lines (#462).
+    arguments = parse_args()
     with call_log_run_sync():
-        main()
+        main(arguments)

@@ -107,7 +107,8 @@ patch when the log is enabled — unless the entry point measures the wire and
 passes `capture_attempts=False` — finishes the run and logs the exit report.
 Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
 and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
-call `sys.exit` after the block, not inside it. See
+call `sys.exit` after the block, not inside it, and parse arguments before it
+(#462). See
 `docs/design/llm-call-log.md` for what is built and what is still specification
 — the enrichment sweep (`src/db/sweep.py`) is built and has not yet swept a
 live row.
