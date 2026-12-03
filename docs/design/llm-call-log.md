@@ -407,7 +407,14 @@ that takes `adjudicate` through `judge.py` or `llm_call` through the judge's
 adapter is seen (#435 review round 1). The scope is read from disk, not the git
 index, so a probe not yet staged is governed. A third clause — nothing in scope calls `llm_call` or
 `llm_call_sync` except `src/eval/sufficiency/llm.py` — is the premise under
-which the derivation, which keys on `stage_call`, is exhaustive. The scope
+which the derivation, which keys on `stage_call`, is exhaustive. Because
+the derivation reads all of `src/` and `scripts/`, what it cannot name is
+refused across all of them, not only the scope: a `stage_call` call outside
+a module-level function's own body, and `stage_call` named other than as a
+callee, such as `stage_call.__call__(...)` or `partial(stage_call, ...)`.
+Outside the scope, a stage that reaches `stage_call` by a computed name,
+such as `getattr(llm, "stage_call")`, stays open: the lookup rules of clause
+4 would refuse benign uses there. The scope
 names the directories the rule governs; it is not an exemption list, and the
 stage tests under `tests/`, which call stages against fakes, are outside it.
 Mutation-checked by unwrapping one site, which turns it red.
@@ -1044,9 +1051,15 @@ All three wrappers — these two and `with_case` — are plain functions that
 refuse at the call. `with_deadline` refuses a bound that is not a positive
 finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
-every unstarted coroutine it holds as an argument, so nothing is reported as
-never awaited. An argument that is not a coroutine, such as a list of them,
-is still the caller's, and nothing in it is closed.
+every unstarted coroutine passed to it as an argument, transitively, so
+nothing is reported as never awaited. That includes one inside a tuple,
+list, set or dict value passed as an argument, so `with_deadline(0,
+run_all(my_list))` closes the coroutines in `my_list`: they were handed to
+the refused coroutine to run. Two things are left alone, because they are
+still the caller's: what a closure captures, and a wrapper's own argument
+that is not a coroutine, such as a list passed where a coroutine belongs. A
+parameter's default cannot be told from a passed argument, so a default
+that holds coroutines has them closed too.
 
 `tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
 net:
@@ -1081,7 +1094,8 @@ net:
     exception is the left side of `in sys.modules`.
   - a name computed at run time given to the lookups that take one:
     `import_module` or `__import__` on a computed or relative name, and
-    `sys.modules` read other than by a literal key or an `in` test.
+    `sys.modules` used other than by a literal key or an `in` test, a
+    write such as `sys.modules |= {k: fake}` included.
   - a namespace of a file's names: `globals()`, `locals()`, a bare
     `vars()`, `__builtins__`, a function's `__globals__`, and a frame's
     `f_globals`, `f_locals` and `f_builtins`. Also `eval`, `exec` and
@@ -1092,7 +1106,8 @@ net:
   Left open, and measured permitted: a name computed at run time given to
   any other resolver, such as `pkgutil.resolve_name(name)` or
   `pydoc.locate(name)`, and a module returned by a call that takes no name,
-  such as `inspect.getmodule(f)`. Also open, filed as #500: a read module
+  such as `inspect.getmodule(f)` or a search of `gc.get_objects()`. Also
+  open, filed as #500: a read module
   reached as an attribute of another module (`os.sys.modules`), or through
   a star import of one.
 

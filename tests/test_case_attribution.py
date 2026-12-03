@@ -410,6 +410,69 @@ def test_a_refused_argument_that_is_not_a_coroutine_is_not_looked_inside(refuse)
     pending[0].close()
 
 
+def test_a_refusal_leaves_what_a_closure_captured_alone():
+    """
+    #499 review round 2: on 3.13 an unstarted frame's locals include its free
+    variables, and walking them closed a ``pending`` list the refused
+    ``runner()`` had captured, never been handed. Only parameters are walked.
+    """
+    async def stage():
+        raise AssertionError("ran")
+
+    pending = [stage(), stage()]
+
+    async def runner():
+        return await asyncio.gather(*pending)
+
+    with pytest.raises(ValueError):
+        with_deadline(0, runner())
+
+    assert [inspect.getcoroutinestate(c) for c in pending] == ["CORO_CREATED", "CORO_CREATED"]
+    for c in pending:
+        c.close()
+
+
+async def _every_kind(a, /, b, *args, k, **kw):
+    return a, b, args, k, kw
+
+
+async def _captures(c):
+    return await (lambda: c)()  # a parameter that is also a closure's cell
+
+
+async def _gather_list(cs):
+    return cs
+
+
+_PENDING_DEFAULT: list = []
+
+
+async def _defaulted(cs=_PENDING_DEFAULT):
+    return cs
+
+
+@pytest.mark.parametrize("hand, count", [
+    (lambda c: _every_kind(c[0], c[1], c[2], k=c[3], z=c[4]), 5),
+    (lambda c: _captures(c[0]), 1),
+    # A list passed as an argument was handed to run, and is closed (#460 item 8).
+    (lambda c: _gather_list(list(c)), 2),
+    # The trade: a default is in the frame as though passed, and nothing on
+    # the coroutine reaches the function whose default it is.
+    (lambda c: (_PENDING_DEFAULT.extend(c), _defaulted())[1], 1),
+], ids=["every-parameter-kind", "parameter-in-a-cell", "a-list-argument", "a-default"])
+def test_a_refusal_closes_what_every_kind_of_parameter_holds(hand, count):
+    async def stage():
+        raise AssertionError("ran")
+
+    held = [stage() for _ in range(count)]
+
+    with pytest.raises(ValueError):
+        with_deadline(0, hand(held))
+    _PENDING_DEFAULT.clear()
+
+    assert [inspect.getcoroutinestate(c) for c in held] == ["CORO_CLOSED"] * count
+
+
 def test_with_deadline_refuses_a_task_at_the_call(rows):
     async def main():
         task = asyncio.ensure_future(_one("early"))
@@ -743,6 +806,17 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # caught by clause 2, and the wrap there is where case identity, unpacked away
 # from the stages for blinding, is re-attached for the log.
 #
+# Phase 1 reads every module under `src/` and `scripts/`, so what it cannot
+# name is reported over all of them, not only the governed scope: a
+# `stage_call` call outside a module-level function's own body, and
+# `stage_call` named other than as a callee — `stage_call.__call__(...)`,
+# `partial(stage_call, ...)` — which a call-keyed derivation does not read as
+# one (#499 review round 2). The six lookup rules of clause 4 stay in the
+# governed scope: outside it they refuse benign uses (`Model.__table__` in
+# `src/db/repos/`, the capture layer's frame reads), so a stage under `src/`
+# but outside `src/eval/` that reaches `stage_call` by a computed name,
+# `getattr(llm, 'stage_call')`, is one phase 1 cannot name, and is open.
+#
 # **Clause 2**: a call to an entry point may appear only as the coroutine
 # argument of a call to `with_case` — its second positional argument, or
 # `coro=`. An argument, not a block body, so it is one structural property.
@@ -806,8 +880,8 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     sys.modules`, which reads nothing;
 #   - a name computed at run time, given to the lookups that take one:
 #     `import_module` and `__import__` on a computed name or a relative one
-#     (`package`, `level`), and `sys.modules` read other than by a literal
-#     key or an `in` test;
+#     (`package`, `level`), and `sys.modules` used other than by a literal
+#     key or an `in` test, a write such as `sys.modules |= {k: fake}` included;
 #   - a namespace of a file's names, whose keys are names: `globals()`,
 #     `locals()`, a bare `vars()`, `__builtins__`, a function's
 #     `__globals__`, a frame's `f_globals`, `f_locals` and `f_builtins`; and
@@ -823,7 +897,8 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   **Left open, measured permitted**: a name computed at run time given to
 #   a resolver the fourth rule does not name — `pkgutil.resolve_name(name)`,
 #   `pydoc.locate(name)` — and a module returned by a call that takes no
-#   name, `inspect.getmodule(f)`; and, filed as #500, a read module reached
+#   name, `inspect.getmodule(f)` or a search of `gc.get_objects()`; and, filed
+#   as #500, a read module reached
 #   as an attribute of another module (`os.sys.modules`) or through a star
 #   import of one.
 #
@@ -1219,13 +1294,23 @@ def _entry_points(sources: list[_Source]) -> set[str]:
 
 
 def _unnameable_stage_calls(sources: list[_Source]) -> list[str]:
-    """``stage_call`` sites phase 1 cannot name: outside any module-level function's own body."""
+    """
+    ``stage_call`` sites phase 1 cannot name, over every file it reads: a call
+    outside any module-level function's own body, and ``stage_call`` named
+    other than as a callee — ``stage_call.__call__(...)``, ``partial(stage_call,
+    ...)`` — which phase 1, keying on calls, does not read as one (#499 review
+    round 2: clause 3 refuses these in the governed scope only, and phase 1
+    reads all of ``src/``). The judge's adapter included: it defines
+    ``stage_call`` and names it nowhere else.
+    """
     named = {id(c) for s in sources for node in s.functions().values() for c in _own_calls(node)}
-    return [
-        f"{s.path}:{c.lineno}"
-        for s in sources for c in s.calls()
-        if s.qualify(c.func) == STAGE_CALL and id(c) not in named
-    ]
+    return sorted(
+        [
+            f"{s.path}:{c.lineno}"
+            for s in sources for c in s.calls()
+            if s.qualify(c.func) == STAGE_CALL and id(c) not in named
+        ] + [ref for s in sources for ref in _uncalled(s, {STAGE_CALL})]
+    )
 
 
 def _sites(sources: list[_Source], entries: set[str]):
@@ -1473,18 +1558,21 @@ def _unreadable(s: _Source):
         if isinstance(node, ast.Name) and node.id == "__builtins__" and node.id not in s.names:
             yield node.lineno, node.col_offset, "__builtins__ cannot be read"
             continue
+        # `sys.modules` in any context: a write (`sys.modules |= {k: fake}`,
+        # `sys.modules = ...`) is a Store, and poisons the imports after it
+        # (#499 review round 2).
+        if isinstance(node, (ast.Name, ast.Attribute)) and s.qualify(node) == "sys.modules":
+            key = parent.slice if isinstance(parent, ast.Subscript) and parent.value is node else None
+            # A literal key is read; one naming a read module, the string net refuses.
+            if _literal(key) is None and not (
+                isinstance(parent, ast.Compare) and node in parent.comparators
+                and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
+            ):
+                yield (node.lineno, node.col_offset,
+                       "sys.modules used other than by a literal key cannot be read")
+            continue
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             called = isinstance(parent, ast.Call) and parent.func is node
-            if s.qualify(node) == "sys.modules":
-                key = parent.slice if isinstance(parent, ast.Subscript) and parent.value is node else None
-                # A literal key is read; one naming a read module, the string net refuses.
-                if _literal(key) is None and not (
-                    isinstance(parent, ast.Compare) and node in parent.comparators
-                    and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
-                ):
-                    yield (node.lineno, node.col_offset,
-                           "sys.modules read other than by a literal key cannot be read")
-                continue
             if _builtin(s, node, _CODE_FROM_STRINGS):
                 yield node.lineno, node.col_offset, f"{ast.unparse(node)} cannot be read"
                 continue
@@ -1760,6 +1848,50 @@ def test_the_matcher_finds_a_stage_function_used_by_reference(probe):
     assert _references(sources, _entry_points(sources)) == ["scripts/probe.py:3"]
 
 
+_HELPER_HEAD = "import functools\nfrom src.eval.sufficiency.llm import stage_call\n"
+
+
+@pytest.mark.parametrize("helper, expected", [
+    # The control: a call in a module-level function's own body, which phase 1 names.
+    ("async def helper(q):\n"
+     "    return await stage_call(None, q, model_params={}, stage='A2')\n",
+     []),
+    # Outside any module-level function's own body.
+    ("STARTED = stage_call(None, 'q', model_params={}, stage='A2')\n",
+     ["src/clause_and_effect/x.py:3"]),
+    ("async def helper(q):\n"
+     "    async def inner():\n"
+     "        return await stage_call(None, q, model_params={}, stage='A2')\n"
+     "    return await inner()\n",
+     ["src/clause_and_effect/x.py:5"]),
+    # #499 review round 2: named other than as a callee, outside the governed
+    # scope, where clause 3 does not reach; measured `[]` at e3f50a0.
+    ("async def helper(q):\n"
+     "    return await stage_call.__call__(None, q, model_params={}, stage='A2')\n",
+     ["src/clause_and_effect/x.py:4"]),
+    ("async def helper(q):\n"
+     "    return await functools.partial(stage_call, None)(q, model_params={}, stage='A2')\n",
+     ["src/clause_and_effect/x.py:4"]),
+])
+def test_phase_1_names_every_stage_call_in_every_file_it_reads(helper, expected):
+    """
+    Phase 1 reads all of ``src/`` and ``scripts/`` and keys on calls to
+    ``stage_call`` in a module-level function's own body; anything else is a
+    stage it cannot name, and is reported wherever it is, governed or not.
+    """
+    sources = _sources({
+        JUDGE_ADAPTER: _ADAPTER,
+        "src/clause_and_effect/x.py": _HELPER_HEAD + helper,
+        "scripts/probe.py": (
+            "from src.clause_and_effect.x import helper\n"
+            "async def main():\n"
+            "    await helper('q')\n"
+        ),
+    })
+
+    assert _unnameable_stage_calls(sources) == expected
+
+
 @pytest.mark.parametrize("probe, expected", [
     ("from src.llm.call import llm_call\n"
      "async def main():\n"
@@ -1966,6 +2098,19 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
       "scripts/probe.py:7: __globals__ cannot be read",
       "scripts/probe.py:8: f_globals cannot be read",
       "scripts/probe.py:9: f_locals cannot be read"]),
+    # #499 review round 2: a write to `sys.modules` under a computed key, a
+    # Store the branch did not read, poisons the imports after it; measured
+    # `[]` at e3f50a0 for `|=`. A literal key is read, as for a read.
+    ("import sys\n"
+     "def poison(k, fake):\n"
+     "    sys.modules |= {k: fake}\n"
+     "    sys.modules = dict(sys.modules)\n"
+     "    del sys.modules[k]\n"
+     "    sys.modules['json'] = fake\n",
+     ["scripts/probe.py:3: sys.modules used other than by a literal key cannot be read",
+      "scripts/probe.py:4: sys.modules used other than by a literal key cannot be read",
+      "scripts/probe.py:4: sys.modules used other than by a literal key cannot be read",
+      "scripts/probe.py:5: sys.modules used other than by a literal key cannot be read"]),
     # The controls: a module that is not one the net reads, by any of these,
     # and a membership test, which reads nothing.
     ("import importlib\n"
@@ -2229,7 +2374,7 @@ def _deadline_sources(body: str) -> list[_Source]:
     ("import sys\n"
      "async def cell(c):\n"
      "    await sys.modules.get('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:7: sys.modules read other than by a literal key cannot be read",
+     ["scripts/probe.py:7: sys.modules used other than by a literal key cannot be read",
       "scripts/probe.py:7: the string 'asyncio' names a module the net reads"]),
     ("async def cell(c):\n"
      "    await globals()['asyncio'].wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
@@ -2252,7 +2397,7 @@ def _deadline_sources(body: str) -> list[_Source]:
      "def describe():\n"
      "    return asyncio.__name__, sys.modules[__name__]\n",
      ["scripts/probe.py:7: __name__ on asyncio cannot be read",
-      "scripts/probe.py:7: sys.modules read other than by a literal key cannot be read"]),
+      "scripts/probe.py:7: sys.modules used other than by a literal key cannot be read"]),
     # Another module by a string, and the module by a dotted name, are read.
     ("import importlib\n"
      "import sys\n"
