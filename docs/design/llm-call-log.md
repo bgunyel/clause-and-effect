@@ -1099,7 +1099,9 @@ net:
     is refused too, and so is any import in a class body.
   - a dunder attribute of such a module or of anything in one, such as
     `asyncio.__dict__` or `stage_call.__call__`; and an attribute of
-    anything in one that is not itself a module, named at run time.
+    anything named at run time, a local's included, since a computed name
+    may be a namespace attribute. A plain `getattr(obj, k)` is refused with
+    it.
   - a str or bytes literal that is exactly the name of such a module or of
     anything in one (`'asyncio'`, `'src.llm.call'`, `'asyncio:wait_for'`), or
     the path of a file under `src/` or `scripts/`, whatever it is given to:
@@ -1157,8 +1159,8 @@ net:
   `scripts/`. So a star import is refused in every file under `src/` and
   `scripts/`; there were none when this was written. And a name the
   resolver binds may not be bound again in its governed file by a binding
-  it does not read: a parameter, an assignment it cannot resolve, a loop
-  target, a nested `def`, an `except ... as`. The table is one per file, so
+  it does not read: a parameter, a type parameter, an assignment it cannot
+  resolve, a loop target, a nested `def`, an `except ... as`. The table is one per file, so
   `def cell(c, with_case=fake)` read `with_case` as the wrapper.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
@@ -1170,9 +1172,13 @@ net:
   another file may put a function that runs code under the name. Writes are
   read in every spelling the attribute rules read: `module.f = ...`, `del`,
   `setattr` or `delattr`, `vars(module)["f"]` or `module.__dict__["f"]`, and
-  `module.f.__code__ = ...`. Outside the governed scope two stay open: a
-  write whose attribute is named at run time, and a reflection tool under a
-  name the resolver does not read, such as `sa = setattr`. Anything else
+  `module.f.__code__ = ...`, matched by the defining name, so a write
+  through a re-export counts. Outside the governed scope the rule is that a
+  write is seen only in those spellings, with a literal attribute name and
+  the tool under a name the resolver reads; any other spelling stays open,
+  such as a computed attribute, `sa = setattr`, `globals()["f"] = ...` in
+  the defining module, or `vars(m).update(f=...)`. In the governed scope
+  the lookup rules refuse each of those. Anything else
   on the way may run code at once, outside the declaration. A helper `async def` that stores
   the coroutine it is given instead of awaiting it is still read as
   create-only. The stored coroutine then runs after the wrapper has finished,

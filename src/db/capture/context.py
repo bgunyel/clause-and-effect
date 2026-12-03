@@ -620,7 +620,11 @@ def _close_unstarted(coro: object) -> None:
     frame as though it had been passed, so ``async def runner(cs=PENDING)``
     closes ``PENDING``'s coroutines. Nothing on the coroutine reaches the
     function whose defaults they are, and a default holding coroutines,
-    which can be awaited once, is already broken on the second call.
+    which can be awaited once, is already broken on the second call. Nor
+    can it tell a coroutine already handed to ``asyncio.create_task``: it
+    stays ``CORO_CREATED`` until the loop first steps it, so one passed
+    inside a container is closed under a live Task, as :func:`with_case`
+    says of one passed directly.
     """
     if not inspect.iscoroutine(coro) or inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
         return

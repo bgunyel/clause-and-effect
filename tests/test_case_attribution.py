@@ -920,8 +920,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     alias, and any import (`class K: from asyncio import wait_for`);
 #   - a dunder attribute of such a module or of anything in one,
 #     `asyncio.__dict__`, `stage_call.__call__` and `from asyncio import
-#     __dict__` among them; and an attribute of anything in one, not itself a
-#     module, named at run time, `getattr(asyncio.Timeout, k)`;
+#     __dict__` among them; and an attribute of anything named at run time,
+#     `getattr(asyncio.Timeout, k)` or `getattr(g, k)` on a local — when the
+#     name is computed, nothing says it is not a namespace attribute (#499
+#     review round 6). The trade: a plain `getattr(obj, k)` is refused too;
+#     none is used in scope;
 #   - a string literal, str or bytes, that is exactly the name of such a
 #     module or of anything in one — `'asyncio'`, `'src.llm.call'`,
 #     `'asyncio:wait_for'` — or the path of a file under `src/` or
@@ -1049,6 +1052,7 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # There were none in the pool when written, and the refusal closes #500's
 # `from asyncio import *` with it. And a name the resolver binds may not be
 # bound again in its file by any site it does not read — a parameter, a
+# type parameter (`async def cell[with_case](c)`, #499 review round 6), a
 # store it cannot resolve, a loop target, a nested `def`, an `except ... as`
 # — since its table is one per file and a claim about a scope read off it is
 # unchecked: `def cell(c, with_case=fake)` read `with_case` as the wrapper,
@@ -1127,7 +1131,8 @@ def _binding_sites(tree: ast.AST):
     (node, name, kind) for every place a name is bound in a file, at any
     depth and of any kind: a ``def`` or ``class``, an import, a plain store or
     delete (an assignment, a loop or ``with`` target, a walrus, a comprehension
-    variable), a parameter, an ``except ... as``, a ``match`` capture. What a
+    variable, a ``type`` alias), a parameter, a type parameter, an ``except ...
+    as``, a ``match`` capture. What a
     claim about one name in one scope has to be checked against, since the
     resolver's table is one per file (#499 review round 4).
     """
@@ -1148,6 +1153,14 @@ def _binding_sites(tree: ast.AST):
             yield node, node.name, "match capture"
         elif isinstance(node, ast.MatchMapping) and node.rest:
             yield node, node.rest, "match capture"
+        elif isinstance(node, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)):
+            # PEP 695: `async def cell[with_case](c)` binds `with_case` in
+            # `cell`, and clause 2 read the site as wrapped (#499 review round
+            # 6). With this, every field the 3.13 grammar types `identifier`
+            # that binds is read; the rest — an attribute, a keyword, a
+            # `MatchClass` attribute, a module, `global`/`nonlocal`, which
+            # declare and do not bind — name no binding.
+            yield node, node.name, "type parameter"
 
 
 class _Source:
@@ -1378,10 +1391,17 @@ class _Pool:
         an attribute of `f` itself, `module.f.__code__ = ...`, which changes
         what it runs without rebinding it (#499 review rounds 4 and 5).
 
-        **Open outside the governed scope**, where the lookup rules do not
-        run: a write whose attribute is named at run time, and a reflection
-        tool under a name the resolver does not read (`sa = setattr`). In the
-        governed scope both are refused.
+        Matched by the defining name, not the spelling, so a write through a
+        re-export is one (#499 review round 6).
+
+        **The rule outside the governed scope**, where the lookup rules do not
+        run: a write over an `async def` is seen only in the spellings
+        :func:`_attribute_accesses` reads, with a literal attribute name and
+        the tool reached under a name the resolver reads. Any other spelling
+        stays open, and reads as declared — a computed attribute, `sa =
+        setattr`, `globals()["f"] = ...` or `sys.modules[__name__].f = ...` in
+        the defining module, `vars(m).update(f=...)` among them. In the
+        governed scope each of those is refused by the lookup rules.
         """
         for s in sources:
             for _, owner, attr, how in _attribute_accesses(s):
@@ -1391,7 +1411,11 @@ class _Pool:
                     continue
                 self.coroutine_functions.discard(name)  # an attribute of `f` itself
                 if attr is not None:
-                    self.coroutine_functions.discard(f"{name}.{attr}")
+                    # The defining name, not the spelling: a write through a
+                    # re-export (`reexp.wrap = print`, `reexp` importing
+                    # `wrap` from `util3`) is a write over `util3.wrap` (#499
+                    # review round 6). `name` is canonical already: `qualify`.
+                    self.coroutine_functions.discard(self.canonical(f"{name}.{attr}"))
 
     def binds(self, module: str, name: str, seen: frozenset = frozenset()) -> bool:
         source = self.by_module.get(module)
@@ -1938,8 +1962,8 @@ def _unreadable_attributes(s: _Source):
     The attribute rules, each read once over :func:`_attribute_accesses`, so
     every rule holds for every spelling: a namespace attribute of anything; a
     dunder attribute of a read module or of anything in one; a write over an
-    attribute of one; and, on anything in one that is not itself a module, an
-    attribute named at run time (a module is refused as a value already).
+    attribute of one; and an attribute of anything named at run time, a read
+    module excepted, which is refused as a value already.
     """
     for node, owner, attr, how in _attribute_accesses(s):
         by_string = isinstance(node, (ast.Call, ast.Subscript))
@@ -1951,8 +1975,13 @@ def _unreadable_attributes(s: _Source):
                 continue  # their own rule, in any context
         line, column = node.lineno, node.col_offset
         if attr is None:
-            if name is not None and not (isinstance(owner, ast.expr) and _read_module(s, owner)):
-                yield line, column, f"an attribute of {name} named at run time cannot be read"
+            # On any owner: when the name is computed, nothing says it is not
+            # a namespace attribute — `getattr(g, k)` with `k = "__globals__"`
+            # (#499 review round 6). A read module is refused as a value
+            # already, and is not reported twice.
+            if not (isinstance(owner, ast.expr) and _read_module(s, owner)):
+                what = name if name is not None else ast.unparse(owner)
+                yield line, column, f"an attribute of {what} named at run time cannot be read"
             continue
         if attr in _NAMESPACE_ATTRS:
             if not by_string:  # the string net reports the string spellings
@@ -2469,7 +2498,8 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
      "    return getattr(sys.modules['__main__'], n)\n"
      "if __name__ == '__main__' or '__main__' != __name__:\n"
      "    main('x')\n",
-     ["scripts/probe.py:3: the string '__main__' names a module the net reads"]),
+     ["scripts/probe.py:3: an attribute of sys.modules['__main__'] named at run time cannot be read",
+      "scripts/probe.py:3: the string '__main__' names a module the net reads"]),
     # #499 review round 4, class D2: "unbound here" read off the file-wide
     # table, so an import of the name in another function turned the builtin
     # check off; measured `[]` at 72bbb04. The binding is refused, and a bare
@@ -2667,6 +2697,22 @@ _UTIL = "def timeout(x):\n    return x\ndef dumps(x):\n    return x\n"
      "except Exception as timeout:\n"
      "    pass\n",
      ["scripts/probe.py:4: timeout is bound here (except), which the resolver does not read"]),
+    # #499 review round 6: PEP 695 type parameters, a binding kind the sites
+    # did not read — `with_case` as one read as the wrapper, and clause 2
+    # reported the site wrapped; measured at 2d94d3b. All three kinds.
+    ("from src.db.capture.context import with_case\n"
+     "from src.eval.sufficiency.stage_x import tag_claims\n"
+     "async def cell[with_case](c):\n"
+     "    await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:3: with_case is bound here (type parameter), which the resolver does not read"]),
+    ("from asyncio import timeout\n"
+     "from scripts.util import dumps\n"
+     "class Box[*timeout]:\n"
+     "    pass\n"
+     "def f[**dumps]():\n"
+     "    pass\n",
+     ["scripts/probe.py:3: timeout is bound here (type parameter), which the resolver does not read",
+      "scripts/probe.py:5: dumps is bound here (type parameter), which the resolver does not read"]),
 ])
 def test_a_name_bound_to_two_targets_in_one_governed_file_is_refused(probe, expected):
     """
@@ -2755,7 +2801,15 @@ _MATRIX_HEAD = "import asyncio\nimport builtins\nfrom builtins import getattr as
     pytest.param("    return asyncio.Timeout.__dict__[k]\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read", "scripts/probe.py:7: an attribute of asyncio.Timeout named at run time cannot be read"], id="computed __dict__"),
     pytest.param("    return getattr(asyncio, k)\n", ["scripts/probe.py:7: getattr on asyncio cannot be read"], id="computed on a module: the value rule, once"),
     pytest.param("    return asyncio.Timeout.reschedule, getattr(asyncio.Timeout, 'reschedule')\n", [], id="control read member"),
-    pytest.param("    v.attr = 1\n    setattr(v, 'b', 2)\n    return getattr(v, k), vars(v)['c']\n", [], id="control local"),
+    pytest.param("    v.attr = 1\n    setattr(v, 'b', 2)\n    return getattr(v, 'a'), vars(v)['c']\n", [], id="control local"),
+    # #499 review round 6: a computed name on any owner, since nothing says it
+    # is not a namespace attribute — `getattr(g, k)`, `k == "__globals__"` at
+    # run time; measured `[]` at 2d94d3b. The trade: `getattr(v, k)` on a
+    # plain local is refused with it (0 in scope when written).
+    pytest.param("    g = lambda: 0\n    return getattr(g, k)[v].wait_for, vars(v)[k]\n",
+                 ["scripts/probe.py:8: an attribute of g named at run time cannot be read",
+                  "scripts/probe.py:8: an attribute of v named at run time cannot be read"],
+                 id="computed on a local"),
     # A fifth spelling of the namespace attributes: any other tool given the
     # name as a string, refused by the string.
     pytest.param("    import operator, inspect\n    return operator.attrgetter('f_globals'), inspect.getattr_static(cell, '__builtins__')\n",
@@ -3201,8 +3255,13 @@ def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, exp
      ["scripts/probe.py:10: scripts.probe._run"]),
     ({"src/clause_and_effect/z.py": "from scripts import util3\ndef f(c):\n    return c\nutil3.wrap.__code__ = f.__code__\n"},
      ["scripts/probe.py:10: scripts.probe._run"]),
-    # Open outside the governed scope, and named so: a computed attribute,
-    # and the tool under a name the resolver does not read.
+    # #499 review round 6: through a re-export, matched by the defining name
+    # and not the spelling; measured `[]` at 2d94d3b.
+    ({"scripts/reexp.py": "from scripts.util3 import wrap\n",
+      "src/clause_and_effect/z.py": "from scripts import reexp\nreexp.wrap = print\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    # Open outside the governed scope: a write in any spelling
+    # `_attribute_accesses` does not read. Two examples, not the boundary.
     ({"src/clause_and_effect/z.py": "from scripts import util3\ndef f(k):\n    setattr(util3, k, print)\n"}, []),
     ({"src/clause_and_effect/z.py": "from scripts import util3\nsa = setattr\nsa(util3, 'wrap', print)\n"}, []),
 ])
