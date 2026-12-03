@@ -442,7 +442,7 @@ class _Batch(dict):
     lambda c: _Batch(a=c).run(),
     lambda c: _gather_list(collections.deque([c])),
 ], ids=["dict-subclass-as-self", "deque"])
-def test_a_refusal_looks_inside_the_four_container_types_only(make):
+def test_a_refusal_looks_inside_the_named_container_types_only(make):
     """
     #499 review round 3: ``_Batch(dict)``, passed as ``self``, had its
     coroutines closed; a subclass may run code when iterated, and is an
@@ -900,7 +900,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   outright (#499 review round 3). Refused,
 #   by six rules rather than a list of tools (#499 review round 1):
 #   - such a module used as a value — passed to `getattr`, `vars`,
-#     `inspect.getmembers` or any call, stored, annotated — except a plain
+#     `inspect.getmembers` or any call, stored, annotated — or written over:
+#     an attribute of it, or of anything in it, assigned or deleted
+#     (`asyncio.wait_for = fake`, `del context.with_case`), after which every
+#     use elsewhere is still read as the original (#499 review round 4).
+#     Excepted is a plain
 #     `x = module` alias at module level or in a function that the resolver
 #     recorded as that module: it reads aliases in one pass, so an alias of an
 #     alias bound deeper in the tree (`b = a` before the `if` that binds `a =
@@ -923,7 +927,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   - a namespace of a file's names, whose keys are names: `globals()`,
 #     `locals()`, a bare `vars()`, `__builtins__`, a function's
 #     `__globals__`, a frame's `f_globals`, `f_locals` and `f_builtins`; and
-#     `eval`, `exec` and `compile`, which run names out of a string;
+#     `eval`, `exec` and `compile`, which run names out of a string. A bare
+#     one of these names is the builtin wherever it is, and binding one
+#     anywhere in the file is refused: "unbound here" read off the file-wide
+#     table let an import of `vars` in one function turn the check off in
+#     every other (#499 review round 4);
 #   - `import_module`, `__import__`, `globals`, `locals` and `vars` named
 #     other than as a call's callee (`partial(importlib.import_module, x)`).
 #   Each refuses a benign use too — `asyncio.__name__`,
@@ -948,10 +956,13 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # - **Clause 5, coverage.** Every path from a root to a stage site crosses a
 #   wrapper: a use is *declared* when it is called, and its call reaches a
 #   wrapper's coroutine argument through nothing but calls that only *create*
-#   a coroutine — a module-level `async def` with no decorator and no other
-#   binding of its name in its file, `with_case`, or the two wrappers. A
-#   decorator or a later `f = wrap(f)` may put a function that runs code
-#   under the name (#499 review round 3). Anything else on the way may run code at once, outside the
+#   a coroutine — a module-level `async def` with no decorator, no other
+#   binding of its name in its file of any kind, and no write to it from any
+#   file, `with_case`, or the two wrappers. A decorator, a later `f =
+#   wrap(f)`, `def`, `class` or decorated `async def` of the name, or
+#   `module.f = ...` elsewhere may put a function that runs code under the
+#   name; checked by name, since two `def`s of one name are one dotted target
+#   (#499 review rounds 3 and 4). Anything else on the way may run code at once, outside the
 #   declaration: `without_deadline(ensure_future(main()))` schedules a Task
 #   in the caller's context before the wrapper's coroutine starts. A
 #   module-level function *reaches undeclared* when its own body uses an entry
@@ -1002,14 +1013,20 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # that one (#460 item 3, measured). Such a name is refused in a governed file,
 # over three of the four kinds of binding the resolver reads — imports,
 # module-level `def`s and `class`es, and `x = y` aliases; a parameter, a loop
-# target or a nested `def` is no binding it reads, and is not counted. The
+# target or a nested `def` is no binding it reads, and is not compared here;
+# of a name the resolver binds, it is refused, below. The
 # fourth, a star import, binds names no check here lists — of a module outside
 # the pool, names the resolver cannot know either — so a star import is
 # refused in every file the pool reads (#499 review round 3, class E: a
 # deferred `from scripts.util import timeout` won over a star's asyncio
 # `timeout`, and the twice-bound check, not reading stars, saw one binding).
 # There were none in the pool when written, and the refusal closes #500's
-# `from asyncio import *` with it. None was, over 33
+# `from asyncio import *` with it. And a name the resolver binds may not be
+# bound again in its file by any site it does not read — a parameter, a
+# store it cannot resolve, a loop target, a nested `def`, an `except ... as`
+# — since its table is one per file and a claim about a scope read off it is
+# unchecked: `def cell(c, with_case=fake)` read `with_case` as the wrapper,
+# and clause 2 reported its site wrapped (#499 review round 4). None was, over 33
 # files and 701 bindings, 474 of them imports, when written. **The
 # trade**: a deliberate shadow is refused although benign — a later binding
 # that the use really does run, or a local import of another `dumps` — and a
@@ -1079,6 +1096,34 @@ def _module_of(path: str) -> tuple[str, bool]:
     return dotted, False
 
 
+def _binding_sites(tree: ast.AST):
+    """
+    (node, name, kind) for every place a name is bound in a file, at any
+    depth and of any kind: a ``def`` or ``class``, an import, a plain store or
+    delete (an assignment, a loop or ``with`` target, a walrus, a comprehension
+    variable), a parameter, an ``except ... as``, a ``match`` capture. What a
+    claim about one name in one scope has to be checked against, since the
+    resolver's table is one per file (#499 review round 4).
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+            yield node, node.name, "definition"
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    yield node, alias.asname or alias.name.split(".")[0], "import"
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            yield node, node.id, "store"
+        elif isinstance(node, ast.arg):
+            yield node, node.arg, "parameter"
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield node, node.name, "except"
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield node, node.name, "match capture"
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            yield node, node.rest, "match capture"
+
+
 class _Source:
     """One file: its tree, its module name, and what each local name resolves to."""
 
@@ -1092,10 +1137,8 @@ class _Source:
         }
         self.names: dict[str, str] = {}
         self.stars: list[str] = []
-        self.stored = {
-            node.id for node in ast.walk(self.tree)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-        }
+        self.sites = list(_binding_sites(self.tree))
+        self.binding_count = collections.Counter(name for _, name, _ in self.sites)
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for name, target in self._imported(node):
@@ -1157,6 +1200,19 @@ class _Source:
                 yield node.lineno, node.col_offset, node.name, "definition", f"{self.module}.{node.name}"
             elif (alias := _alias(node)) and (target := self._local(node.value)) is not None:
                 yield node.lineno, node.col_offset, alias, "alias", target
+
+    @property
+    def read_binding_nodes(self) -> list[ast.AST]:
+        """The binding sites :meth:`_bindings` reads, as :func:`_binding_sites` yields them."""
+        nodes = []
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                nodes.append(node)
+            elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and self.parent.get(node) is self.tree:
+                nodes.append(node)
+            elif _alias(node) and self._local(node.value) is not None:
+                nodes.append(node.targets[0])
+        return nodes
 
     def _local(self, expr: ast.expr) -> str | None:
         """The dotted name an expression spells through this file's bindings alone."""
@@ -1275,17 +1331,40 @@ class _Pool:
             ".".join(m.split(".")[:i]) for m in self.by_module for i in range(1, m.count(".") + 2)
         }
         # A module-level `async def` only creates a coroutine when called —
-        # unless a decorator, or a later `f = wrap(f)`, put something else
-        # under its name, which may run code at the call (`call_log_run` is
-        # an `@asynccontextmanager`). Those are not read through (#499 review
-        # round 3, a sibling of class D: a pass granted on a claim, "this name
-        # is that async def", the code never checked).
+        # unless something else is put under its name, which may run code at
+        # the call: a decorator (`call_log_run` is an `@asynccontextmanager`),
+        # any other binding of the name anywhere in its file — `f = wrap(f)`,
+        # a later `def` or `class` of the name, a decorated redefinition —
+        # or a write to `module.f` from any file (:meth:`forget_written`).
+        # Keyed by the name, not the node: two `def`s of one name are one
+        # dotted target, and each node alone looked like the only one (#499
+        # review rounds 3 and 4, class D: a pass granted on the claim "this
+        # name is that async def", which the code never checked).
         self.coroutine_functions = {
             f"{s.module}.{node.name}"
             for s in sources for node in s.tree.body
             if isinstance(node, ast.AsyncFunctionDef) and not node.decorator_list
-            and node.name not in s.stored
+            and s.binding_count[node.name] == 1
         }
+
+    def forget_written(self, sources: list["_Source"]) -> None:
+        """
+        Drop a coroutine function another file writes over: `module.f = ...`,
+        `del module.f`, or `setattr(module, "f", ...)` with a literal name.
+        A computed name outside the governed scope stays open, with the
+        lookup rules that would refuse it there.
+        """
+        for s in sources:
+            for node in ast.walk(s.tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    self.coroutine_functions.discard(s.qualify(node))
+                elif (
+                    isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "setattr" and len(node.args) >= 2
+                    and (attr := _literal(node.args[1])) is not None
+                    and (owner := s.qualify(node.args[0])) is not None
+                ):
+                    self.coroutine_functions.discard(f"{owner}.{attr}")
 
     def binds(self, module: str, name: str, seen: frozenset = frozenset()) -> bool:
         source = self.by_module.get(module)
@@ -1337,6 +1416,7 @@ def _sources(texts: dict[str, str]) -> list[_Source]:
     pool = _Pool(sources)
     for s in sources:
         s.pool = pool
+    pool.forget_written(sources)
     return sources
 
 
@@ -1465,6 +1545,17 @@ def _twice_bound(sources: list[_Source]) -> list[str]:
                 first[name] = key, target
             elif not _same_target(first[name][0], key):
                 found.append(f"{s.path}:{line}: {name} is bound to {first[name][1]} and to {target}")
+        # A name the resolver binds, bound again by a site it does not read: a
+        # parameter, a store it cannot resolve, a loop target, a nested
+        # `def`. The table is one per file, so `def cell(c, with_case=fake)`
+        # read `with_case` as the wrapper (#499 review round 4, a sibling of
+        # class D the sweep found).
+        read = {id(node) for node in s.read_binding_nodes}
+        found.extend(
+            f"{s.path}:{node.lineno}: {name} is bound here ({kind}), which the resolver does not read"
+            for node, name, kind in s.sites
+            if name in s.names and id(node) not in read
+        )
     return found
 
 
@@ -1564,6 +1655,9 @@ _NAMESPACE_ATTRS = {"__globals__", "__builtins__", "f_globals", "f_locals", "f_b
 # The modules that hold a lookup tool: reached by a dotted name only, so the
 # tool itself cannot be fetched by a name computed at run time.
 _LOOKUP_MODULES = {"importlib", "sys", "builtins"}
+# The builtins the net reads by their bare name. Binding one of these names
+# anywhere in a governed file is refused, so a bare name is always the builtin.
+_SHADOWING = _NAMESPACES | _CODE_FROM_STRINGS | {"__import__", "__builtins__"}
 # The script being run, under the name it runs as: its namespace by another
 # name than `globals()` (#499 review round 3), and a module the resolver
 # cannot place, since which file is `__main__` is decided at run time.
@@ -1583,8 +1677,15 @@ _NAMES_A_READ_MODULE = re.compile(
 
 
 def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
-    """Whether ``func`` is one of the builtins ``names``: bare and unbound here, or through ``builtins``."""
-    if isinstance(func, ast.Name) and func.id not in s.names:
+    """
+    Whether ``func`` is one of the builtins ``names``: bare, or through
+    ``builtins``. A bare name is the builtin whatever the file binds, since
+    binding one of these names is itself refused (:data:`_SHADOWING`): the
+    file-wide table said "unbound here" for a scope it does not describe,
+    and an import of ``vars`` in one function turned the check off in every
+    other (#499 review round 4, class D2).
+    """
+    if isinstance(func, ast.Name):
         return func.id in names
     return s.qualify(func) in {f"builtins.{n}" for n in names}
 
@@ -1648,6 +1749,9 @@ def _unreadable(s: _Source):
     by a dotted name the resolver reads: the six rules of the section comment,
     which say what stays open beside them.
     """
+    for node, name, kind in s.sites:
+        if name in _SHADOWING:
+            yield node.lineno, node.col_offset, f"{name} is bound here ({kind}), and is read as the builtin"
     for node in ast.walk(s.tree):
         parent = s.parent.get(node)
         text = _literal(node)
@@ -1663,10 +1767,19 @@ def _unreadable(s: _Source):
                 if target.split(".")[0] in _MAIN_MODULES:
                     yield node.lineno, node.col_offset, f"importing {target} cannot be read"
             continue
+        if (
+            isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+            and s.qualify(node) != "sys.modules"  # its own rule, below, in any context
+        ):
+            # A write over a read module's name: every use elsewhere is still
+            # read as the original (#499 review round 4).
+            if (name := _in_read_module(s, node.value)) is not None:
+                yield node.lineno, node.col_offset, f"writing {node.attr} on {name} cannot be read"
+            continue
         if isinstance(node, ast.Attribute) and node.attr in _NAMESPACE_ATTRS:
             yield node.lineno, node.col_offset, f"{node.attr} cannot be read"
             continue
-        if isinstance(node, ast.Name) and node.id == "__builtins__" and node.id not in s.names:
+        if isinstance(node, ast.Name) and node.id == "__builtins__" and isinstance(node.ctx, ast.Load):
             yield node.lineno, node.col_offset, "__builtins__ cannot be read"
             continue
         # `sys.modules` in any context: a write (`sys.modules |= {k: fake}`,
@@ -2248,6 +2361,35 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
      "if __name__ == '__main__' or '__main__' != __name__:\n"
      "    main('x')\n",
      ["scripts/probe.py:3: the string '__main__' names a module the net reads"]),
+    # #499 review round 4, class D2: "unbound here" read off the file-wide
+    # table, so an import of the name in another function turned the builtin
+    # check off; measured `[]` at 72bbb04. The binding is refused, and a bare
+    # name is the builtin.
+    ("def cell(k):\n"
+     "    return vars()[k], eval(k)\n"
+     "def other():\n"
+     "    from string import Template as vars\n"
+     "    from ast import literal_eval as eval\n",
+     ["scripts/probe.py:2: vars() cannot be read",
+      "scripts/probe.py:2: eval cannot be read",
+      "scripts/probe.py:4: vars is bound here (import), and is read as the builtin",
+      "scripts/probe.py:5: eval is bound here (import), and is read as the builtin"]),
+    # #499 review round 4, class A: a write over a read module's name, after
+    # which every use elsewhere is still read as the original; measured `[]`
+    # at 72bbb04. A write on anything else is not one.
+    ("import asyncio\n"
+     "import scripts.util\n"
+     "from src.db.capture import context as ctx\n"
+     "def patch(fake):\n"
+     "    asyncio.wait_for = fake\n"
+     "    del ctx.with_case\n"
+     "    scripts.util.timeout = fake\n"
+     "    asyncio.Timeout.reschedule = fake\n"
+     "    fake.attr = 1\n",
+     ["scripts/probe.py:5: writing wait_for on asyncio cannot be read",
+      "scripts/probe.py:6: writing with_case on src.db.capture.context cannot be read",
+      "scripts/probe.py:7: writing timeout on scripts.util cannot be read",
+      "scripts/probe.py:8: writing reschedule on asyncio.Timeout cannot be read"]),
     # The controls: a module that is not one the net reads, by any of these,
     # and a membership test, which reads nothing.
     ("import importlib\n"
@@ -2389,6 +2531,33 @@ _UTIL = "def timeout(x):\n    return x\ndef dumps(x):\n    return x\n"
      "    from scripts.util import dumps\n"
      "    return dumps(x)\n",
      ["scripts/probe.py:3: dumps is bound to json.dumps and to scripts.util.dumps"]),
+    # #499 review round 4, a sibling of class D the sweep found: the table is
+    # one per file, so a binding the resolver does not read — a parameter, a
+    # loop target, a nested `def`, an `except ... as` — left the name read as
+    # the import everywhere. `with_case` as a parameter read as the wrapper,
+    # and clause 2 reported the site wrapped; measured at 72bbb04.
+    ("from src.db.capture.context import with_case\n"
+     "from src.eval.sufficiency.stage_x import tag_claims\n"
+     "async def cell(c, with_case=lambda cid, x: x):\n"
+     "    await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:3: with_case is bound here (parameter), which the resolver does not read"]),
+    ("from asyncio import timeout\n"
+     "async def cell(c):\n"
+     "    for timeout in [5]:\n"
+     "        pass\n",
+     ["scripts/probe.py:3: timeout is bound here (store), which the resolver does not read"]),
+    ("from scripts.util import dumps\n"
+     "def report(x):\n"
+     "    def dumps(y):\n"
+     "        return y\n"
+     "    return dumps(x)\n",
+     ["scripts/probe.py:3: dumps is bound here (definition), which the resolver does not read"]),
+    ("from scripts.util import timeout\n"
+     "try:\n"
+     "    pass\n"
+     "except Exception as timeout:\n"
+     "    pass\n",
+     ["scripts/probe.py:4: timeout is bound here (except), which the resolver does not read"]),
 ])
 def test_a_name_bound_to_two_targets_in_one_governed_file_is_refused(probe, expected):
     """
@@ -2757,9 +2926,70 @@ _MAIN = "async def main():\n    await with_case('c', tag_claims('q', 'a', {}))\n
      "    await without_deadline(wrap(main()))\n"
      "asyncio.run(_run())\n",
      ["scripts/probe.py:14: scripts.probe._run"]),
+    # #499 review round 4, class D1: the name is still that async def,
+    # checked by node and not by name, so a later `def`, a later decorated
+    # `async def` or a later `class` of the name passed; measured `[]` at 72bbb04.
+    (_MAIN +
+     "async def wrap(c):\n"
+     "    return await c\n"
+     "def wrap(c):\n"
+     "    return asyncio.ensure_future(c)\n"
+     "async def _run():\n"
+     "    await without_deadline(wrap(main()))\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:13: scripts.probe._run"]),
+    (_MAIN +
+     "def deco(f):\n"
+     "    return f\n"
+     "async def wrap(c):\n"
+     "    return await c\n"
+     "@deco\n"
+     "async def wrap(c):\n"
+     "    return await c\n"
+     "async def _run():\n"
+     "    await without_deadline(wrap(main()))\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:16: scripts.probe._run"]),
+    (_MAIN +
+     "async def wrap(c):\n"
+     "    return await c\n"
+     "class wrap:\n"
+     "    def __init__(self, c):\n"
+     "        asyncio.ensure_future(c)\n"
+     "async def _run():\n"
+     "    await without_deadline(wrap(main()))\n"
+     "asyncio.run(_run())\n",
+     ["scripts/probe.py:14: scripts.probe._run"]),
 ])
 def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, expected):
     sources = _deadline_sources(body)
+
+    assert _undeclared_roots(sources, _entry_points(sources)) == expected
+
+
+@pytest.mark.parametrize("writer, expected", [
+    ({}, []),  # the control: nothing writes over `wrap`, which is read through
+    # #499 review round 4, class D1: written over from another file, governed
+    # or not; measured `[]` at 72bbb04.
+    ({"scripts/patch.py": "import scripts.util3\nscripts.util3.wrap = print\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    ({"src/clause_and_effect/z.py": "from scripts import util3\nsetattr(util3, 'wrap', print)\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    ({"src/clause_and_effect/z.py": "from scripts import util3\ndel util3.wrap\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+])
+def test_clause_5_does_not_read_through_an_async_def_another_file_writes_over(writer, expected):
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "scripts/util3.py": "async def wrap(c):\n    return await c\n",
+        "scripts/probe.py": _PROBE_HEAD + _MAIN + (
+            "from scripts import util3\n"
+            "async def _run():\n"
+            "    await without_deadline(util3.wrap(main()))\n"
+            "asyncio.run(_run())\n"
+        ),
+        **writer,
+    })
 
     assert _undeclared_roots(sources, _entry_points(sources)) == expected
 

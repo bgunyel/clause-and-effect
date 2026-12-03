@@ -1053,7 +1053,7 @@ finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
 every unstarted coroutine passed to it as an argument, transitively, so
 nothing is reported as never awaited. That includes one inside a tuple,
-list, set or dict value passed as an argument (those exact types: a
+list, set, frozenset or dict value passed as an argument (those exact types: a
 subclass may run code when iterated), so `with_deadline(0,
 run_all(my_list))` closes the coroutines in `my_list`: they were handed to
 the refused coroutine to run. Two things are left alone, because they are
@@ -1083,7 +1083,10 @@ net:
   no resolver can place, so importing either is refused outright. The
   clause refuses, by six rules rather than a list of tools:
   - such a module used as a value, such as an argument to `getattr`, `vars`
-    or any other call, or stored. The exception is a plain `x = module`
+    or any other call, or stored; or written over, by assigning or deleting
+    an attribute of it or of anything in it (`asyncio.wait_for = fake`),
+    after which every use elsewhere is still read as the original. The
+    exception is a plain `x = module`
     alias at module level or in a function that the resolver recorded as
     that module. The resolver reads aliases in one pass, so an alias of an
     alias bound deeper in the tree, such as `b = a` before the `if` that
@@ -1106,7 +1109,9 @@ net:
   - a namespace of a file's names: `globals()`, `locals()`, a bare
     `vars()`, `__builtins__`, a function's `__globals__`, and a frame's
     `f_globals`, `f_locals` and `f_builtins`. Also `eval`, `exec` and
-    `compile`, which run names out of a string.
+    `compile`, which run names out of a string. A bare one of these names is
+    always read as the builtin, and binding one anywhere in the file is
+    refused, since a file-wide table cannot say which scope binds it.
   - `import_module`, `__import__`, `globals`, `locals` and `vars` named
     other than as the callee of a call.
 
@@ -1135,13 +1140,19 @@ net:
   star import, whose names that check does not list, and whose names the
   resolver cannot know at all when the module is outside `src/` and
   `scripts/`. So a star import is refused in every file under `src/` and
-  `scripts/`; there were none when this was written.
+  `scripts/`; there were none when this was written. And a name the
+  resolver binds may not be bound again in its governed file by a binding
+  it does not read: a parameter, an assignment it cannot resolve, a loop
+  target, a nested `def`, an `except ... as`. The table is one per file, so
+  `def cell(c, with_case=fake)` read `with_case` as the wrapper.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
-  `async def` with no decorator and no other binding of its name in its
-  file, `with_case`, or the wrappers. A decorator, or a later `f =
-  wrap(f)`, may put a function that runs code under the name. Anything else
+  `async def` with no decorator, no other binding of its name of any kind in
+  its file, and no write to it from any file, `with_case`, or the wrappers.
+  A decorator, a later `f = wrap(f)`, a later `def`, `class` or decorated
+  `async def` of the name, or `module.f = ...` in another file may put a
+  function that runs code under the name. Anything else
   on the way may run code at once, outside the declaration. A helper `async def` that stores
   the coroutine it is given instead of awaiting it is still read as
   create-only. The stored coroutine then runs after the wrapper has finished,
