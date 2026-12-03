@@ -519,7 +519,8 @@ def with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> Corout
 
         On either, ``coro`` is closed, and so is every unstarted coroutine
         passed to it as an argument, transitively, and inside a tuple, list,
-        set or dict value so passed (:func:`_close_unstarted`): a refused
+        set or dict value so passed, of those exact types
+        (:func:`_close_unstarted`): a refused
         ``with_deadline(0, with_case("c", stage(...)))`` would otherwise
         report the stage's coroutine as never awaited (#459). So
         ``with_deadline(0, run_all(my_list))`` closes ``my_list``'s. What a
@@ -599,7 +600,8 @@ def _close_unstarted(coro: object) -> None:
     A coroutine that has not started keeps its arguments in its frame, so a
     wrapper's coroutine (``_with_case``'s, a stage's) can be found there and
     closed with it — and inside a tuple, list, set or dict value passed as an
-    argument, transitively, since ``run_all(*coros)`` holds its arguments in
+    argument, of those exact types (:func:`_coroutines_in`), transitively,
+    since ``run_all(*coros)`` holds its arguments in
     a ``*args`` tuple (#460 item 8: ``with_deadline(0, run_all(with_case("c",
     stage())))`` reported both as never awaited when only the arguments
     themselves were looked at). So ``with_deadline(0, run_all(my_list))``
@@ -644,7 +646,14 @@ def _arguments(coro: Coroutine[object, object, object]) -> list[object]:
 
 
 def _coroutines_in(held: object) -> Iterator[Coroutine[object, object, object]]:
-    """The coroutines ``held`` is or contains, through tuples, lists, sets and dict values."""
+    """
+    The coroutines ``held`` is or contains, through tuples, lists, sets and
+    dict values — those exact types, not a subclass of one. Iterating them
+    runs no code of anyone's; a subclass may override ``__iter__`` or
+    ``values``, and a ``Batch(dict)`` passed as ``self`` is an object with
+    behaviour, not a container handed over (#499 review round 3). For the
+    same reason a ``deque`` or any other iterable is not looked inside.
+    """
     stack, seen = [held], set()
     while stack:
         value = stack.pop()
@@ -653,9 +662,9 @@ def _coroutines_in(held: object) -> Iterator[Coroutine[object, object, object]]:
         seen.add(id(value))
         if inspect.iscoroutine(value):
             yield value
-        elif isinstance(value, (tuple, list, set, frozenset)):
+        elif type(value) in (tuple, list, set, frozenset):
             stack.extend(value)
-        elif isinstance(value, dict):
+        elif type(value) is dict:
             stack.extend(value.values())
 
 

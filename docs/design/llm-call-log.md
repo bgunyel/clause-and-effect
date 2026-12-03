@@ -1053,7 +1053,8 @@ finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
 every unstarted coroutine passed to it as an argument, transitively, so
 nothing is reported as never awaited. That includes one inside a tuple,
-list, set or dict value passed as an argument, so `with_deadline(0,
+list, set or dict value passed as an argument (those exact types: a
+subclass may run code when iterated), so `with_deadline(0,
 run_all(my_list))` closes the coroutines in `my_list`: they were handed to
 the refused coroutine to run. Two things are left alone, because they are
 still the caller's: what a closure captures, and a wrapper's own argument
@@ -1076,22 +1077,28 @@ net:
   A module the net reads is reached by a dotted name, since nothing else
   says which attribute is read. That covers `asyncio`, `anyio` and their
   submodules, every module under `src/` and `scripts/` and the packages
-  above one (`src` itself among them), and `importlib`, `sys` and
-  `builtins`, which hold the lookup tools. The clause refuses, by six rules
-  rather than a list of tools:
+  above one (`src` itself among them), `importlib`, `sys` and `builtins`,
+  which hold the lookup tools, and `__main__` and `__mp_main__`. Those two
+  are the running script's own namespace under the name it runs as, which
+  no resolver can place, so importing either is refused outright. The
+  clause refuses, by six rules rather than a list of tools:
   - such a module used as a value, such as an argument to `getattr`, `vars`
     or any other call, or stored. The exception is a plain `x = module`
-    alias at module level or in a function, which the resolver follows. In
-    a class body it is reached as `K.m`, which the resolver does not follow,
-    so it is refused.
+    alias at module level or in a function that the resolver recorded as
+    that module. The resolver reads aliases in one pass, so an alias of an
+    alias bound deeper in the tree, such as `b = a` before the `if` that
+    binds `a = asyncio`, is never recorded, and is refused. In a class body
+    an alias is reached as `K.m`, which the resolver does not follow, so it
+    is refused too.
   - a dunder attribute of such a module or of anything in one, such as
     `asyncio.__dict__` or `stage_call.__call__`.
   - a str or bytes literal that is exactly the name of such a module or of
     anything in one (`'asyncio'`, `'src.llm.call'`, `'asyncio:wait_for'`), or
     the path of a file under `src/` or `scripts/`, whatever it is given to:
     `import_module`, `__import__`, `sys.modules`, `pkgutil.resolve_name`,
-    `pydoc.locate`, `find_spec`, `eval`, or a namespace's key. The one
-    exception is the left side of `in sys.modules`.
+    `pydoc.locate`, `find_spec`, `eval`, or a namespace's key. The
+    exceptions read nothing: the left side of `in sys.modules`, and a
+    string compared with `__name__`, as in `if __name__ == "__main__"`.
   - a name computed at run time given to the lookups that take one:
     `import_module` or `__import__` on a computed or relative name, and
     `sys.modules` used other than by a literal key or an `in` test, a
@@ -1106,10 +1113,12 @@ net:
   Left open, and measured permitted: a name computed at run time given to
   any other resolver, such as `pkgutil.resolve_name(name)` or
   `pydoc.locate(name)`, and a module returned by a call that takes no name,
-  such as `inspect.getmodule(f)` or a search of `gc.get_objects()`. Also
-  open, filed as #500: a read module
-  reached as an attribute of another module (`os.sys.modules`), or through
-  a star import of one.
+  such as `inspect.getmodule(f)` or a search of `gc.get_objects()`, and a
+  path built at run time given to a loader, such as
+  `runpy.run_path(str(here / "llm.py"))`. Also open, filed as #500: a read
+  module reached as an attribute of another module (`os.sys.modules`,
+  `importlib.sys.modules`). A star import of one is refused, with every
+  star import (below).
 
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
   no name to match and is left to the runtime register. So is a deadline
@@ -1122,12 +1131,18 @@ net:
   The name resolution behind every clause keeps one target per name per
   file. So a governed file may not bind one name to two different targets
   through the bindings the resolver reads: imports, module-level `def`s and
-  `class`es, and `x = y` aliases.
+  `class`es, and `x = y` aliases. The resolver reads a fourth kind, the
+  star import, whose names that check does not list, and whose names the
+  resolver cannot know at all when the module is outside `src/` and
+  `scripts/`. So a star import is refused in every file under `src/` and
+  `scripts/`; there were none when this was written.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
-  `async def`, `with_case`, or the wrappers. Anything else on the way may run
-  code at once, outside the declaration. A helper `async def` that stores
+  `async def` with no decorator and no other binding of its name in its
+  file, `with_case`, or the wrappers. A decorator, or a later `f =
+  wrap(f)`, may put a function that runs code under the name. Anything else
+  on the way may run code at once, outside the declaration. A helper `async def` that stores
   the coroutine it is given instead of awaiting it is still read as
   create-only. The stored coroutine then runs after the wrapper has finished,
   and its rows record *undeclared*. This is ADR 0007's accepted residual
