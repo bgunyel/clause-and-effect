@@ -22,7 +22,8 @@ shown to be one.
 
 This is what makes the ordering below non-negotiable rather than a preference —
 and what makes step 3 (tests) a hard requirement for eval components while the
-generator and agent staying untested remains an accepted state.
+generator and agent being tested only where a specific property has to be pinned
+remains an accepted state.
 
 ### The judge is a defect finder, not a classifier — Bertan, 2026-08-22
 
@@ -2096,7 +2097,8 @@ per the priority order above.
   `upgrade-safe` lands.
 
 - [ ] **Prepare a comprehensive test-status document** _(requested)_
-  - Coverage map: **tested** — GDPR parser extraction (incl. against the real
+  - Coverage map, as written on 2026-08-01 and to be re-derived when the
+    document is written: **tested** — GDPR parser extraction (incl. against the real
     docling export), `vector_db` point-ID derivation and indexing invariants,
     eval dataset loaders, eval golden-QA gates. **Untested** — `generator`,
     `compliance_agent`, `embedding_generator`, and the retrieval/lexical scorers

@@ -13,8 +13,8 @@ kept. Two halves live side by side and are held to different standards —
 
 The eval is the durable asset; the RAG pipeline is replaceable. A defect in
 `src/eval/` corrupts every decision taken on its output, so eval components
-require tests and measured evidence. The generator and agent staying untested is
-an accepted state.
+require tests and measured evidence. The generator and agent being tested only
+where a specific property has to be pinned, and no further, is an accepted state.
 
 ## Commands
 
@@ -85,8 +85,8 @@ product path and the judge reach it: `channels.py` (how a model is asked for a
 schema), `structured.py` (`build_structured_llm` — how the judge and the
 generator build a model, and their only route to `ai_common`'s model layer,
 `get_llm`, the import that costs torch; the judge still loads `ai_common.enums`
-through `llm_config.py`, and `compliance_agent.py` and some scripts import
-`ai_common` directly, which
+through `llm_config.py`, and other modules import `ai_common` directly,
+which
 `git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
 `llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
 `sum_costs`). Everything here encodes a fact about

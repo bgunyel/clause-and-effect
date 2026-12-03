@@ -10,8 +10,8 @@ modules over five runs on 2026-12-01, and no torch — each a fresh
 before ``import ai_common.enums`` and just after). Nor is it the repository's
 only route to ``get_llm``: ``tests/test_openrouter_attribution.py`` lists
 every file outside ``tests/`` and ``scripts/probe_*.py`` that imports or
-names it. And ``compliance_agent.py`` and some
-scripts import ``ai_common`` themselves —
+names it. And other modules import ``ai_common``
+themselves —
 ``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
 every importer. Keeping it alone here
 is what lets the judge's dataclasses, every stage's prompt builder and all of
