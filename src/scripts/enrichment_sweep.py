@@ -59,10 +59,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_PASSES = 20
 
 
-def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed and validated. Called before the seam is entered
+    (#462), so ``--help``, an unknown flag and a refused ``--passes`` leave
+    through argparse's ``SystemExit`` without warming up the call log.
+    """
     from src.db import sweep
-    from src.db.repos import SyncCallLog
-    from src.db.repos.ledger import LEDGER
 
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
@@ -75,6 +78,14 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
     args = ap.parse_args(argv)
     if args.passes < 1:
         ap.error("--passes must be at least 1")
+    return args
+
+
+def main(args: argparse.Namespace, *, connected: bool = True) -> int:
+    from src.db import sweep
+    from src.db.repos import SyncCallLog
+    from src.db.repos.ledger import LEDGER
+
     if not connected:
         logger.info(
             "Enrichment sweep: the call log is not connected — no DB_URL, or unreachable "
@@ -99,8 +110,11 @@ def main(argv: List[str] | None = None, *, connected: bool = True) -> int:
 
 
 if __name__ == "__main__":
-    # The exit code leaves after the seam: a `sys.exit` inside it would read as
-    # an unfinished run.
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
     with call_log_run_sync() as verdict:
-        code = main(connected=verdict)
+        code = main(arguments, connected=verdict)
     sys.exit(code)

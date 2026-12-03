@@ -744,7 +744,11 @@ standard library.
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
   reports and disposes, and is re-raised. So an entry point calls `sys.exit`
   after the block, and the `sys.exit(main())` entry points were rewritten to
-  do so.
+  do so. For the same reason an entry point parses and validates its
+  arguments before the block and hands the namespace in (#462): argparse
+  leaves by `SystemExit` on `--help`, a refused flag and `ap.error`, and inside
+  the block that exit waits for the warm-up and prints the report. The
+  adoption test refuses a parse reachable from a seam's body.
 - **Re-entry** is a depth counter. A nested seam warns and does nothing else;
   the outer one owns the run.
 - **The async seam disposes both engines** — the socket builds the sync one

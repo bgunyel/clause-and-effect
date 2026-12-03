@@ -781,7 +781,12 @@ def cells_from_dump(payload: List[Dict[str, Any]]) -> List[Cell]:
     return cells
 
 
-async def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before ``asyncio.run`` and so before the
+    seam is entered (#462), so ``--help`` and an unknown flag leave through
+    argparse's ``SystemExit`` without warming up the call log.
+    """
     parser = argparse.ArgumentParser(description="The three-shape pool probe (#27)")
     parser.add_argument(
         "--smoke",
@@ -801,8 +806,10 @@ async def main() -> None:
         help="rebuild the report and the cell summaries from a written "
              "bodies.json, making no calls",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+async def main(args: argparse.Namespace) -> None:
     setup_logging()
 
     if args.render:
@@ -861,7 +868,7 @@ async def main() -> None:
     logger.info("written to %s", args.out_dir)
 
 
-async def _run() -> None:
+async def _run(args: argparse.Namespace) -> None:
     """
     ``main()`` inside the call-log seam, which must open inside the loop, with
     the seam's socket patch left off. This probe's own wrapper of ``send`` times
@@ -869,8 +876,12 @@ async def _run() -> None:
     await a database write there (``src/call_log_run.py`` has the measurement).
     """
     async with call_log_run(capture_attempts=False):
-        await main()
+        await main(args)
 
 
 if __name__ == "__main__":
-    asyncio.run(_run())
+    # Parsed before the loop and the seam, so `--help` or a refused argument
+    # leaves through argparse's `SystemExit` before the call log warms up and
+    # without the seam's report lines (#462).
+    arguments = parse_args()
+    asyncio.run(_run(arguments))

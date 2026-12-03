@@ -1232,14 +1232,14 @@ def command(monkeypatch):
 def test_the_command_sweeps_twenty_passes_through_the_sync_repository(command):
     module, calls, _ = command
 
-    assert module.main([]) == 0
+    assert module.main(module.parse_args([])) == 0
     assert calls == [("SyncCallLog", 20)]
 
 
 def test_the_command_takes_a_pass_count(command):
     module, calls, _ = command
 
-    module.main(["--passes", "3"])
+    module.main(module.parse_args(["--passes", "3"]))
 
     assert calls == [("SyncCallLog", 3)]
 
@@ -1248,7 +1248,7 @@ def test_a_sweep_that_stopped_early_exits_1(command):
     module, _, state = command
     state["stopped"] = "the generation endpoint refused the sweep (401)"
 
-    assert module.main([]) == 1
+    assert module.main(module.parse_args([])) == 1
 
 
 def test_a_sweep_the_call_log_failed_under_exits_1(command, caplog):
@@ -1261,7 +1261,7 @@ def test_a_sweep_the_call_log_failed_under_exits_1(command, caplog):
     state["log_failed"] = True
 
     with caplog.at_level(logging.WARNING):
-        assert module.main([]) == 1
+        assert module.main(module.parse_args([])) == 1
 
     assert "the call log counted 1 failure(s) during the sweep" in caplog.text
     assert "that it does not account for" in caplog.text
@@ -1276,7 +1276,7 @@ def test_a_set_aside_row_does_not_fail_the_command(command):
     module, _, state = command
     state["set_aside"] = 2
 
-    assert module.main([]) == 0
+    assert module.main(module.parse_args([])) == 0
 
 
 def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, caplog):
@@ -1285,7 +1285,7 @@ def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, ca
     state["log_failed"] = True
 
     with caplog.at_level(logging.WARNING):
-        assert module.main([]) == 1
+        assert module.main(module.parse_args([])) == 1
 
     assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
 
@@ -1296,14 +1296,14 @@ def test_a_failure_before_the_sweep_is_not_the_sweeps(command):
     LEDGER.record_failed(OSError("earlier"), what="t", where="t")
     LEDGER.record_read_failed(OSError("earlier"), what="t", where="t")
 
-    assert module.main([]) == 0
+    assert module.main(module.parse_args([])) == 0
 
 
 def test_a_command_with_no_log_connected_sweeps_nothing_and_exits_1(command, caplog):
     module, calls, _ = command
 
     with caplog.at_level(logging.INFO):
-        assert module.main([], connected=False) == 1
+        assert module.main(module.parse_args([]), connected=False) == 1
 
     assert calls == []
     assert "the call log is not connected" in caplog.text
@@ -1311,10 +1311,15 @@ def test_a_command_with_no_log_connected_sweeps_nothing_and_exits_1(command, cap
 
 @pytest.mark.parametrize("passes", ["0", "-1"])
 def test_a_pass_count_below_one_is_refused(command, passes):
+    """
+    Refused by the parse step, which the command runs before it enters the
+    seam (#462), with argparse's usage exit code.
+    """
     module, calls, _ = command
 
-    with pytest.raises(SystemExit):
-        module.main(["--passes", passes])
+    with pytest.raises(SystemExit) as refused:
+        module.parse_args(["--passes", passes])
+    assert refused.value.code == 2
     assert calls == []
 
 
@@ -1335,7 +1340,7 @@ def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypat
     monkeypatch.setattr(sweep, "_api_key", lambda: KEY)
     LEDGER.reset()
     try:
-        assert enrichment_sweep.main([]) == 1
+        assert enrichment_sweep.main(enrichment_sweep.parse_args([])) == 1
         assert (LEDGER.reads_failed, LEDGER.failed) == (1, 0)
     finally:
         LEDGER.reset()
