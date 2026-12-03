@@ -1045,7 +1045,8 @@ refuse at the call. `with_deadline` refuses a bound that is not a positive
 finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
 every unstarted coroutine it holds as an argument, so nothing is reported as
-never awaited.
+never awaited. An argument that is not a coroutine, such as a list of them,
+is still the caller's, and nothing in it is closed.
 
 `tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
 net:
@@ -1059,25 +1060,49 @@ net:
     given a timeout or a deadline, or called with a `**` splat, which may
     carry one.
 
-  A module the net reads is reached only by a dotted name, since nothing
-  else says which attribute is read. That covers `asyncio`, `anyio` and
-  their submodules, every module under `src/` and `scripts/`, and
-  `importlib`, `sys` and `builtins`, which hold the lookup tools. The clause
-  refuses:
+  A module the net reads is reached by a dotted name, since nothing else
+  says which attribute is read. That covers `asyncio`, `anyio` and their
+  submodules, every module under `src/` and `scripts/` and the packages
+  above one (`src` itself among them), and `importlib`, `sys` and
+  `builtins`, which hold the lookup tools. The clause refuses, by six rules
+  rather than a list of tools:
   - such a module used as a value, such as an argument to `getattr`, `vars`
     or any other call, or stored. The exception is a plain `x = module`
-    alias, which the resolver follows.
-  - a dunder attribute of one, such as `asyncio.__dict__`.
-  - a module named by a string through `importlib.import_module` or
-    `__import__`, when the string names `asyncio` or `anyio` or is not a
-    literal.
-  - any read of `sys.modules` except a literal key that names some other
-    module, or an `in` test.
-  - `globals()`, `locals()` and a bare `vars()`.
-  - any of those five lookup tools named other than as the callee of a call.
+    alias at module level or in a function, which the resolver follows. In
+    a class body it is reached as `K.m`, which the resolver does not follow,
+    so it is refused.
+  - a dunder attribute of such a module or of anything in one, such as
+    `asyncio.__dict__` or `stage_call.__call__`.
+  - a str or bytes literal that is exactly the name of such a module or of
+    anything in one (`'asyncio'`, `'src.llm.call'`, `'asyncio:wait_for'`), or
+    the path of a file under `src/` or `scripts/`, whatever it is given to:
+    `import_module`, `__import__`, `sys.modules`, `pkgutil.resolve_name`,
+    `pydoc.locate`, `find_spec`, `eval`, or a namespace's key. The one
+    exception is the left side of `in sys.modules`.
+  - a name computed at run time given to the lookups that take one:
+    `import_module` or `__import__` on a computed or relative name, and
+    `sys.modules` read other than by a literal key or an `in` test.
+  - a namespace of a file's names: `globals()`, `locals()`, a bare
+    `vars()`, `__builtins__`, a function's `__globals__`, and a frame's
+    `f_globals`, `f_locals` and `f_builtins`. Also `eval`, `exec` and
+    `compile`, which run names out of a string.
+  - `import_module`, `__import__`, `globals`, `locals` and `vars` named
+    other than as the callee of a call.
+
+  Left open, and measured permitted: a name computed at run time given to
+  any other resolver, such as `pkgutil.resolve_name(name)` or
+  `pydoc.locate(name)`, and a module returned by a call that takes no name,
+  such as `inspect.getmodule(f)`. Also open, filed as #500: a read module
+  reached as an attribute of another module (`os.sys.modules`), or through
+  a star import of one.
 
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
-  no name to match and is left to the runtime register.
+  no name to match and is left to the runtime register. So is a deadline
+  set on a `CancelScope` after it is built (#500).
+
+  Every clause that reads a use of a name reads the inner part of a dotted
+  name as one: `tag_claims.__call__(...)` is a use of `tag_claims` that is
+  not a call.
 
   The name resolution behind every clause keeps one target per name per
   file. So a governed file may not bind one name to two different targets
@@ -1095,7 +1120,8 @@ net:
 - **Clause 6.** `without_deadline` appears only at module level, or in a
   function that nothing in the tree calls or names, from another function or
   from module-level code, except the `asyncio.run(f(...))` that starts the
-  process.
+  process. `without_deadline` named other than as a callee, which no call
+  shows, is refused.
 
 At run time `stage_call` counts every judge call in `UNDECLARED_DEADLINES`,
 and each undeclared one by stage. It logs the first undeclared call of each

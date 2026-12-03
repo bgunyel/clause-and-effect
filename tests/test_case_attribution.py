@@ -387,6 +387,29 @@ def test_a_refusal_closes_the_coroutines_held_inside_containers(hold):
     assert (wrapped.cr_frame, inner.cr_frame) == (None, None)
 
 
+@pytest.mark.parametrize("refuse", [
+    lambda pending: with_deadline(60, pending),
+    lambda pending: with_case(pending, "gdpr_art5_case1"),  # the swapped-argument path
+], ids=["with_deadline", "with_case"])
+def test_a_refused_argument_that_is_not_a_coroutine_is_not_looked_inside(refuse):
+    """
+    #499 review round 1: ``with_deadline(60, pending)``, ``pending`` a list of
+    coroutines the caller still holds, closed ``pending[0]`` once the walk
+    into containers (#460 item 8) ran from the argument itself. Only what a
+    refused *coroutine* holds is looked inside.
+    """
+    async def stage():
+        raise AssertionError("ran")
+
+    pending = [stage()]
+
+    with pytest.raises(TypeError):
+        refuse(pending)
+
+    assert inspect.getcoroutinestate(pending[0]) == "CORO_CREATED"
+    pending[0].close()
+
+
 def test_with_deadline_refuses_a_task_at_the_call(rows):
     async def main():
         task = asyncio.ensure_future(_one("early"))
@@ -733,8 +756,10 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # `stage_call`. Delete it and the derivation silently narrows. Both count
 # calls, so neither the two wrappers nor `stage_call` may be named in scope
 # other than as a call's callee, outside that adapter (#460 item 6):
-# `functools.partial(llm_call, ...)` and `g = stage_call` are calls no clause
-# reads.
+# `functools.partial(llm_call, ...)`, `g = stage_call` and
+# `stage_call.__call__(...)` are calls no clause reads. Every clause that
+# reads a use reads the inner part of a dotted name as one too (#499 review
+# round 1), so a stage called as `tag_claims.__call__(...)` is a reference.
 #
 # **The deadline clauses (#435 review rounds 1–3, ADR 0007).** A declaration
 # in scope takes one form: a coroutine wrapper that declares inside the
@@ -759,27 +784,53 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   primitive, not only those that reach a stage: a reachability question
 #   would be one more derivation to be wrong.
 #
-#   **A module the net reads is reached only by a dotted name**, since only
-#   a dotted name says which attribute is read (#460 item 2 and its review).
+#   **A module the net reads is reached by a dotted name**, since only a
+#   dotted name says which attribute is read (#460 item 2 and its review).
 #   That is an `asyncio` or `anyio` module or a submodule of either, any
-#   module under `src/` or `scripts/` — where the stages and the wrappers are
-#   — and `importlib`, `sys` and `builtins`, which hold the lookup tools.
-#   Refused: such a module used as a value, other than as an alias the
-#   resolver follows (`aio = asyncio`) — passed to `getattr`, `vars`,
-#   `inspect.getmembers` or any call, stored, annotated; a dunder attribute
-#   of it, `asyncio.__dict__` among them; a module named by a string, through
-#   `importlib.import_module` or `__import__`, unless the string is a literal
-#   naming a module other than `asyncio` or `anyio`; `sys.modules` read other
-#   than by such a literal key, or tested with `in`; `globals()`, `locals()`
-#   and a bare `vars()`, whose keys are this file's names; and any of those
-#   five lookup tools named other than as a call's callee
-#   (`partial(importlib.import_module, 'asyncio')`). Each refuses a benign
-#   use too — `asyncio.__name__` and `sys.modules[__name__]` are rows — and
-#   none is used in scope.
+#   module under `src/` or `scripts/` and the packages above one, `src`
+#   itself among them — where the stages and the wrappers are — and
+#   `importlib`, `sys` and `builtins`, which hold the lookup tools. Refused,
+#   by six rules rather than a list of tools (#499 review round 1):
+#   - such a module used as a value — passed to `getattr`, `vars`,
+#     `inspect.getmembers` or any call, stored, annotated — except a plain
+#     `x = module` alias at module level or in a function, which the resolver
+#     follows; in a class body one is reached as `K.m`, which it does not;
+#   - a dunder attribute of such a module or of anything in one,
+#     `asyncio.__dict__` and `stage_call.__call__` among them;
+#   - a string literal, str or bytes, that is exactly the name of such a
+#     module or of anything in one — `'asyncio'`, `'src.llm.call'`,
+#     `'asyncio:wait_for'` — or the path of a file under `src/` or
+#     `scripts/`, whatever it is given to: `import_module`, `__import__`,
+#     `sys.modules`, `pkgutil.resolve_name`, `pydoc.locate`, `find_spec`,
+#     `eval`, a namespace's key. The one exception is the left side of `in
+#     sys.modules`, which reads nothing;
+#   - a name computed at run time, given to the lookups that take one:
+#     `import_module` and `__import__` on a computed name or a relative one
+#     (`package`, `level`), and `sys.modules` read other than by a literal
+#     key or an `in` test;
+#   - a namespace of a file's names, whose keys are names: `globals()`,
+#     `locals()`, a bare `vars()`, `__builtins__`, a function's
+#     `__globals__`, a frame's `f_globals`, `f_locals` and `f_builtins`; and
+#     `eval`, `exec` and `compile`, which run names out of a string;
+#   - `import_module`, `__import__`, `globals`, `locals` and `vars` named
+#     other than as a call's callee (`partial(importlib.import_module, x)`).
+#   Each refuses a benign use too — `asyncio.__name__`,
+#   `sys.modules[__name__]`, a log line that is exactly `'src.eval'` — and
+#   none is used in scope: of 2617 str and bytes literals in the 33 governed
+#   files when written, none named a read module, and none of those files
+#   used a dunder attribute, a namespace or `eval`.
+#
+#   **Left open, measured permitted**: a name computed at run time given to
+#   a resolver the fourth rule does not name — `pkgutil.resolve_name(name)`,
+#   `pydoc.locate(name)` — and a module returned by a call that takes no
+#   name, `inspect.getmodule(f)`; and, filed as #500, a read module reached
+#   as an attribute of another module (`os.sys.modules`) or through a star
+#   import of one.
 #
 #   **Not recognised**: a deadline built by hand — `loop.call_later(t,
 #   task.cancel)`, a sleep raced against the call — has no name to resolve,
-#   and is what the runtime register is for.
+#   and is what the runtime register is for; nor a deadline set on a
+#   `CancelScope` after it is built, `scope.deadline = t` (#500).
 # - **Clause 5, coverage.** Every path from a root to a stage site crosses a
 #   wrapper: a use is *declared* when it is called, and its call reaches a
 #   wrapper's coroutine argument through nothing but calls that only *create*
@@ -796,7 +847,9 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   function nothing in the tree calls or names — another function, or
 #   module-level code — except as `asyncio.run(f(...))`, which starts the
 #   process. *No deadline* is a statement about the whole process, true only
-#   where nothing above can impose one. Since round 5 the runtime no longer
+#   where nothing above can impose one. The clause reads calls, so
+#   `without_deadline` named other than as a callee is refused
+#   (`partial(without_deadline)`, `without_deadline.__call__(c)`). Since round 5 the runtime no longer
 #   lets a nested declaration loosen a bound (`deadline_in_force` keeps the
 #   tighter), so a `without_deadline` below a bound records the bound. This
 #   clause is now what names the site, as clause 2 does beside the case
@@ -845,12 +898,14 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # protection. The resolution reads every module under `src/` and `scripts/`, a
 # wider set than the rule's scope, because a re-export can sit anywhere the
 # scope imports from. What it cannot follow is a name computed at run time —
-# `getattr(module, "tag_claims")` — so clause 4 refuses one on any module it
-# reads (#460's review), and the runtime registers count what has no name.
+# `getattr(module, "tag_claims")` — so clause 4 refuses the spellings of one
+# that its six rules name, on any module it reads (#460's review, #499's), and
+# the runtime registers count what has no name.
 
 import ast  # noqa: E402 — the section's own imports, kept with it
 import importlib  # noqa: E402
 import inspect  # noqa: E402
+import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -880,6 +935,8 @@ else:
     ALWAYS_A_DEADLINE |= {anyio.fail_after, anyio.move_on_after, anyio.fail_at, anyio.move_on_at}
     A_DEADLINE_WHEN_GIVEN[anyio.CancelScope] = ("deadline", None)
 _PRIMITIVE_ROOTS = ("asyncio", "anyio")
+# Where the pool reads from: every module under these is one the net reads.
+_POOL_ROOTS = ("src", "scripts")
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -1049,15 +1106,23 @@ class _Source:
         return name in CREATE_ONLY or (self.pool is not None and name in self.pool.coroutine_functions)
 
     def uses(self, targets: set[str]):
-        """Every name or dotted name that resolves into ``targets``, outermost spelling only."""
+        """
+        Every name or dotted name that resolves into ``targets``: the longest
+        spelling that does, so ``stage_x.tag_claims`` once and not ``stage_x``
+        too. One that is the inner part of a longer name is a use as well —
+        ``stage_call.__call__(...)``, ``llm_call.__wrapped__`` — and since it
+        is not a callee, every clause that reads a use reads it as a
+        reference (#499 review round 1, class B: these were skipped as the
+        inner part of a dotted name, and no clause saw them).
+        """
         for node in ast.walk(self.tree):
             if not isinstance(node, (ast.Name, ast.Attribute)) or isinstance(node.ctx, ast.Store):
                 continue  # an assignment's target binds a name; it is not a use of one
             if self.qualify(node) not in targets:
                 continue
             parent = self.parent.get(node)
-            if isinstance(parent, ast.Attribute) and parent.value is node:
-                continue  # the inner part of a longer dotted name
+            if isinstance(parent, ast.Attribute) and parent.value is node and self.qualify(parent) in targets:
+                continue  # the longer spelling resolves into targets too, and is the use
             yield node
 
     @property
@@ -1077,6 +1142,10 @@ class _Pool:
 
     def __init__(self, sources: list[_Source]):
         self.by_module = {s.module: s for s in sources}
+        # Every module read, and every package above one, `src` among them.
+        self.packages = {
+            ".".join(m.split(".")[:i]) for m in self.by_module for i in range(1, m.count(".") + 2)
+        }
         self.coroutine_functions = {
             f"{s.module}.{node.name}"
             for s in sources for node in s.tree.body if isinstance(node, ast.AsyncFunctionDef)
@@ -1288,9 +1357,11 @@ def _raw_deadlines(sources: list[_Source]) -> list[str]:
         for node in ast.walk(s.tree):
             if not isinstance(node, (ast.Name, ast.Attribute)) or isinstance(node.ctx, ast.Store):
                 continue
+            # The inner part of a longer dotted name is read too: a module on
+            # the way (`asyncio` in `asyncio.timeout`) is no primitive, and a
+            # primitive on the way (`asyncio.wait_for.__call__`) is one that
+            # is not called (#499 review round 1, class B).
             parent = s.parent.get(node)
-            if isinstance(parent, ast.Attribute) and parent.value is node:
-                continue  # the inner part of a longer dotted name
             name = s.qualify(node)
             obj = _object_at(name) if name else None
             if not _is_primitive(obj):
@@ -1312,9 +1383,27 @@ def _raw_deadlines(sources: list[_Source]) -> list[str]:
 
 _DYNAMIC_IMPORTS = {"importlib.import_module", "importlib.__import__", "builtins.__import__"}
 _NAMESPACES = {"globals", "locals", "vars"}
+# Builtins that run names out of a string: what they reach is in no name.
+_CODE_FROM_STRINGS = {"eval", "exec", "compile"}
+# A namespace of a file's names, reached through a function or a frame: the
+# same namespace `globals()` gives, so a key into it is a name computed at run
+# time (#499 review round 1, A5).
+_NAMESPACE_ATTRS = {"__globals__", "__builtins__", "f_globals", "f_locals", "f_builtins"}
 # The modules that hold a lookup tool: reached by a dotted name only, so the
 # tool itself cannot be fetched by a name computed at run time.
 _LOOKUP_MODULES = {"importlib", "sys", "builtins"}
+# The roots of every module the net reads.
+_READ_ROOTS = (*_PRIMITIVE_ROOTS, *_POOL_ROOTS, *sorted(_LOOKUP_MODULES))
+# A string that *is* the name of a module the net reads, or of something in
+# one — dotted, or `module:attr` as `pkgutil.resolve_name` takes it — or the
+# path of a file the pool reads. Any tool that resolves a name from a string
+# (`import_module`, `__import__`, `sys.modules`, `pkgutil.resolve_name`,
+# `pydoc.locate`, `find_spec`, `eval`, a namespace's key) is refused through
+# its literal, whichever tool it is (#499 review round 1, A1, A2, A5, A6).
+_NAMES_A_READ_MODULE = re.compile(
+    rf"(?:{'|'.join(_READ_ROOTS)})(?:[.:][A-Za-z_]\w*)*"
+    rf"|(?:\S*/)?(?:{'|'.join(_POOL_ROOTS)})/\S*\.py"
+)
 
 
 def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
@@ -1324,51 +1413,80 @@ def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
     return s.qualify(func) in {f"builtins.{n}" for n in names}
 
 
-def _names_a_primitive_module(module: str) -> bool:
-    """Whether a module's dotted name is ``asyncio``, ``anyio``, or a submodule of either."""
-    return module.split(".")[0] in _PRIMITIVE_ROOTS
-
-
 def _read_module(s: _Source, node: ast.expr) -> str | None:
     """
     The dotted name of a module the net reads, if an expression names one: an
     ``asyncio`` or ``anyio`` module, a module that holds a lookup tool, or any
-    module the resolver reads, under ``src/`` or ``scripts/``.
+    module the resolver reads, under ``src/`` or ``scripts/``, and the
+    packages above one — ``src`` itself among them, which no file defines
+    (#499 review round 1, A3).
     """
     name = s.qualify(node)
     if name is None:
         return None
-    if name in _LOOKUP_MODULES or (s.pool is not None and name in s.pool.by_module):
+    if name in _LOOKUP_MODULES or (s.pool is not None and name in s.pool.packages):
         return name
     return name if inspect.ismodule(_object_at(name)) else None
 
 
-def _literal_module(key: ast.expr | None) -> str | None:
-    """The module a literal string names; ``None`` when the key is not a literal string."""
-    return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+def _in_read_module(s: _Source, node: ast.expr) -> str | None:
+    """The dotted name, if an expression names a module the net reads or anything in one."""
+    name = s.qualify(node)
+    return name if name is not None and name.split(".")[0] in _READ_ROOTS else None
+
+
+def _literal(node: ast.expr | None) -> str | None:
+    """The text of a literal string or bytes; ``None`` for anything else."""
+    if not isinstance(node, ast.Constant):
+        return None
+    if isinstance(node.value, bytes):
+        return node.value.decode("latin-1")
+    return node.value if isinstance(node.value, str) else None
+
+
+def _tests_membership_of_sys_modules(s: _Source, node: ast.expr) -> bool:
+    """Whether a string is the left side of ``in sys.modules``, which reads nothing."""
+    parent = s.parent.get(node)
+    return (
+        isinstance(parent, ast.Compare) and parent.left is node
+        and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
+        and all(s.qualify(c) == "sys.modules" for c in parent.comparators)
+    )
 
 
 def _unreadable(s: _Source):
     """
     (line, column, why) wherever a module the net reads is reached other than
-    by a dotted name the resolver reads, or a lookup tool other than by a call.
+    by a dotted name the resolver reads: the six rules of the section comment,
+    which say what stays open beside them.
     """
     for node in ast.walk(s.tree):
         parent = s.parent.get(node)
+        text = _literal(node)
+        if text is not None:
+            if _NAMES_A_READ_MODULE.fullmatch(text) and not _tests_membership_of_sys_modules(s, node):
+                yield node.lineno, node.col_offset, f"the string {text!r} names a module the net reads"
+            continue
+        if isinstance(node, ast.Attribute) and node.attr in _NAMESPACE_ATTRS:
+            yield node.lineno, node.col_offset, f"{node.attr} cannot be read"
+            continue
+        if isinstance(node, ast.Name) and node.id == "__builtins__" and node.id not in s.names:
+            yield node.lineno, node.col_offset, "__builtins__ cannot be read"
+            continue
         if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
             called = isinstance(parent, ast.Call) and parent.func is node
             if s.qualify(node) == "sys.modules":
                 key = parent.slice if isinstance(parent, ast.Subscript) and parent.value is node else None
-                module = _literal_module(key)
-                if module is not None:
-                    if _names_a_primitive_module(module):
-                        yield node.lineno, node.col_offset, f"sys.modules on {module} cannot be read"
-                elif not (
+                # A literal key is read; one naming a read module, the string net refuses.
+                if _literal(key) is None and not (
                     isinstance(parent, ast.Compare) and node in parent.comparators
                     and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
                 ):
                     yield (node.lineno, node.col_offset,
                            "sys.modules read other than by a literal key cannot be read")
+                continue
+            if _builtin(s, node, _CODE_FROM_STRINGS):
+                yield node.lineno, node.col_offset, f"{ast.unparse(node)} cannot be read"
                 continue
             if not called and (
                 _builtin(s, node, _NAMESPACES | {"__import__"}) or s.qualify(node) in _DYNAMIC_IMPORTS
@@ -1376,16 +1494,22 @@ def _unreadable(s: _Source):
                 yield node.lineno, node.col_offset, f"{ast.unparse(node)} used as a value cannot be read"
                 continue
             if isinstance(parent, ast.Attribute) and parent.value is node:
-                # The inner part of a dotted name, read; but not a dunder of it.
+                # The inner part of a dotted name, read; but not a dunder of it,
+                # a module or anything in one (`stage_call.__call__`, A and B).
                 attr = parent.attr
-                if attr.startswith("__") and attr.endswith("__") and (name := _read_module(s, node)):
+                if (
+                    attr.startswith("__") and attr.endswith("__") and attr not in _NAMESPACE_ATTRS
+                    and (name := _in_read_module(s, node))
+                ):
                     yield node.lineno, node.col_offset, f"{attr} on {name} cannot be read"
                 continue
             name = _read_module(s, node)
             if name is None:
                 continue
-            if _alias(parent) and parent.value is node:
-                continue  # an alias, which the resolver follows
+            # An alias the resolver follows; but not in a class body, where it
+            # is reached as `K.m`, which the resolver does not follow (A4).
+            if _alias(parent) and parent.value is node and not isinstance(s.scope_of(parent), ast.ClassDef):
+                continue
             call = s.parent.get(parent) if isinstance(parent, ast.keyword) else parent
             if isinstance(call, ast.Call) and call.func is not node:
                 yield node.lineno, node.col_offset, f"{ast.unparse(call.func)} on {name} cannot be read"
@@ -1395,12 +1519,16 @@ def _unreadable(s: _Source):
             if _builtin(s, node.func, {"__import__"}) or s.qualify(node.func) in _DYNAMIC_IMPORTS:
                 key = node.args[0] if node.args else next(
                     (k.value for k in node.keywords if k.arg == "name"), None)
-                module = _literal_module(key)
+                module = _literal(key)
                 spelling = ast.unparse(node.func)
                 if module is None:
                     yield node.lineno, node.col_offset, f"{spelling} on a computed name cannot be read"
-                elif _names_a_primitive_module(module):
-                    yield node.lineno, node.col_offset, f"{spelling} on {module} cannot be read"
+                elif module.startswith(".") or any(k.arg in {"package", "level"} for k in node.keywords) or (
+                    len(node.args) > (1 if s.qualify(node.func) == "importlib.import_module" else 4)
+                ):
+                    # Resolved against a package the name does not say (A2):
+                    # `import_module`'s `package`, `__import__`'s `level`.
+                    yield node.lineno, node.col_offset, f"{spelling} on a relative name cannot be read"
             elif _builtin(s, node.func, _NAMESPACES) and not node.args and not node.keywords:
                 yield node.lineno, node.col_offset, f"{ast.unparse(node.func)}() cannot be read"
 
@@ -1465,7 +1593,8 @@ def _none_below_a_root(sources: list[_Source]) -> list[str]:
     ``asyncio.run(f(...))`` that starts the process (#435 review round 4: a
     module-level ``asyncio.run(with_deadline(120, cell()))`` ran a ``cell``
     holding ``without_deadline`` under a 120 s bound, and its rows read
-    *declared, no bound*).
+    *declared, no bound*). And ``without_deadline`` named other than as a
+    callee, which declares where no call this reads says (#499 review round 1).
     """
     functions = {name for s in sources for name in s.functions()}
     used_from_above = {
@@ -1476,6 +1605,10 @@ def _none_below_a_root(sources: list[_Source]) -> list[str]:
     }
     found = []
     for s in _governed(sources):
+        # Named other than as a callee — `without_deadline.__call__(c)`,
+        # `partial(without_deadline)` — it declares where no call below says
+        # (#499 review round 1, a sibling of class B and of #460 item 6).
+        found.extend(_uncalled(s, {WITHOUT_DEADLINE}))
         module_level = {id(node): name for name, node in s.functions().items()}
         for call in s.calls():
             if s.qualify(call.func) != WITHOUT_DEADLINE:
@@ -1493,7 +1626,7 @@ def _on_disk() -> dict[str, str]:
     """Every module the resolver reads: all of ``src/`` and ``scripts/``, staged or not."""
     return {
         p.relative_to(REPO).as_posix(): p.read_text()
-        for root in ("src", "scripts")
+        for root in _POOL_ROOTS
         for p in sorted((REPO / root).rglob("*.py"))
         if "__pycache__" not in p.parts
     }
@@ -1611,6 +1744,11 @@ def test_the_matcher_resolves_names_and_wants_a_direct_argument(probe, expected)
     "from src.eval.sufficiency.reexport import tag_claims\n"
     "async def main():\n"
     "    fn = tag_claims\n",
+    # #499 review round 1, class B: called through an attribute of it,
+    # which no clause read; the bare call is a site clause 2 reports.
+    "from src.eval.sufficiency.stage_x import tag_claims\n"
+    "async def main():\n"
+    "    await tag_claims.__call__('q', 'a', {})\n",
 ])
 def test_the_matcher_finds_a_stage_function_used_by_reference(probe):
     sources = _sources({
@@ -1685,6 +1823,16 @@ _ADAPTER = (
     ("from src.eval.sufficiency import llm\n"
      "HANDLERS = {'sync': llm.llm_call_sync, 'async': llm.llm_call}\n",
      ["scripts/probe.py:2", "scripts/probe.py:2"]),
+    # #499 review round 1, class B: the inner part of a dotted name, which no
+    # clause read, measured permitted at 4266c70 — phase 1 too, for the stage.
+    ("from src.eval.sufficiency.llm import stage_call\n"
+     "async def tag(q):\n"
+     "    return await stage_call.__call__(None, q, model_params={}, stage='A2')\n",
+     ["scripts/probe.py:3"]),
+    ("from src.llm.call import llm_call\n"
+     "async def main():\n"
+     "    await llm_call.__wrapped__(None, 'p')\n",
+     ["scripts/probe.py:3"]),
 ])
 def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expected):
     """
@@ -1723,21 +1871,110 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
     ("import importlib\n"
      "async def main():\n"
      "    await getattr(importlib, 'import_module')('asyncio').wait_for(None, 60)\n",
-     ["scripts/probe.py:3: getattr on importlib cannot be read"]),
+     ["scripts/probe.py:3: getattr on importlib cannot be read",
+      "scripts/probe.py:3: the string 'asyncio' names a module the net reads"]),
     ("import functools\n"
      "import importlib\n"
      "async def main():\n"
      "    await functools.partial(importlib.import_module, 'asyncio')().wait_for(None, 60)\n",
-     ["scripts/probe.py:4: importlib.import_module used as a value cannot be read"]),
+     ["scripts/probe.py:4: importlib.import_module used as a value cannot be read",
+      "scripts/probe.py:4: the string 'asyncio' names a module the net reads"]),
     ("import sys\n"
      "async def main():\n"
      "    await getattr(sys, 'modules')['asyncio'].wait_for(None, 60)\n",
-     ["scripts/probe.py:3: getattr on sys cannot be read"]),
+     ["scripts/probe.py:3: getattr on sys cannot be read",
+      "scripts/probe.py:3: the string 'asyncio' names a module the net reads"]),
     ("def main():\n"
      "    namespace = globals\n"
      "    return namespace()['asyncio'], __import__\n",
      ["scripts/probe.py:2: globals used as a value cannot be read",
+      "scripts/probe.py:3: the string 'asyncio' names a module the net reads",
       "scripts/probe.py:3: __import__ used as a value cannot be read"]),
+    # #499 review round 1, class A: shapes the rule names that the list it
+    # was written as missed, each measured permitted at 4266c70. A string
+    # that is the name of a read module, through whichever tool takes it (A1,
+    # A6): a module under src/, a lookup module, a `module:attr`, a file path.
+    ("import importlib\n"
+     "async def main():\n"
+     "    await importlib.import_module('src.llm.call').llm_call(None, 'p')\n",
+     ["scripts/probe.py:3: the string 'src.llm.call' names a module the net reads"]),
+    ("import sys\n"
+     "async def main():\n"
+     "    await sys.modules['src.eval.sufficiency.llm'].stage_call(None, 'q', model_params={}, stage='A2')\n",
+     ["scripts/probe.py:3: the string 'src.eval.sufficiency.llm' names a module the net reads"]),
+    ("import importlib\n"
+     "async def main():\n"
+     "    await importlib.import_module('builtins').__import__('asyncio').wait_for(None, 60)\n",
+     ["scripts/probe.py:3: the string 'builtins' names a module the net reads",
+      "scripts/probe.py:3: the string 'asyncio' names a module the net reads"]),
+    ("import pkgutil\n"
+     "import pydoc\n"
+     "async def main():\n"
+     "    await pkgutil.resolve_name('src.llm.call:llm_call')(None, 'p')\n"
+     "    await pydoc.locate('src.eval.sufficiency.llm.stage_call')(None, 'q', model_params={}, stage='A2')\n",
+     ["scripts/probe.py:4: the string 'src.llm.call:llm_call' names a module the net reads",
+      "scripts/probe.py:5: the string 'src.eval.sufficiency.llm.stage_call' names a module the net reads"]),
+    ("import importlib.util\n"
+     "import runpy\n"
+     "def main():\n"
+     "    importlib.util.module_from_spec(importlib.util.find_spec('asyncio'))\n"
+     "    runpy.run_path('scripts/probe_other.py')\n"
+     "    return b'asyncio'\n",
+     ["scripts/probe.py:4: the string 'asyncio' names a module the net reads",
+      "scripts/probe.py:5: the string 'scripts/probe_other.py' names a module the net reads",
+      "scripts/probe.py:6: the string 'asyncio' names a module the net reads"]),
+    # A relative name, resolved against a package the name does not say (A2).
+    ("import importlib\n"
+     "async def main(pkg):\n"
+     "    await importlib.import_module('.tasks', pkg).wait_for(None, 60)\n"
+     "    await importlib.import_module('.tasks', package=pkg).wait_for(None, 60)\n"
+     "    await __import__('tasks', {'__package__': pkg}, None, ['wait_for'], 1).wait_for(None, 60)\n",
+     ["scripts/probe.py:3: importlib.import_module on a relative name cannot be read",
+      "scripts/probe.py:4: importlib.import_module on a relative name cannot be read",
+      "scripts/probe.py:5: __import__ on a relative name cannot be read"]),
+    # The package above a module the pool reads, which no file defines (A3).
+    ("import src.llm.call\n"
+     "async def main():\n"
+     "    await getattr(src, 'llm').call.llm_call(None, 'p')\n",
+     ["scripts/probe.py:3: getattr on src cannot be read"]),
+    # An alias in a class body, reached as `K.m`, which the resolver does not
+    # follow (A4); at module level and in a function it is followed.
+    ("import asyncio\n"
+     "class K:\n"
+     "    m = asyncio\n"
+     "aio = asyncio\n",
+     ["scripts/probe.py:3: asyncio used as a value cannot be read"]),
+    # Code from a string, and the namespaces `globals()` is one of (A5).
+    ("async def main(name):\n"
+     "    await eval('asyncio').wait_for(None, 60)\n"
+     "    await eval(name).wait_for(None, 60)\n"
+     "    exec(name)\n",
+     ["scripts/probe.py:2: eval cannot be read",
+      "scripts/probe.py:2: the string 'asyncio' names a module the net reads",
+      "scripts/probe.py:3: eval cannot be read",
+      "scripts/probe.py:4: exec cannot be read"]),
+    ("import inspect\n"
+     "import sys\n"
+     "def cell():\n"
+     "    pass\n"
+     "async def main(key):\n"
+     "    await __builtins__['__import__'](key).wait_for(None, 60)\n"
+     "    await cell.__globals__[key].wait_for(None, 60)\n"
+     "    await sys._getframe().f_globals[key].wait_for(None, 60)\n"
+     "    await inspect.currentframe().f_back.f_locals[key].wait_for(None, 60)\n",
+     ["scripts/probe.py:6: __builtins__ cannot be read",
+      "scripts/probe.py:7: __globals__ cannot be read",
+      "scripts/probe.py:8: f_globals cannot be read",
+      "scripts/probe.py:9: f_locals cannot be read"]),
+    # The controls: a module that is not one the net reads, by any of these,
+    # and a membership test, which reads nothing.
+    ("import importlib\n"
+     "import pkgutil\n"
+     "import sys\n"
+     "def main():\n"
+     "    return (pkgutil.resolve_name('json:dumps'), importlib.import_module('json'),\n"
+     "            'asyncio' in sys.modules, 'src' not in sys.modules, 'see src/llm/call.py')\n",
+     []),
 ])
 def test_a_module_the_net_reads_is_reached_only_by_a_dotted_name(probe, expected):
     """
@@ -1971,18 +2208,18 @@ def _deadline_sources(body: str) -> list[_Source]:
     ("import importlib\n"
      "async def cell(c):\n"
      "    await importlib.import_module('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:7: importlib.import_module on asyncio cannot be read"]),
+     ["scripts/probe.py:7: the string 'asyncio' names a module the net reads"]),
     ("import importlib\n"
      "async def cell(c):\n"
      "    await importlib.import_module('asyncio.tasks').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:7: importlib.import_module on asyncio.tasks cannot be read"]),
+     ["scripts/probe.py:7: the string 'asyncio.tasks' names a module the net reads"]),
     ("async def cell(c):\n"
      "    await __import__('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:6: __import__ on asyncio cannot be read"]),
+     ["scripts/probe.py:6: the string 'asyncio' names a module the net reads"]),
     ("import sys\n"
      "async def cell(c):\n"
      "    await sys.modules['asyncio'].wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:7: sys.modules on asyncio cannot be read"]),
+     ["scripts/probe.py:7: the string 'asyncio' names a module the net reads"]),
     ("import importlib\n"
      "async def cell(c, name):\n"
      "    await importlib.import_module(name).wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
@@ -1992,10 +2229,12 @@ def _deadline_sources(body: str) -> list[_Source]:
     ("import sys\n"
      "async def cell(c):\n"
      "    await sys.modules.get('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:7: sys.modules read other than by a literal key cannot be read"]),
+     ["scripts/probe.py:7: sys.modules read other than by a literal key cannot be read",
+      "scripts/probe.py:7: the string 'asyncio' names a module the net reads"]),
     ("async def cell(c):\n"
      "    await globals()['asyncio'].wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
-     ["scripts/probe.py:6: globals() cannot be read"]),
+     ["scripts/probe.py:6: globals() cannot be read",
+      "scripts/probe.py:6: the string 'asyncio' names a module the net reads"]),
     ("import anyio\n"
      "import importlib\n"
      "async def cell(c):\n"
@@ -2007,7 +2246,7 @@ def _deadline_sources(body: str) -> list[_Source]:
      "        await with_case(c, tag_claims('q', 'a', {}))\n",
      ["scripts/probe.py:8: vars on anyio cannot be read",
       "scripts/probe.py:10: __dict__ on anyio cannot be read",
-      "scripts/probe.py:12: importlib.import_module on anyio cannot be read"]),
+      "scripts/probe.py:12: the string 'anyio' names a module the net reads"]),
     # The trade: a benign use is refused with the rest.
     ("import sys\n"
      "def describe():\n"
@@ -2066,6 +2305,17 @@ def _deadline_sources(body: str) -> list[_Source]:
      "        await with_case(c, tag_claims('q', 'a', {}))\n",
      ["scripts/probe.py:7: anyio.fail_after imposes a deadline outside with_deadline",
       "scripts/probe.py:9: anyio.CancelScope imposes a deadline outside with_deadline"]),
+    # #499 review round 1, class B: a primitive, or deadline_in_force, as the
+    # inner part of a dotted name is one named and not called.
+    ("async def cell(c):\n"
+     "    await asyncio.wait_for.__call__(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:6: asyncio.wait_for imposes a deadline outside with_deadline",
+      "scripts/probe.py:6: __call__ on asyncio.wait_for cannot be read"]),
+    ("async def cell(c):\n"
+     "    with deadline_in_force.__wrapped__(T):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:6: deadline_in_force named outside the wrappers",
+      "scripts/probe.py:6: __wrapped__ on src.db.capture.context.deadline_in_force cannot be read"]),
 ])
 def test_clause_4_admits_no_deadline_but_the_wrappers(body, expected):
     assert _raw_deadlines(_deadline_sources(body)) == expected
@@ -2153,6 +2403,10 @@ _MAIN = "async def main():\n    await with_case('c', tag_claims('q', 'a', {}))\n
     ("async def library(c):\n"
      "    return await with_case(c, tag_claims('q', 'a', {}))\n",
      []),
+    # #499 review round 1, class B: the stage reached through an attribute
+    # of it, at a root, is a use and is undeclared.
+    ("asyncio.run(without_deadline(tag_claims.__call__('q', 'a', {})))\n",
+     ["scripts/probe.py:5: src.eval.sufficiency.stage_x.tag_claims"]),
 ])
 def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, expected):
     sources = _deadline_sources(body)
@@ -2195,6 +2449,15 @@ def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, exp
      "if __name__ == '__main__':\n"
      "    asyncio.run(_run(), debug=True)\n",
      []),
+    # #499 review round 1, a sibling of class B: without_deadline named other
+    # than as a callee, which clause 6, reading calls only, did not see.
+    ("import functools\n"
+     "async def cell():\n"
+     "    await without_deadline.__call__(with_case('c', tag_claims('q', 'a', {})))\n"
+     "    await functools.partial(without_deadline)(with_case('c', tag_claims('q', 'a', {})))\n"
+     "async def main():\n"
+     "    await with_deadline(T, cell())\n",
+     ["scripts/probe.py:7", "scripts/probe.py:8"]),
 ])
 def test_clause_6_declares_none_only_at_a_root(body, expected):
     assert _none_below_a_root(_deadline_sources(body)) == expected
@@ -2282,6 +2545,9 @@ def test_no_outer_deadline_in_scope_is_imposed_but_by_with_deadline():
 
     assert _raw_deadlines(sources) == []
     assert len(imposed) >= 5
+    # The string net read 2617 literals when written, none naming a read
+    # module (#499 review round 1); a floor, so it cannot pass reading none.
+    assert sum(1 for s in _governed(sources) for n in ast.walk(s.tree) if _literal(n) is not None) >= 2617
     assert {asyncio.wait_for, asyncio.timeout, asyncio.timeout_at} <= ALWAYS_A_DEADLINE
     assert {asyncio.wait, asyncio.as_completed} <= set(A_DEADLINE_WHEN_GIVEN)
 

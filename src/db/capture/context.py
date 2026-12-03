@@ -588,7 +588,7 @@ async def _without_deadline(coro: Coroutine[object, object, _T]) -> _T:
         return await coro
 
 
-def _close_unstarted(held: object) -> None:
+def _close_unstarted(coro: object) -> None:
     """
     Close a refused coroutine, and every unstarted coroutine it holds.
 
@@ -599,14 +599,20 @@ def _close_unstarted(held: object) -> None:
     arguments in a ``*args`` tuple (#460 item 8: ``with_deadline(0,
     run_all(with_case("c", stage())))`` reported both as never awaited when
     only the locals themselves were looked at). Only ``CORO_CREATED`` ones: a
-    coroutine that has started belongs to whoever is running it. Any other
-    object — a Task, a generator, a class instance — is not looked inside.
+    coroutine that has started belongs to whoever is running it.
+
+    Only a coroutine is looked inside. A refused argument that is not one — a
+    list of coroutines passed where one belongs, a Task, a generator — is the
+    caller's still, and nothing in it is closed: ``with_deadline(60,
+    pending)`` closed ``pending[0]`` while the caller held the list (#499
+    review round 1). What a refused coroutine holds is its own, since it was
+    handed them to run.
     """
-    for coro in _coroutines_in(held):
-        if inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
-            continue
-        inner = list(coro.cr_frame.f_locals.values())
-        coro.close()
+    if not inspect.iscoroutine(coro) or inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
+        return
+    held = list(coro.cr_frame.f_locals.values())
+    coro.close()
+    for inner in _coroutines_in(held):
         _close_unstarted(inner)
 
 
