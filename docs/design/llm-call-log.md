@@ -1059,22 +1059,39 @@ net:
     given a timeout or a deadline, or called with a `**` splat, which may
     carry one.
 
-  An `asyncio` or `anyio` module is reached only by a dotted name, since
-  nothing else says which attribute is read. The clause refuses the module
-  used as a value (passed to `getattr`, `vars` or any call, or stored). It
-  also refuses a dunder attribute of the module (`asyncio.__dict__`), and
-  the module named by a string through `importlib.import_module`,
-  `__import__` or `sys.modules`. And it refuses `globals()` and `locals()`.
+  A module the net reads is reached only by a dotted name, since nothing
+  else says which attribute is read. That covers `asyncio`, `anyio` and
+  their submodules, every module under `src/` and `scripts/`, and
+  `importlib`, `sys` and `builtins`, which hold the lookup tools. The clause
+  refuses:
+  - such a module used as a value, such as an argument to `getattr`, `vars`
+    or any other call, or stored. The exception is a plain `x = module`
+    alias, which the resolver follows.
+  - a dunder attribute of one, such as `asyncio.__dict__`.
+  - a module named by a string through `importlib.import_module` or
+    `__import__`, when the string names `asyncio` or `anyio` or is not a
+    literal.
+  - any read of `sys.modules` except a literal key that names some other
+    module, or an `in` test.
+  - `globals()`, `locals()` and a bare `vars()`.
+  - any of those five lookup tools named other than as the callee of a call.
+
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
   no name to match and is left to the runtime register.
 
   The name resolution behind every clause keeps one target per name per
-  file, so a governed file may not bind one name to two different targets.
+  file. So a governed file may not bind one name to two different targets
+  through the bindings the resolver reads: imports, module-level `def`s and
+  `class`es, and `x = y` aliases.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
   `async def`, `with_case`, or the wrappers. Anything else on the way may run
-  code at once, outside the declaration.
+  code at once, outside the declaration. A helper `async def` that stores
+  the coroutine it is given instead of awaiting it is still read as
+  create-only. The stored coroutine then runs after the wrapper has finished,
+  and its rows record *undeclared*. This is ADR 0007's accepted residual
+  (#460).
 - **Clause 6.** `without_deadline` appears only at module level, or in a
   function that nothing in the tree calls or names, from another function or
   from module-level code, except the `asyncio.run(f(...))` that starts the
