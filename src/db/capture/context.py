@@ -517,10 +517,15 @@ def with_deadline(seconds: float, coro: Coroutine[object, object, _T]) -> Corout
             when it was created, outside this declaration. What
             :func:`with_case` says it cannot see, this cannot see either.
 
-        On either, ``coro`` is closed, and so is every unstarted coroutine it
-        holds as an argument, transitively (:func:`_close_unstarted`): a
-        refused ``with_deadline(0, with_case("c", stage(...)))`` would
-        otherwise report the stage's coroutine as never awaited (#459).
+        On either, ``coro`` is closed, and so is every unstarted coroutine
+        passed to it as an argument, transitively, and inside a tuple, list,
+        set or frozenset, or a dict's key or value, so passed, of those exact types
+        (:func:`_close_unstarted`): a refused
+        ``with_deadline(0, with_case("c", stage(...)))`` would otherwise
+        report the stage's coroutine as never awaited (#459). So
+        ``with_deadline(0, run_all(my_list))`` closes ``my_list``'s. What a
+        closure captures is not looked at, and neither is a ``coro`` that is
+        not a coroutine, a list included: both are still the caller's.
     """
     try:
         if seconds is None:
@@ -590,19 +595,83 @@ async def _without_deadline(coro: Coroutine[object, object, _T]) -> _T:
 
 def _close_unstarted(coro: object) -> None:
     """
-    Close a refused coroutine, and every unstarted coroutine it holds.
+    Close a refused coroutine, and every unstarted coroutine it was handed.
 
-    A coroutine that has not started keeps its arguments in its frame's
-    locals, so a wrapper's coroutine (``_with_case``'s, a stage's) can be
-    found there and closed with it. Only ``CORO_CREATED`` ones: a coroutine
-    that has started belongs to whoever is running it.
+    A coroutine that has not started keeps its arguments in its frame, so a
+    wrapper's coroutine (``_with_case``'s, a stage's) can be found there and
+    closed with it — and inside a tuple, list, set, frozenset, or a dict's key or value,
+    passed as an argument, of those exact types (:func:`_coroutines_in`), transitively,
+    since ``run_all(*coros)`` holds its arguments in
+    a ``*args`` tuple (#460 item 8: ``with_deadline(0, run_all(with_case("c",
+    stage())))`` reported both as never awaited when only the arguments
+    themselves were looked at). So ``with_deadline(0, run_all(my_list))``
+    closes the unstarted coroutines in ``my_list``: they were handed to the
+    refused coroutine to run. Only ``CORO_CREATED`` ones: a coroutine that
+    has started belongs to whoever is running it.
+
+    Only the *parameters* are looked at (:func:`_arguments`), not the rest of
+    the frame's locals: on 3.13 those include a closure's free variables, and
+    a closure is never handed what it closes over — ``runner()`` gathering a
+    ``pending`` list it captured closed all of ``pending`` (#499 review round
+    2). And only a coroutine is looked inside: a refused argument that is not
+    one — a list of coroutines passed where one belongs, a Task, a generator
+    — is the caller's still, and nothing in it is closed (#499 review round
+    1). **What this cannot tell apart**: a parameter's default is in the
+    frame as though it had been passed, so ``async def runner(cs=PENDING)``
+    closes ``PENDING``'s coroutines. Nothing on the coroutine reaches the
+    function whose defaults they are, and a default holding coroutines,
+    which can be awaited once, is already broken on the second call. Nor
+    can it tell a coroutine already handed to ``asyncio.create_task``: it
+    stays ``CORO_CREATED`` until the loop first steps it, so one passed
+    inside a container is closed under a live Task, as :func:`with_case`
+    says of one passed directly.
     """
     if not inspect.iscoroutine(coro) or inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
         return
-    held = [v for v in coro.cr_frame.f_locals.values() if inspect.iscoroutine(v)]
+    handed = _arguments(coro)
     coro.close()
-    for inner in held:
+    for inner in _coroutines_in(handed):
         _close_unstarted(inner)
+
+
+def _arguments(coro: Coroutine[object, object, object]) -> list[object]:
+    """
+    The values an unstarted coroutine's parameters hold: positional, keyword-
+    only, ``*args`` and ``**kwargs``, in ``co_varnames``'s order, where the
+    parameters come first.
+    """
+    code = coro.cr_code
+    count = (
+        code.co_argcount + code.co_kwonlyargcount
+        + bool(code.co_flags & inspect.CO_VARARGS) + bool(code.co_flags & inspect.CO_VARKEYWORDS)
+    )
+    frame = coro.cr_frame.f_locals
+    return [frame[name] for name in code.co_varnames[:count] if name in frame]
+
+
+def _coroutines_in(held: object) -> Iterator[Coroutine[object, object, object]]:
+    """
+    The coroutines ``held`` is or contains, through tuples, lists, sets,
+    frozensets and dicts, keys and values — those exact types, not a subclass of
+    one (#499 review round 7 took the keys). Iterating them
+    runs no code of anyone's; a subclass may override ``__iter__`` or
+    ``values``, and a ``Batch(dict)`` passed as ``self`` is an object with
+    behaviour, not a container handed over (#499 review round 3). For the
+    same reason a ``deque`` or any other iterable is not looked inside.
+    """
+    stack, seen = [held], set()
+    while stack:
+        value = stack.pop()
+        if id(value) in seen:  # a container that holds itself
+            continue
+        seen.add(id(value))
+        if inspect.iscoroutine(value):
+            yield value
+        elif type(value) in (tuple, list, set, frozenset):
+            stack.extend(value)
+        elif type(value) is dict:
+            stack.extend(value)  # the keys
+            stack.extend(value.values())
 
 
 @contextmanager

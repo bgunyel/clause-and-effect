@@ -407,7 +407,14 @@ that takes `adjudicate` through `judge.py` or `llm_call` through the judge's
 adapter is seen (#435 review round 1). The scope is read from disk, not the git
 index, so a probe not yet staged is governed. A third clause — nothing in scope calls `llm_call` or
 `llm_call_sync` except `src/eval/sufficiency/llm.py` — is the premise under
-which the derivation, which keys on `stage_call`, is exhaustive. The scope
+which the derivation, which keys on `stage_call`, is exhaustive. Because
+the derivation reads all of `src/` and `scripts/`, what it cannot name is
+refused across all of them, not only the scope: a `stage_call` call outside
+a module-level function's own body, and `stage_call` named other than as a
+callee, such as `stage_call.__call__(...)` or `partial(stage_call, ...)`.
+Outside the scope, a stage that reaches `stage_call` by a computed name,
+such as `getattr(llm, "stage_call")`, stays open: the lookup rules of clause
+4 would refuse benign uses there. The scope
 names the directories the rule governs; it is not an exemption list, and the
 stage tests under `tests/`, which call stages against fakes, are outside it.
 Mutation-checked by unwrapping one site, which turns it red.
@@ -1044,8 +1051,16 @@ All three wrappers — these two and `with_case` — are plain functions that
 refuse at the call. `with_deadline` refuses a bound that is not a positive
 finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
-every unstarted coroutine it holds as an argument, so nothing is reported as
-never awaited.
+every unstarted coroutine passed to it as an argument, transitively, so
+nothing is reported as never awaited. That includes one inside a tuple,
+list, set or frozenset, or a dict's key or value, passed as an argument (those exact types: a
+subclass may run code when iterated), so `with_deadline(0,
+run_all(my_list))` closes the coroutines in `my_list`: they were handed to
+the refused coroutine to run. Two things are left alone, because they are
+still the caller's: what a closure captures, and a wrapper's own argument
+that is not a coroutine, such as a list passed where a coroutine belongs. A
+parameter's default cannot be told from a passed argument, so a default
+that holds coroutines has them closed too.
 
 `tests/test_case_attribution.py` holds the three as clauses 4–6 of the static
 net:
@@ -1056,20 +1071,140 @@ net:
   - `asyncio.wait_for`, `timeout`, `timeout_at` and `Timeout`;
   - anyio's `fail_after`, `move_on_after`, `fail_at` and `move_on_at`;
   - `asyncio.wait`, `asyncio.as_completed` and anyio's `CancelScope`, when
-    given a timeout or a deadline.
+    given a timeout or a deadline, or called with a `**` splat, which may
+    carry one.
 
-  `getattr` on `asyncio` or `anyio` is refused, since its attribute cannot be
-  read. A deadline built by hand, such as `loop.call_later(t, task.cancel)`,
-  has no name to match and is left to the runtime register.
+  A module the net reads is reached by a dotted name, since nothing else
+  says which attribute is read. That covers `asyncio`, `anyio` and their
+  submodules, every module under `src/` and `scripts/` and the packages
+  above one (`src` itself among them), `importlib`, `sys` and `builtins`,
+  which hold the lookup tools, and `__main__` and `__mp_main__`. Those two
+  are the running script's own namespace under the name it runs as, which
+  no resolver can place, so importing either is refused outright. The
+  clause refuses, by six rules rather than a list of tools. A rule that names
+  an attribute reads it in every spelling: `x.a`, `from x import a`,
+  `getattr`/`hasattr`/`setattr`/`delattr(x, "a")` through any spelling of the
+  tool, and `vars(x)["a"]` or `x.__dict__["a"]`. The test file holds this as
+  a matrix of each rule against each spelling:
+  - such a module used as a value, such as an argument to `getattr`, `vars`
+    or any other call, or stored; or written over, by assigning or deleting
+    an attribute of it or of anything in it (`asyncio.wait_for = fake`),
+    after which every use elsewhere is still read as the original. The
+    exception is a plain `x = module`
+    alias at module level or in a function that the resolver recorded as
+    that module. The resolver reads aliases in one pass, so an alias of an
+    alias bound deeper in the tree, such as `b = a` before the `if` that
+    binds `a = asyncio`, is never recorded, and is refused. In a class body
+    an alias is reached as `K.m`, which the resolver does not follow, so it
+    is refused too, and so is any import in a class body.
+  - a dunder attribute of such a module or of anything in one, such as
+    `asyncio.__dict__` or `stage_call.__call__`; and an attribute of
+    anything named at run time, a local's included, since a computed name
+    may be a namespace attribute. A plain `getattr(obj, k)` is refused with
+    it.
+  - a str or bytes literal that begins with the name of such a module
+    followed by a separator or nothing (`'asyncio'`, `'src.llm.call'`,
+    `'asyncio:wait_for'`, and the other spellings the resolvers accept, such
+    as `'asyncio:'` or `'asyncio..wait_for'`), or a path to anything under
+    `src/` or `scripts/`, whatever it is given to:
+    `import_module`, `__import__`, `sys.modules`, `pkgutil.resolve_name`,
+    `pydoc.locate`, `find_spec`, `eval`, or a namespace's key. The
+    exceptions read nothing: the left side of `in sys.modules`, and a
+    string compared with `__name__`, as in `if __name__ == "__main__"`.
+  - a name computed at run time given to the lookups that take one:
+    `import_module` or `__import__` on a computed or relative name, and
+    `sys.modules` used other than by a literal key or an `in` test, a
+    write such as `sys.modules |= {k: fake}` included.
+  - a namespace of a file's names: `globals()`, `locals()`, a bare
+    `vars()`, `__builtins__`, a function's `__globals__`, and a frame's
+    `f_globals`, `f_locals` and `f_builtins`. A namespace attribute's name
+    as a string is refused whatever tool takes it. Also `eval`, `exec` and
+    `compile`, which run names out of a string. A bare one of these names is
+    always read as the builtin, as is one under an alias imported from
+    `builtins`, and binding one anywhere in the file is refused, since a
+    file-wide table cannot say which scope binds it. Also `sys.path`,
+    `sys.meta_path` and `sys.path_hooks`, whose change moves the import
+    roots the resolver assumes.
+  - `import_module`, `__import__`, `globals`, `locals`, `vars`, `getattr`,
+    `hasattr`, `setattr` and `delattr` named other than as the callee of a
+    call, or called with a `*` or `**` splat, whose arguments
+    cannot be read.
+
+  Left open, and measured permitted: a name computed at run time given to
+  any other resolver, such as `pkgutil.resolve_name(name)` or
+  `pydoc.locate(name)`, and a module returned by a call that takes no name,
+  such as `inspect.getmodule(f)` or a search of `gc.get_objects()`, and a
+  path built at run time given to a loader, such as
+  `runpy.run_path(str(here / "llm.py"))`. Also open, filed as #500: a read
+  module reached as an attribute of another module (`os.sys.modules`,
+  `importlib.sys.modules`). A star import of one is refused, with every
+  star import (below). And a dunder, a write or a computed attribute on a
+  read member, given to a tool other than the four reflection builtins,
+  such as `operator.attrgetter("__dict__")` or `object.__setattr__`; a
+  dunder string is used benignly in scope, so only a namespace attribute is
+  refused by its string. Code run from a string by anything but `eval`,
+  `exec` and `compile`, such as `timeit.timeit(src)`, `cProfile.run(src)`
+  or `code.InteractiveInterpreter().runsource(src)`: the net reads no code
+  inside a string, and those three are refused by name, not because the
+  list is whole. And an import root changed other than through `sys`, by a
+  path computed at run time, such as `site.addsitedir(d)`.
+
+  A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
+  no name to match and is left to the runtime register. So is a deadline
+  set on a `CancelScope` after it is built (#500).
+
+  Every clause that reads a use of a name reads the inner part of a dotted
+  name as one: `tag_claims.__call__(...)` is a use of `tag_claims` that is
+  not a call.
+
+  The name resolution behind every clause keeps one target per name per
+  file. So a governed file may not bind one name to two different targets
+  through the bindings the resolver reads: imports, module-level `def`s and
+  `class`es, and `x = y` aliases. The resolver reads a fourth kind, the
+  star import, whose names that check does not list, and whose names the
+  resolver cannot know at all when the module is outside `src/` and
+  `scripts/`. So a star import is refused in every file under `src/` and
+  `scripts/`; there were none when this was written. A module-level
+  `__getattr__` (PEP 562) answers names no table reads in the same way, and
+  is refused in the same files, by any binding kind; a class's
+  `__getattr__` is a method, and is not one. There were none. And a name the
+  resolver binds may not be bound again in its governed file by a binding
+  it does not read: a parameter, a type parameter, an assignment it cannot
+  resolve, a loop target, a nested `def`, an `except ... as`. The table is one per file, so
+  `def cell(c, with_case=fake)` read `with_case` as the wrapper. The same is
+  held of every other module under `src/` and `scripts/` that a governed
+  name is resolved through, for that name: its table is a premise of the
+  resolution. There, a binding that does not change the module's attribute,
+  such as a parameter of the same name, is not counted. Open: such a module
+  binding the name only by a site no table reads, such as `timeout =
+  getattr(asyncio, "timeout")`.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
-  `async def`, `with_case`, or the wrappers. Anything else on the way may run
-  code at once, outside the declaration.
+  `async def` with no decorator, no other binding of its name of any kind in
+  its file, and no write over it or over an attribute of it from any file,
+  `with_case`, or the wrappers. A decorator, a later `f = wrap(f)`, a later
+  `def`, `class` or decorated `async def` of the name, or a write from
+  another file may put a function that runs code under the name. Writes are
+  read in every spelling the attribute rules read: `module.f = ...`, `del`,
+  `setattr` or `delattr`, `vars(module)["f"]` or `module.__dict__["f"]`, and
+  `module.f.__code__ = ...`, matched by the defining name, so a write
+  through a re-export counts. Outside the governed scope the rule is that a
+  write is seen only in those spellings, with a literal attribute name and
+  the tool under a name the resolver reads; any other spelling stays open,
+  such as a computed attribute, `sa = setattr`, `globals()["f"] = ...` in
+  the defining module, or `vars(m).update(f=...)`. In the governed scope
+  the lookup rules refuse each of those. Anything else
+  on the way may run code at once, outside the declaration. A helper `async def` that stores
+  the coroutine it is given instead of awaiting it is still read as
+  create-only. The stored coroutine then runs after the wrapper has finished,
+  and its rows record *undeclared*. This is ADR 0007's accepted residual
+  (#460).
 - **Clause 6.** `without_deadline` appears only at module level, or in a
   function that nothing in the tree calls or names, from another function or
   from module-level code, except the `asyncio.run(f(...))` that starts the
-  process.
+  process. `without_deadline` named other than as a callee, which no call
+  shows, is refused.
 
 At run time `stage_call` counts every judge call in `UNDECLARED_DEADLINES`,
 and each undeclared one by stage. It logs the first undeclared call of each
