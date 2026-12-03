@@ -1142,8 +1142,12 @@ net:
   read member, given to a tool other than the four reflection builtins,
   such as `operator.attrgetter("__dict__")` or `object.__setattr__`; a
   dunder string is used benignly in scope, so only a namespace attribute is
-  refused by its string. And an import root changed other than through
-  `sys`, by a path computed at run time, such as `site.addsitedir(d)`.
+  refused by its string. Code run from a string by anything but `eval`,
+  `exec` and `compile`, such as `timeit.timeit(src)`, `cProfile.run(src)`
+  or `code.InteractiveInterpreter().runsource(src)`: the net reads no code
+  inside a string, and those three are refused by name, not because the
+  list is whole. And an import root changed other than through `sys`, by a
+  path computed at run time, such as `site.addsitedir(d)`.
 
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
   no name to match and is left to the runtime register. So is a deadline
@@ -1160,7 +1164,10 @@ net:
   star import, whose names that check does not list, and whose names the
   resolver cannot know at all when the module is outside `src/` and
   `scripts/`. So a star import is refused in every file under `src/` and
-  `scripts/`; there were none when this was written. And a name the
+  `scripts/`; there were none when this was written. A module-level
+  `__getattr__` (PEP 562) answers names no table reads in the same way, and
+  is refused in the same files, by any binding kind; a class's
+  `__getattr__` is a method, and is not one. There were none. And a name the
   resolver binds may not be bound again in its governed file by a binding
   it does not read: a parameter, a type parameter, an assignment it cannot
   resolve, a loop target, a nested `def`, an `except ... as`. The table is one per file, so

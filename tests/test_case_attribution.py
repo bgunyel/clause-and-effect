@@ -981,6 +981,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   `operator.attrgetter('__dict__')`, `inspect.getattr_static`,
 #   `object.__setattr__` — since only a namespace attribute is refused by its
 #   string: a dunder string is used benignly in scope (`'__unparseable__'`);
+#   code run from a string by anything but `eval`, `exec` and `compile` —
+#   `timeit.timeit(src)`, `cProfile.run(src)`, `pdb.run(src)`,
+#   `code.InteractiveInterpreter().runsource(src)` among them: the rule is
+#   that the net reads no code inside a string, and those three are refused
+#   by name, not because the list is whole (#499 review round 8);
 #   and an import root changed other than through `sys`, by a path computed
 #   at run time (`site.addsitedir(d)`; a literal one under `src/` is refused
 #   by its string) or `PYTHONPATH` in a child's environment.
@@ -1057,7 +1062,10 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # deferred `from scripts.util import timeout` won over a star's asyncio
 # `timeout`, and the twice-bound check, not reading stars, saw one binding).
 # There were none in the pool when written, and the refusal closes #500's
-# `from asyncio import *` with it. And a name the resolver binds may not be
+# `from asyncio import *` with it. A module-level `__getattr__` (PEP 562)
+# answers names the same way, by any binding kind, and is refused in every
+# file the pool reads for the same reason (`_module_getattrs`, #499 review
+# round 8); there were none. And a name the resolver binds may not be
 # bound again in its file by any site it does not read — a parameter, a
 # type parameter (`async def cell[with_case](c)`, #499 review round 6), a
 # store it cannot resolve, a loop target, a nested `def`, an `except ... as`
@@ -1694,6 +1702,22 @@ def _twice_bound(sources: list[_Source]) -> list[str]:
             and isinstance(node.value, (ast.Name, ast.Attribute))
         )
     return found
+
+
+def _module_getattrs(sources: list[_Source]) -> list[str]:
+    """
+    A module-level ``__getattr__`` (PEP 562) in any file the pool reads, by
+    any binding kind: like a star import, it answers names no table reads,
+    so a resolution through the module (`from src.llm.shim import timeout`)
+    read as clean while the run got asyncio's (#499 review round 8). A
+    class's ``__getattr__`` is a method, and is not one. There were none in
+    the pool when written.
+    """
+    return [
+        f"{s.path}:{node.lineno}: a module __getattr__ answers names no table reads"
+        for s in sources for node, name, _ in s.sites
+        if name == "__getattr__" and s.scope_of(node) is None
+    ]
 
 
 def _star_imports(sources: list[_Source]) -> list[str]:
@@ -2875,6 +2899,26 @@ def test_a_star_import_is_refused_in_every_file_the_pool_reads(files, expected):
     assert _star_imports(sources) == expected
 
 
+@pytest.mark.parametrize("shim, expected", [
+    # The control: a class's `__getattr__` is a method, not the module's.
+    ("class Lazy:\n    def __getattr__(self, name):\n        return name\n", []),
+    # #499 review round 8: PEP 562, measured `[]` at 7dea01a by clause 4 and
+    # the twice-bound check — the probe's `timeout` is asyncio's at run time.
+    ("def __getattr__(name):\n    import asyncio\n    return getattr(asyncio, name)\n",
+     ["src/llm/shim.py:1: a module __getattr__ answers names no table reads"]),
+    # Any binding kind at module scope, not only a `def`.
+    ("import functools, asyncio\n__getattr__ = functools.partial(getattr, asyncio)\n",
+     ["src/llm/shim.py:2: a module __getattr__ answers names no table reads"]),
+])
+def test_a_module_getattr_is_refused_in_every_file_the_pool_reads(shim, expected):
+    sources = _sources({
+        "src/llm/shim.py": shim,
+        "scripts/probe.py": "from src.llm.shim import timeout\nasync def cell(c):\n    async with timeout(5):\n        pass\n",
+    })
+
+    assert _module_getattrs(sources) == expected
+
+
 @pytest.mark.parametrize("hop, expected", [
     # The control: a non-governed module a governed name resolves through,
     # with one binding of the name, read as it is.
@@ -3613,6 +3657,7 @@ def test_no_name_in_scope_is_bound_to_two_targets_in_one_file():
 
     assert _twice_bound(sources) == []
     assert _star_imports(sources) == []
+    assert _module_getattrs(sources) == []
     assert len(governed) >= 33
     assert sum(len(s.bindings) for s in governed) >= 701
     assert len(imports) >= 474
