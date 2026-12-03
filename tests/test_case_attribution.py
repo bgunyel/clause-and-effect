@@ -352,6 +352,41 @@ def test_a_refusal_closes_the_coroutines_the_refused_one_holds():
     assert inner.cr_frame is None
 
 
+async def _run_one(c):
+    return c
+
+
+async def _run_all(*cs):
+    return cs
+
+
+@pytest.mark.parametrize("hold", [
+    lambda wc: _run_one(wc),  # the control: held directly in a local
+    lambda wc: _run_all(wc),  # in a `*args` tuple (#460 item 8, measured)
+    lambda wc: _run_one([wc]),
+    lambda wc: _run_one({wc}),
+    lambda wc: _run_one({"k": wc}),
+    lambda wc: _run_one([("k", {"k": wc})]),  # containers inside containers
+], ids=["local", "tuple", "list", "set", "dict-value", "nested"])
+def test_a_refusal_closes_the_coroutines_held_inside_containers(hold):
+    """
+    #460 item 8: ``with_deadline(0, run_all(with_case("c", stage())))``
+    reported both coroutines as never awaited, because only a coroutine held
+    directly in a frame's locals was closed. Tuples, lists, sets and dict
+    values are looked inside too, transitively.
+    """
+    async def stage():
+        raise AssertionError("ran")
+
+    inner = stage()
+    wrapped = with_case("c", inner)
+
+    with pytest.raises(ValueError):
+        with_deadline(0, hold(wrapped))
+
+    assert (wrapped.cr_frame, inner.cr_frame) == (None, None)
+
+
 def test_with_deadline_refuses_a_task_at_the_call(rows):
     async def main():
         task = asyncio.ensure_future(_one("early"))
@@ -695,7 +730,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # **Clause 3**: nothing in scope calls `llm_call` or `llm_call_sync` except
 # `src/eval/sufficiency/llm.py`. This is **not a second net; it is the premise
 # under which phase 1 is exhaustive**, because phase 1 keys on the one name
-# `stage_call`. Delete it and the derivation silently narrows.
+# `stage_call`. Delete it and the derivation silently narrows. Both count
+# calls, so neither the two wrappers nor `stage_call` may be named in scope
+# other than as a call's callee, outside that adapter (#460 item 6):
+# `functools.partial(llm_call, ...)` and `g = stage_call` are calls no clause
+# reads.
 #
 # **The deadline clauses (#435 review rounds 1–3, ADR 0007).** A declaration
 # in scope takes one form: a coroutine wrapper that declares inside the
@@ -715,10 +754,25 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   keyword, in every signature here), `asyncio.wait`, `asyncio.as_completed`
 #   and anyio's `CancelScope`. A reference that is not a call —
 #   `partial(asyncio.wait, timeout=5)` — is refused, since its arguments
-#   cannot be read, and so is `getattr` on `asyncio` or `anyio`, whose
-#   attribute cannot be. Every primitive, not only those that reach a stage: a
-#   reachability question would be one more derivation to be wrong. **Not
-#   recognised**: a deadline built by hand — `loop.call_later(t,
+#   cannot be read, and so is a call to one of the last three that carries a
+#   `**` splat (#460 item 7); a `*` splat cannot carry a keyword. Every
+#   primitive, not only those that reach a stage: a reachability question
+#   would be one more derivation to be wrong.
+#
+#   **A module that has primitives is reached only by a dotted name** — an
+#   `asyncio` or `anyio` module, or a submodule of either — since only a
+#   dotted name says which attribute is read (#460 item 2). Refused: the
+#   module used as a value, other than as an alias the resolver follows (`aio
+#   = asyncio`) — passed to `getattr`, `vars`, `inspect.getmembers` or any
+#   call, stored, annotated; a dunder attribute of it, `asyncio.__dict__`
+#   among them; a module named by a string, through `importlib.import_module`
+#   or `__import__`, unless the string is a literal naming another module;
+#   `sys.modules` read other than by a literal key naming another module, or
+#   tested with `in`; and `globals()`, `locals()` and a bare `vars()`, whose
+#   keys are this file's names. Each refuses a benign use too —
+#   `asyncio.__name__`, `sys.modules[__name__]` — and none is used in scope.
+#
+#   **Not recognised**: a deadline built by hand — `loop.call_later(t,
 #   task.cancel)`, a sleep raced against the call — has no name to resolve,
 #   and is what the runtime register is for.
 # - **Clause 5, coverage.** Every path from a root to a stage site crosses a
@@ -749,7 +803,11 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # not read through. Each is a refusal, not a permission, when benign. What
 # stays permitted is a coroutine that awaits a Task created *outside* the
 # wrapper that runs it: the Task copied the context it was created in, and no
-# clause follows a Task from creation to await.
+# clause follows a Task from creation to await. So is an `async def` helper
+# that stores the coroutine it is given instead of awaiting it — `await
+# without_deadline(enqueue(main()))`, the stored `main()` gathered after — which
+# is read through as create-only, and whose rows record *undeclared* (#460
+# item 1, ADR 0007).
 #
 # **The scope is `src/eval/` and `scripts/`**, and a scope is not an exemption
 # list: it names the directories the rule governs. Most stage calls in the tree
@@ -760,8 +818,19 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # **Names are resolved to their defining module, transitively** (#435 review
 # round 1). Within a file: imports, aliases (`import ... as`), relative imports
 # (from a package `__init__` too), a module-level `x = y` alias, and a binding
-# from anywhere in the file, deferred imports included; two different bindings
-# of one name in one file would be conflated, which no file in scope does.
+# from anywhere in the file, deferred imports included. One target is kept per
+# name per file: of the imports, the one read last — breadth-first, so a
+# deferred import outranks a module-level one — then a module-level `def`,
+# `class` or alias over any import, and a function's alias only where nothing
+# else binds the name. So a name bound to two different targets reads as one
+# of them at every use, and a module-level `from asyncio import timeout` used
+# in one function read as `scripts.util`'s when another function imported
+# that one (#460 item 3, measured). Such a name is refused in a governed file;
+# none was, over 33 files and 474 import bindings, when written. **The
+# trade**: a deliberate shadow is refused although benign — a later binding
+# that the use really does run, or a local import of another `dumps` — and a
+# row pins it. Two paths to one object, or a re-export to one definition, are
+# one target.
 # Across files: a name that lands on a module which itself binds it to an
 # import (`from src.eval.sufficiency.judge import adjudicate`), or which has it
 # through a star import, is followed to where it is defined, with cycle
@@ -829,28 +898,12 @@ class _Source:
         self.names: dict[str, str] = {}
         self.stars: list[str] = []
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    # A package's `__init__` is its own package: `from . import x`
-                    # there means the package itself, one level less to strip.
-                    package = self.module.split(".")
-                    if not self.is_package:
-                        package = package[:-1]
-                    package = package[: len(package) - (node.level - 1)]
-                    base = ".".join([*package, base] if base else package)
-                for alias in node.names:
-                    if alias.name == "*":
-                        self.stars.append(base)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for name, target in self._imported(node):
+                    if name == "*":
+                        self.stars.append(target)
                     else:
-                        self.names[alias.asname or alias.name] = f"{base}.{alias.name}"
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        self.names[alias.asname] = alias.name
-                    else:
-                        head = alias.name.split(".")[0]
-                        self.names[head] = head
+                        self.names[name] = target
         for node in self.tree.body:
             if isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
                 self.names[node.name] = f"{self.module}.{node.name}"
@@ -874,6 +927,48 @@ class _Source:
                 and (target := self._local(node.value)) is not None
             ):
                 self.names[node.targets[0].id] = target
+        # Every binding read above, in source order, for the check that no
+        # name in a governed file is bound to two targets (#460 item 3).
+        self.bindings: list[tuple[int, int, str, str]] = sorted(self._bindings())
+
+    def _imported(self, node: ast.Import | ast.ImportFrom) -> list[tuple[str, str]]:
+        """The (local name, dotted target) pairs an import binds; ``"*"`` for a star's module."""
+        if isinstance(node, ast.Import):
+            return [
+                (alias.asname, alias.name) if alias.asname
+                else (alias.name.split(".")[0],) * 2
+                for alias in node.names
+            ]
+        base = node.module or ""
+        if node.level:
+            # A package's `__init__` is its own package: `from . import x`
+            # there means the package itself, one level less to strip.
+            package = self.module.split(".")
+            if not self.is_package:
+                package = package[:-1]
+            package = package[: len(package) - (node.level - 1)]
+            base = ".".join([*package, base] if base else package)
+        return [
+            ("*", base) if alias.name == "*" else (alias.asname or alias.name, f"{base}.{alias.name}")
+            for alias in node.names
+        ]
+
+    def _bindings(self):
+        """(line, column, name, dotted target) for every binding the resolver reads."""
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for name, target in self._imported(node):
+                    if name != "*":
+                        yield node.lineno, node.col_offset, name, target
+            elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and self.parent.get(node) is self.tree:
+                yield node.lineno, node.col_offset, node.name, f"{self.module}.{node.name}"
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and (target := self._local(node.value)) is not None
+            ):
+                yield node.lineno, node.col_offset, node.targets[0].id, target
 
     def _local(self, expr: ast.expr) -> str | None:
         """The dotted name an expression spells through this file's bindings alone."""
@@ -1079,16 +1174,20 @@ def _sites(sources: list[_Source], entries: set[str]):
             yield f"{s.path}:{call.lineno}", wrapped
 
 
+def _uncalled(s: _Source, targets: set[str]) -> list[str]:
+    """Each use of a name in ``targets`` that is not the callee of a call."""
+    found = []
+    for node in s.uses(targets):
+        parent = s.parent.get(node)
+        if isinstance(parent, ast.Call) and parent.func is node:
+            continue
+        found.append(f"{s.path}:{node.lineno}")
+    return found
+
+
 def _references(sources: list[_Source], entries: set[str]) -> list[str]:
     """An entry point named other than as the callee of a call, which clause 2 cannot see."""
-    found = []
-    for s in _governed(sources):
-        for node in s.uses(entries):
-            parent = s.parent.get(node)
-            if isinstance(parent, ast.Call) and parent.func is node:
-                continue
-            found.append(f"{s.path}:{node.lineno}")
-    return found
+    return [ref for s in _governed(sources) for ref in _uncalled(s, entries)]
 
 
 def _wrapper_callers(sources: list[_Source]) -> list[str]:
@@ -1098,6 +1197,45 @@ def _wrapper_callers(sources: list[_Source]) -> list[str]:
         for s in _governed(sources) if s.path != JUDGE_ADAPTER
         for c in s.calls() if s.qualify(c.func) in WRAPPERS
     ]
+
+
+def _wrapper_references(sources: list[_Source]) -> list[str]:
+    """
+    Clause 3's other half (#460 item 6): ``llm_call``, ``llm_call_sync`` or
+    ``stage_call`` named other than as a call's callee, outside the judge's
+    adapter. A reference — ``functools.partial(llm_call, ...)``, ``g =
+    stage_call`` — is called where no clause reads it.
+    """
+    return [
+        ref
+        for s in _governed(sources) if s.path != JUDGE_ADAPTER
+        for ref in _uncalled(s, WRAPPERS | {STAGE_CALL})
+    ]
+
+
+def _identity(target: str) -> tuple:
+    """What a dotted name names: the object, for an ``asyncio`` or ``anyio`` path; else the name."""
+    obj = _object_at(target)
+    return ("object", id(obj)) if obj is not None else ("name", target)
+
+
+def _twice_bound(sources: list[_Source]) -> list[str]:
+    """
+    #460 item 3: a name bound to two different targets in one governed file,
+    at each binding that differs from the first. The resolver keeps one target
+    per name per file, so such a name reads as one of them at every use.
+    """
+    found = []
+    for s in _governed(sources):
+        first: dict[str, tuple[tuple, str]] = {}
+        for line, _, name, local in s.bindings:
+            target = s.pool.canonical(local)
+            key = _identity(target)
+            if name not in first:
+                first[name] = key, target
+            elif first[name][0] != key:
+                found.append(f"{s.path}:{line}: {name} is bound to {first[name][1]} and to {target}")
+    return found
 
 
 def _argument(call: ast.Call, keyword: str, position: int | None) -> ast.expr | None:
@@ -1137,9 +1275,10 @@ def _is_primitive(obj) -> bool:
 
 def _raw_deadlines(sources: list[_Source]) -> list[str]:
     """
-    Clause 4: an outer-deadline primitive named in scope, ``getattr`` on a
-    module that has them, or ``deadline_in_force`` named rather than one of
-    the two wrappers built on it.
+    Clause 4: an outer-deadline primitive named in scope, a module that has
+    them reached other than by a dotted name (:func:`_unreadable`), or
+    ``deadline_in_force`` named rather than one of the two wrappers built on
+    it.
     """
     found = []
     for s in _governed(sources):
@@ -1156,21 +1295,92 @@ def _raw_deadlines(sources: list[_Source]) -> list[str]:
             called = isinstance(parent, ast.Call) and parent.func is node
             if obj in A_DEADLINE_WHEN_GIVEN and called:
                 given = _argument(parent, *A_DEADLINE_WHEN_GIVEN[obj])
-                if given is None or _same(given, ast.Constant(None)):
+                # A `**` splat may carry the deadline, and cannot be read
+                # (#460 item 7). A `*` splat cannot: the argument is a keyword.
+                splat = any(k.arg is None for k in parent.keywords)
+                if not splat and (given is None or _same(given, ast.Constant(None))):
                     continue
             found.append(f"{s.path}:{node.lineno}: {name} imposes a deadline outside with_deadline")
         for node in s.uses({DEADLINE}):
             found.append(f"{s.path}:{node.lineno}: deadline_in_force named outside the wrappers")
-        for call in s.calls():
-            if not (
-                isinstance(call.func, ast.Name) and call.func.id == "getattr"
-                and "getattr" not in s.names and call.args
-            ):
-                continue
-            name = s.qualify(call.args[0])
-            if name and inspect.ismodule(_object_at(name)):
-                found.append(f"{s.path}:{call.lineno}: getattr on {name} cannot be read")
+        found.extend(f"{s.path}:{line}: {why}" for line, _, why in sorted(_unreadable(s)))
     return found
+
+
+_DYNAMIC_IMPORTS = {"importlib.import_module", "importlib.__import__", "builtins.__import__"}
+_NAMESPACES = {"globals", "locals", "vars"}
+
+
+def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
+    """Whether ``func`` is one of the builtins ``names``: bare and unbound here, or through ``builtins``."""
+    if isinstance(func, ast.Name) and func.id not in s.names:
+        return func.id in names
+    return s.qualify(func) in {f"builtins.{n}" for n in names}
+
+
+def _primitive_module(s: _Source, node: ast.expr) -> str | None:
+    """The dotted name of the ``asyncio`` or ``anyio`` module an expression names, if it does."""
+    name = s.qualify(node)
+    return name if name and inspect.ismodule(_object_at(name)) else None
+
+
+def _literal_module(key: ast.expr | None) -> str | None:
+    """The module a literal string names; ``None`` when the key is not a literal string."""
+    return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+
+
+def _unreadable(s: _Source):
+    """
+    Clause 4's other half: (line, column, why) wherever a module that has
+    primitives is reached other than by a dotted name the resolver reads.
+    """
+    for node in ast.walk(s.tree):
+        parent = s.parent.get(node)
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            if s.qualify(node) == "sys.modules":
+                key = parent.slice if isinstance(parent, ast.Subscript) and parent.value is node else None
+                module = _literal_module(key)
+                if module is not None:
+                    if module.split(".")[0] in _PRIMITIVE_ROOTS:
+                        yield node.lineno, node.col_offset, f"sys.modules on {module} cannot be read"
+                elif not (
+                    isinstance(parent, ast.Compare) and node in parent.comparators
+                    and all(isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops)
+                ):
+                    yield (node.lineno, node.col_offset,
+                           "sys.modules read other than by a literal key cannot be read")
+                continue
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                # The inner part of a dotted name, read; but not a dunder of it.
+                attr = parent.attr
+                if attr.startswith("__") and attr.endswith("__") and (name := _primitive_module(s, node)):
+                    yield node.lineno, node.col_offset, f"{attr} on {name} cannot be read"
+                continue
+            name = _primitive_module(s, node)
+            if name is None:
+                continue
+            if (
+                isinstance(parent, ast.Assign) and parent.value is node
+                and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name)
+            ):
+                continue  # an alias, which the resolver follows
+            call = s.parent.get(parent) if isinstance(parent, ast.keyword) else parent
+            if isinstance(call, ast.Call) and call.func is not node:
+                yield node.lineno, node.col_offset, f"{ast.unparse(call.func)} on {name} cannot be read"
+            else:
+                yield node.lineno, node.col_offset, f"{name} used as a value cannot be read"
+        elif isinstance(node, ast.Call):
+            if _builtin(s, node.func, {"__import__"}) or s.qualify(node.func) in _DYNAMIC_IMPORTS:
+                key = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg == "name"), None)
+                module = _literal_module(key)
+                spelling = ast.unparse(node.func)
+                if module is None:
+                    yield node.lineno, node.col_offset, f"{spelling} on a computed name cannot be read"
+                elif module.split(".")[0] in _PRIMITIVE_ROOTS:
+                    yield node.lineno, node.col_offset, f"{spelling} on {module} cannot be read"
+            elif _builtin(s, node.func, _NAMESPACES) and not node.args and not node.keywords:
+                yield node.lineno, node.col_offset, f"{ast.unparse(node.func)}() cannot be read"
 
 
 def _reaching_undeclared(sources: list[_Source], entries: set[str]) -> set[str]:
@@ -1404,6 +1614,61 @@ def test_clause_3_follows_the_adapter_s_re_export(probe, expected):
     assert _wrapper_callers(sources) == expected
 
 
+_ADAPTER = (
+    "from src.llm.call import llm_call, llm_call_sync\n"
+    "async def stage_call(r, q, *, model_params, stage):\n"
+    "    return await llm_call(r, q)\n"
+    "run = llm_call\n"
+)
+
+
+@pytest.mark.parametrize("probe, expected", [
+    # Called: clause 3's and phase 1's to see, not a reference.
+    ("from src.llm.call import llm_call\n"
+     "async def main():\n"
+     "    await llm_call(None, 'p')\n",
+     []),
+    ("from src.eval.sufficiency.llm import stage_call\n"
+     "async def tag(q):\n"
+     "    return await stage_call(None, q, model_params={}, stage='A2')\n",
+     []),
+    # #460 item 6, measured permitted before the fix: by reference.
+    ("import functools\n"
+     "from src.llm.call import llm_call\n"
+     "async def main():\n"
+     "    await functools.partial(llm_call, None)()\n",
+     ["scripts/probe.py:4"]),
+    ("import functools\n"
+     "from src.eval.sufficiency.llm import stage_call\n"
+     "async def main():\n"
+     "    await functools.partial(stage_call, None)('q', model_params={}, stage='A2')\n",
+     ["scripts/probe.py:4"]),
+    ("from src.eval.sufficiency.llm import stage_call\n"
+     "async def main():\n"
+     "    g = stage_call\n"
+     "    await g(None, 'q', model_params={}, stage='A2')\n",
+     ["scripts/probe.py:3"]),
+    # Through the adapter's re-export, and the sync wrapper as a dotted name.
+    ("from src.eval.sufficiency import llm\n"
+     "HANDLERS = {'sync': llm.llm_call_sync, 'async': llm.llm_call}\n",
+     ["scripts/probe.py:2", "scripts/probe.py:2"]),
+])
+def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expected):
+    """
+    #460 item 6: clause 3 counts calls, and phase 1 keys on calls to
+    ``stage_call``, so a reference passes both and is what they cannot see;
+    the judge's adapter, which defines one and re-exports the other, is the
+    one file outside the rule.
+    """
+    sources = _sources({
+        JUDGE_ADAPTER: _ADAPTER,
+        "src/llm/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
+        "scripts/probe.py": probe,
+    })
+
+    assert _wrapper_references(sources) == expected
+
+
 def test_a_re_export_outside_the_governed_scope_is_followed_and_not_governed():
     """
     The resolution reads wider than the rule: a probe that takes a stage
@@ -1470,6 +1735,74 @@ def test_a_re_export_cycle_terminates():
     assert probe.qualify(probe.calls()[0].func) in {"src.eval.a.x", "src.eval.b.x"}
 
 
+_UTIL = "def timeout(x):\n    return x\ndef dumps(x):\n    return x\n"
+
+
+@pytest.mark.parametrize("probe, expected", [
+    # One binding, and one target bound twice — by two module paths to one
+    # object, or through a re-export to one definition — are one target.
+    ("from asyncio import timeout\n", []),
+    ("from asyncio import timeout\n"
+     "def later():\n"
+     "    from asyncio.timeouts import timeout\n"
+     "    return timeout\n",
+     []),
+    ("from src.eval.sufficiency.reexport import tag_claims\n"
+     "def later():\n"
+     "    from src.eval.sufficiency.stage_x import tag_claims\n"
+     "    return tag_claims\n",
+     []),
+    # #460 item 3: a permitting miss, measured — the deferred import is read
+    # last and wins, and `cell`'s `timeout`, which is asyncio's, read as util's.
+    ("from asyncio import timeout\n"
+     "async def cell(c):\n"
+     "    async with timeout(5):\n"
+     "        pass\n"
+     "def _later():\n"
+     "    from scripts.util import timeout\n"
+     "    return timeout\n",
+     ["scripts/probe.py:6: timeout is bound to asyncio.timeout and to scripts.util.timeout"]),
+    ("from scripts.util import timeout\n"
+     "from asyncio import timeout\n",
+     ["scripts/probe.py:2: timeout is bound to scripts.util.timeout and to asyncio.timeout"]),
+    ("import asyncio\n"
+     "from scripts.util import timeout\n"
+     "async def cell(c):\n"
+     "    timeout = asyncio.timeout\n",
+     ["scripts/probe.py:4: timeout is bound to scripts.util.timeout and to asyncio.timeout"]),
+    ("from scripts.util import timeout\n"
+     "def timeout(x):\n"
+     "    return x\n",
+     ["scripts/probe.py:2: timeout is bound to scripts.util.timeout and to scripts.probe.timeout"]),
+    # The trade: a deliberate shadow is refused although benign, the later
+    # binding being the one the use runs at run time ...
+    ("from asyncio import timeout\n"
+     "from scripts.util import timeout\n",
+     ["scripts/probe.py:2: timeout is bound to asyncio.timeout and to scripts.util.timeout"]),
+    # ... and a local shadow of nothing that imposes a deadline.
+    ("from json import dumps\n"
+     "def report(x):\n"
+     "    from scripts.util import dumps\n"
+     "    return dumps(x)\n",
+     ["scripts/probe.py:3: dumps is bound to json.dumps and to scripts.util.dumps"]),
+])
+def test_a_name_bound_to_two_targets_in_one_governed_file_is_refused(probe, expected):
+    """
+    #460 item 3: the resolver keeps one target per name per file, so a name
+    bound to two would be read as one of them wherever it is used. Measured
+    at zero in the governed files when written, so it is refused rather than
+    resolved per scope.
+    """
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "src/eval/sufficiency/reexport.py": _REEXPORT,
+        "scripts/util.py": _UTIL,
+        "scripts/probe.py": probe,
+    })
+
+    assert _twice_bound(sources) == expected
+
+
 # ---- the deadline clauses, on literal sources -----------------------------
 
 _PROBE_HEAD = (
@@ -1529,6 +1862,87 @@ def _deadline_sources(body: str) -> list[_Source]:
     ("async def cell(c, obj):\n"
      "    return getattr(obj, 'case_id')\n",
      []),
+    # #460 item 2: the module reached other than by a dotted name, measured
+    # permitted before the fix. Passed to a call, `vars` as `getattr` was ...
+    ("async def cell(c):\n"
+     "    await vars(asyncio)['wait_for'](with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:6: vars on asyncio cannot be read"]),
+    ("import inspect\n"
+     "async def cell(c):\n"
+     "    return dict(inspect.getmembers(asyncio))['wait_for']\n",
+     ["scripts/probe.py:7: inspect.getmembers on asyncio cannot be read"]),
+    # ... held where the resolver does not follow it ...
+    ("MODULES = [asyncio]\n"
+     "async def cell(c):\n"
+     "    aio: object = asyncio\n"
+     "    await aio.wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:5: asyncio used as a value cannot be read",
+      "scripts/probe.py:7: asyncio used as a value cannot be read"]),
+    # ... through a dunder attribute ...
+    ("async def cell(c):\n"
+     "    await asyncio.__dict__['wait_for'](with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:6: __dict__ on asyncio cannot be read"]),
+    # ... or named by a string, or by a name computed at run time.
+    ("import importlib\n"
+     "async def cell(c):\n"
+     "    await importlib.import_module('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: importlib.import_module on asyncio cannot be read"]),
+    ("import importlib\n"
+     "async def cell(c):\n"
+     "    await importlib.import_module('asyncio.tasks').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: importlib.import_module on asyncio.tasks cannot be read"]),
+    ("async def cell(c):\n"
+     "    await __import__('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:6: __import__ on asyncio cannot be read"]),
+    ("import sys\n"
+     "async def cell(c):\n"
+     "    await sys.modules['asyncio'].wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: sys.modules on asyncio cannot be read"]),
+    ("import importlib\n"
+     "async def cell(c, name):\n"
+     "    await importlib.import_module(name).wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: importlib.import_module on a computed name cannot be read"]),
+    # The namespaces a module is read from by key: every read but a literal
+    # key naming another module, or an `in` test, is refused.
+    ("import sys\n"
+     "async def cell(c):\n"
+     "    await sys.modules.get('asyncio').wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:7: sys.modules read other than by a literal key cannot be read"]),
+    ("async def cell(c):\n"
+     "    await globals()['asyncio'].wait_for(with_case(c, tag_claims('q', 'a', {})), 60)\n",
+     ["scripts/probe.py:6: globals() cannot be read"]),
+    ("import anyio\n"
+     "import importlib\n"
+     "async def cell(c):\n"
+     "    with vars(anyio)['fail_after'](5):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n"
+     "    with anyio.__dict__['fail_after'](5):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n"
+     "    with importlib.import_module('anyio').fail_after(5):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:8: vars on anyio cannot be read",
+      "scripts/probe.py:10: __dict__ on anyio cannot be read",
+      "scripts/probe.py:12: importlib.import_module on anyio cannot be read"]),
+    # Another module by a string, and the module by a dotted name, are read.
+    ("import importlib\n"
+     "import sys\n"
+     "def codec():\n"
+     "    return importlib.import_module('json'), sys.modules['json'], asyncio.run, 'anyio' in sys.modules\n",
+     []),
+    # #460 item 7: a `**` splat on a primitive that is one when given a
+    # deadline, whose arguments cannot be read; measured permitted before the fix.
+    ("async def cell(c):\n"
+     "    await asyncio.wait([asyncio.ensure_future(with_case(c, tag_claims('q', 'a', {})))], **{'timeout': 60})\n",
+     ["scripts/probe.py:6: asyncio.wait imposes a deadline outside with_deadline"]),
+    ("async def cell(c, kw):\n"
+     "    for f in asyncio.as_completed([with_case(c, tag_claims('q', 'a', {}))], **kw):\n"
+     "        await f\n",
+     ["scripts/probe.py:6: asyncio.as_completed imposes a deadline outside with_deadline"]),
+    ("import anyio\n"
+     "async def cell(c, opts):\n"
+     "    with anyio.CancelScope(**opts):\n"
+     "        await with_case(c, tag_claims('q', 'a', {}))\n",
+     ["scripts/probe.py:7: anyio.CancelScope imposes a deadline outside with_deadline"]),
     # N3a, N3b: given a timeout (keyword-only on 3.13, #459); and none given.
     ("async def cell(c):\n"
      "    await asyncio.wait([asyncio.ensure_future(with_case(c, tag_claims('q', 'a', {})))], timeout=60)\n",
@@ -1740,7 +2154,23 @@ def test_no_stage_function_in_scope_is_used_by_reference():
 
 def test_only_the_judge_adapter_calls_the_wrappers_in_scope():
     """Clause 3 — the premise under which phase 1 is exhaustive."""
-    assert _wrapper_callers(_sources(_on_disk())) == []
+    sources = _sources(_on_disk())
+
+    assert _wrapper_callers(sources) == []
+    assert _wrapper_references(sources) == []
+
+
+def test_no_name_in_scope_is_bound_to_two_targets_in_one_file():
+    """
+    #460 item 3: the premise under which one target per name per file is a
+    resolution. Zero when written, over 33 governed files and 474 import
+    bindings; the floor below holds the measurement to literals, so a
+    collection that broke and saw no binding cannot pass on none.
+    """
+    sources = _sources(_on_disk())
+
+    assert _twice_bound(sources) == []
+    assert sum(len(s.bindings) for s in _governed(sources)) >= 474
 
 
 def test_no_outer_deadline_in_scope_is_imposed_but_by_with_deadline():

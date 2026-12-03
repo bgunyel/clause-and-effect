@@ -588,21 +588,42 @@ async def _without_deadline(coro: Coroutine[object, object, _T]) -> _T:
         return await coro
 
 
-def _close_unstarted(coro: object) -> None:
+def _close_unstarted(held: object) -> None:
     """
     Close a refused coroutine, and every unstarted coroutine it holds.
 
     A coroutine that has not started keeps its arguments in its frame's
     locals, so a wrapper's coroutine (``_with_case``'s, a stage's) can be
-    found there and closed with it. Only ``CORO_CREATED`` ones: a coroutine
-    that has started belongs to whoever is running it.
+    found there and closed with it — and inside a tuple, list, set or dict
+    value held there, transitively, since ``run_all(*coros)`` holds its
+    arguments in a ``*args`` tuple (#460 item 8: ``with_deadline(0,
+    run_all(with_case("c", stage())))`` reported both as never awaited when
+    only the locals themselves were looked at). Only ``CORO_CREATED`` ones: a
+    coroutine that has started belongs to whoever is running it. Any other
+    object — a Task, a generator, a class instance — is not looked inside.
     """
-    if not inspect.iscoroutine(coro) or inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
-        return
-    held = [v for v in coro.cr_frame.f_locals.values() if inspect.iscoroutine(v)]
-    coro.close()
-    for inner in held:
+    for coro in _coroutines_in(held):
+        if inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
+            continue
+        inner = list(coro.cr_frame.f_locals.values())
+        coro.close()
         _close_unstarted(inner)
+
+
+def _coroutines_in(held: object) -> Iterator[Coroutine[object, object, object]]:
+    """The coroutines ``held`` is or contains, through tuples, lists, sets and dict values."""
+    stack, seen = [held], set()
+    while stack:
+        value = stack.pop()
+        if id(value) in seen:  # a container that holds itself
+            continue
+        seen.add(id(value))
+        if inspect.iscoroutine(value):
+            yield value
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            stack.extend(value)
+        elif isinstance(value, dict):
+            stack.extend(value.values())
 
 
 @contextmanager

@@ -1056,11 +1056,20 @@ net:
   - `asyncio.wait_for`, `timeout`, `timeout_at` and `Timeout`;
   - anyio's `fail_after`, `move_on_after`, `fail_at` and `move_on_at`;
   - `asyncio.wait`, `asyncio.as_completed` and anyio's `CancelScope`, when
-    given a timeout or a deadline.
+    given a timeout or a deadline, or called with a `**` splat, which may
+    carry one.
 
-  `getattr` on `asyncio` or `anyio` is refused, since its attribute cannot be
-  read. A deadline built by hand, such as `loop.call_later(t, task.cancel)`,
-  has no name to match and is left to the runtime register.
+  An `asyncio` or `anyio` module is reached only by a dotted name, since
+  nothing else says which attribute is read. The clause refuses the module
+  used as a value (passed to `getattr`, `vars` or any call, or stored). It
+  also refuses a dunder attribute of the module (`asyncio.__dict__`), and
+  the module named by a string through `importlib.import_module`,
+  `__import__` or `sys.modules`. And it refuses `globals()` and `locals()`.
+  A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
+  no name to match and is left to the runtime register.
+
+  The name resolution behind every clause keeps one target per name per
+  file, so a governed file may not bind one name to two different targets.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
