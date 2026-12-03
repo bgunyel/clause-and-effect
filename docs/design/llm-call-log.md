@@ -1754,9 +1754,8 @@ looks like a measurement and is not one. If a computed estimate is ever wanted,
 it belongs in a separate column that says so in its name.
 
 Nothing in the repository computes a cost with `calculate_token_cost` today.
-`gdpr_test_data_generation.py` imports it and never calls it;
-`compliance_agent.py` did the same until the import was removed in #456. Should
-either start reporting a computed cost, whether that figure is trustworthy is a
+`gdpr_test_data_generation.py` imports it and never calls it. Should anything
+start reporting a computed cost, whether that figure is trustworthy is a
 different question and belongs in `todo.md`.
 
 ### Not every call is an OpenRouter call
@@ -2746,7 +2745,10 @@ each caught, and on the same Postgres a set-aside record holding a
 `workspace_id` left neither it nor Postgres's `CONTEXT:` in any log line, on
 psycopg or asyncpg. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
-has never swept a live row (*Known gaps*).
+has never swept a live row (*Known gaps*). That nothing computes a cost with
+`calculate_token_cost` (§*Cost is read, never computed*) was checked by
+`git grep` over `src/` and `scripts/` at the commit that removed
+`compliance_agent.py`'s import of it (#456).
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
