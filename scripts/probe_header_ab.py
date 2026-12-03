@@ -618,7 +618,7 @@ async def main(args: argparse.Namespace) -> None:
 
 async def _run(args: argparse.Namespace) -> None:
     """
-    ``main()`` inside the call-log seam, which must open inside the loop, with
+    ``main(args)`` inside the call-log seam, which must open inside the loop, with
     the seam's socket patch left off. This probe's own wrapper of ``send``
     measures whether ``X-OpenRouter-Metadata`` is on the wire and how long the
     send took, and the patch would sit inside that wrapper: it writes the same

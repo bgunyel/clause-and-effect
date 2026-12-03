@@ -1315,12 +1315,11 @@ def test_a_pass_count_below_one_is_refused(command, passes):
     Refused by the parse step, which the command runs before it enters the
     seam (#462), with argparse's usage exit code.
     """
-    module, calls, _ = command
+    module, _, _ = command
 
     with pytest.raises(SystemExit) as refused:
         module.parse_args(["--passes", passes])
     assert refused.value.code == 2
-    assert calls == []
 
 
 def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypatch):

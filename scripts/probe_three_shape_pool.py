@@ -870,7 +870,7 @@ async def main(args: argparse.Namespace) -> None:
 
 async def _run(args: argparse.Namespace) -> None:
     """
-    ``main()`` inside the call-log seam, which must open inside the loop, with
+    ``main(args)`` inside the call-log seam, which must open inside the loop, with
     the seam's socket patch left off. This probe's own wrapper of ``send`` times
     the wire (``wire_seconds``), and the patch would sit inside that timer and
     await a database write there (``src/call_log_run.py`` has the measurement).

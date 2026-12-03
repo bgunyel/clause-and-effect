@@ -209,7 +209,6 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
 
 
 def main(args: argparse.Namespace) -> int:
-
     settings = get_settings()
     articles_path = Path(settings.REGULATIONS_DIR) / "gdpr_articles.json"
     chunks_dir = Path(settings.CHUNKS_DIR)

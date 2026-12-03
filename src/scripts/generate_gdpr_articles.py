@@ -216,7 +216,6 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
 
 
 def main(args: argparse.Namespace) -> int:
-
     settings = get_settings()
     paths = {
         "pdf": Path(settings.REGULATIONS_DIR) / "gdpr.pdf",

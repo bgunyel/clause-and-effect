@@ -137,7 +137,7 @@ where it is **reached** from the ``__main__`` block, through calls to the
 file's own module-level functions — ``asyncio.run(_run())`` is a call to
 ``_run`` like any other — and only when its body **calls one of those
 functions**. That takes in all three shapes the entry points use today: the
-seam in the ``__main__`` block (``with call_log_run_sync(): code = main()``),
+seam in the ``__main__`` block (``with call_log_run_sync(): code = main(arguments)``),
 in a coroutine ``asyncio.run`` is handed (``_run``), and in a coroutine handed
 to ``asyncio.run`` by a ``main()`` the block calls
 (``gdpr_test_data_generation.py``). It refuses one correct shape, a seam in a
@@ -158,10 +158,11 @@ the spend.
 
 **Arguments are parsed before the seam** (#462). argparse leaves by raising
 ``SystemExit`` — on ``--help``, on an argument it refuses, and on the parser's
-own ``error`` or ``exit`` — and the seam re-raises it, so the CLAUDE.md rule
-"call ``sys.exit`` after the block, not inside it" is broken by a parse inside
-the block as much as by a ``sys.exit``. Measured by #462's triage, it leaves no
-unfinished row today, because the run row is written at the first call and a
+own ``error`` or ``exit`` — and the seam re-raises it, so a parse inside the
+block breaks the CLAUDE.md rule "call ``sys.exit`` after the block, not inside
+it" in the same way a ``sys.exit`` does, by an exit from inside the run. Its
+cost is not the same today: measured by #462's triage, it leaves no unfinished
+row, because the run row is written at the first call and a
 parse comes before any; what it does cost is a ``--help`` that waits for the
 warm-up — a connect timeout on an unreachable database — and is followed by
 the seam's report lines. The order does not lean on the lazy write, and this
@@ -184,6 +185,9 @@ something else in another is read as a parser in both (use another name).
 Outside, by that rule: a parser not bound by a name to one of those calls
 (``make_parser().error(...)``, ``self.parser.error(...)``), and a parse reached
 through a module the file imports, where reachability stops at the file's edge.
+Nor is a seam whose body calls none of the file's own functions read, by either
+check, since it is not counted as entered at all; the seam check above refuses
+that file, unless a second seam elsewhere in it calls into the file.
 ``PARSE_SHAPES`` pins the trades and those examples.
 
 **A probe that wraps ``send`` says which side of the seam's patch it wants.**
@@ -1983,6 +1987,12 @@ PARSE_SHAPES = {
         "def main(cli):\n    cli.parser.error('no')\n"
         "if __name__ == '__main__':\n    cli = Cli()\n"
         "    with call_log_run_sync():\n        main(cli)\n",
+        False,
+    ),
+    "UNREADABLE: a seam that parses inline and calls none of the file's own": (
+        "if __name__ == '__main__':\n"
+        "    with call_log_run_sync():\n"
+        "        args = argparse.ArgumentParser().parse_args()\n        run(args)\n",
         False,
     ),
     "UNREADABLE: a parse reached through an imported function": (

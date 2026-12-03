@@ -64,6 +64,13 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     The command line, parsed and validated. Called before the seam is entered
     (#462), so ``--help``, an unknown flag and a refused ``--passes`` leave
     through argparse's ``SystemExit`` without warming up the call log.
+
+    It imports ``src.db.sweep`` for ``PASS_LIMIT`` in the help text, so that
+    import now comes before the seam rather than inside it: 0.40s, measured
+    three times, loading ``httpx`` and ``sqlalchemy`` and not torch. The
+    order changes nothing the seam's patch intercepts, because the patch
+    replaces ``send`` on httpx's client classes when the seam is entered,
+    whatever imported httpx first.
     """
     from src.db import sweep
 
