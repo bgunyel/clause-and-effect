@@ -2747,9 +2747,10 @@ psycopg or asyncpg. The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*). That nothing computes a cost with
 `calculate_token_cost` (§*Cost is read, never computed*) was checked by
-`git grep -n "calculate_token_cost("` over the whole tree, which returned
-nothing, on the branch that removed `compliance_agent.py`'s import of it
-(#456).
+`git grep -n "calculate_token_cost(" -- ':!docs'`, which returned nothing, on
+the branch that removed `compliance_agent.py`'s import of it (#456). `docs/` is
+excluded because it quotes the call and computes nothing; over the whole tree
+the same command returns this sentence.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
