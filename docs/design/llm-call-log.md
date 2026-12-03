@@ -1081,7 +1081,11 @@ net:
   which hold the lookup tools, and `__main__` and `__mp_main__`. Those two
   are the running script's own namespace under the name it runs as, which
   no resolver can place, so importing either is refused outright. The
-  clause refuses, by six rules rather than a list of tools:
+  clause refuses, by six rules rather than a list of tools. A rule that names
+  an attribute reads it in every spelling: `x.a`, `from x import a`,
+  `getattr`/`hasattr`/`setattr`/`delattr(x, "a")` through any spelling of the
+  tool, and `vars(x)["a"]` or `x.__dict__["a"]`. The test file holds this as
+  a matrix of each rule against each spelling:
   - such a module used as a value, such as an argument to `getattr`, `vars`
     or any other call, or stored; or written over, by assigning or deleting
     an attribute of it or of anything in it (`asyncio.wait_for = fake`),
@@ -1092,9 +1096,10 @@ net:
     alias bound deeper in the tree, such as `b = a` before the `if` that
     binds `a = asyncio`, is never recorded, and is refused. In a class body
     an alias is reached as `K.m`, which the resolver does not follow, so it
-    is refused too.
+    is refused too, and so is any import in a class body.
   - a dunder attribute of such a module or of anything in one, such as
-    `asyncio.__dict__` or `stage_call.__call__`.
+    `asyncio.__dict__` or `stage_call.__call__`; and an attribute of
+    anything in one that is not itself a module, named at run time.
   - a str or bytes literal that is exactly the name of such a module or of
     anything in one (`'asyncio'`, `'src.llm.call'`, `'asyncio:wait_for'`), or
     the path of a file under `src/` or `scripts/`, whatever it is given to:
@@ -1108,12 +1113,17 @@ net:
     write such as `sys.modules |= {k: fake}` included.
   - a namespace of a file's names: `globals()`, `locals()`, a bare
     `vars()`, `__builtins__`, a function's `__globals__`, and a frame's
-    `f_globals`, `f_locals` and `f_builtins`. Also `eval`, `exec` and
+    `f_globals`, `f_locals` and `f_builtins`. A namespace attribute's name
+    as a string is refused whatever tool takes it. Also `eval`, `exec` and
     `compile`, which run names out of a string. A bare one of these names is
-    always read as the builtin, and binding one anywhere in the file is
-    refused, since a file-wide table cannot say which scope binds it.
-  - `import_module`, `__import__`, `globals`, `locals` and `vars` named
-    other than as the callee of a call.
+    always read as the builtin, as is one under an alias imported from
+    `builtins`, and binding one anywhere in the file is refused, since a
+    file-wide table cannot say which scope binds it. Also `sys.path`,
+    `sys.meta_path` and `sys.path_hooks`, whose change moves the import
+    roots the resolver assumes.
+  - `import_module`, `__import__`, `globals`, `locals`, `vars`, `getattr`,
+    `hasattr`, `setattr` and `delattr` named other than as the callee of a
+    call.
 
   Left open, and measured permitted: a name computed at run time given to
   any other resolver, such as `pkgutil.resolve_name(name)` or
@@ -1123,7 +1133,12 @@ net:
   `runpy.run_path(str(here / "llm.py"))`. Also open, filed as #500: a read
   module reached as an attribute of another module (`os.sys.modules`,
   `importlib.sys.modules`). A star import of one is refused, with every
-  star import (below).
+  star import (below). And a dunder, a write or a computed attribute on a
+  read member, given to a tool other than the four reflection builtins,
+  such as `operator.attrgetter("__dict__")` or `object.__setattr__`; a
+  dunder string is used benignly in scope, so only a namespace attribute is
+  refused by its string. And an import root changed other than through
+  `sys`, such as `site.addsitedir(d)`.
 
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
   no name to match and is left to the runtime register. So is a deadline
@@ -1149,10 +1164,15 @@ net:
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level
   `async def` with no decorator, no other binding of its name of any kind in
-  its file, and no write to it from any file, `with_case`, or the wrappers.
-  A decorator, a later `f = wrap(f)`, a later `def`, `class` or decorated
-  `async def` of the name, or `module.f = ...` in another file may put a
-  function that runs code under the name. Anything else
+  its file, and no write over it or over an attribute of it from any file,
+  `with_case`, or the wrappers. A decorator, a later `f = wrap(f)`, a later
+  `def`, `class` or decorated `async def` of the name, or a write from
+  another file may put a function that runs code under the name. Writes are
+  read in every spelling the attribute rules read: `module.f = ...`, `del`,
+  `setattr` or `delattr`, `vars(module)["f"]` or `module.__dict__["f"]`, and
+  `module.f.__code__ = ...`. Outside the governed scope two stay open: a
+  write whose attribute is named at run time, and a reflection tool under a
+  name the resolver does not read, such as `sa = setattr`. Anything else
   on the way may run code at once, outside the declaration. A helper `async def` that stores
   the coroutine it is given instead of awaiting it is still read as
   create-only. The stored coroutine then runs after the wrapper has finished,

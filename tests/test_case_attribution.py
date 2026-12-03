@@ -897,8 +897,14 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   `importlib`, `sys` and `builtins`, which hold the lookup tools, and
 #   `__main__` and `__mp_main__`, the script's own namespace under the name it
 #   runs as, which no resolver can place: importing either is refused
-#   outright (#499 review round 3). Refused,
-#   by six rules rather than a list of tools (#499 review round 1):
+#   outright (#499 review round 3). Refused, by six rules rather than a list
+#   of tools (#499 review round 1). The rules that name an attribute read it
+#   in every spelling: `x.a`, `from x import a`, `getattr`, `hasattr`,
+#   `setattr` or `delattr(x, "a")` through any spelling of the tool the
+#   resolver reads, and `vars(x)["a"]` or `x.__dict__["a"]` — one triple,
+#   (owner, attribute, read or write), that `_attribute_accesses` builds, so
+#   a rule cannot read fewer spellings than another (#499 review round 5,
+#   class F; `test_every_attribute_rule_reads_every_spelling` is the matrix):
 #   - such a module used as a value — passed to `getattr`, `vars`,
 #     `inspect.getmembers` or any call, stored, annotated — or written over:
 #     an attribute of it, or of anything in it, assigned or deleted
@@ -909,9 +915,13 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     recorded as that module: it reads aliases in one pass, so an alias of an
 #     alias bound deeper in the tree (`b = a` before the `if` that binds `a =
 #     asyncio`) is never recorded, and is refused (#499 review round 3). In a
-#     class body one is reached as `K.m`, which it does not follow;
+#     class body one is reached as `K.m`, which it does not follow, so the
+#     two kinds of binding there that bind a read name are refused: such an
+#     alias, and any import (`class K: from asyncio import wait_for`);
 #   - a dunder attribute of such a module or of anything in one,
-#     `asyncio.__dict__` and `stage_call.__call__` among them;
+#     `asyncio.__dict__`, `stage_call.__call__` and `from asyncio import
+#     __dict__` among them; and an attribute of anything in one, not itself a
+#     module, named at run time, `getattr(asyncio.Timeout, k)`;
 #   - a string literal, str or bytes, that is exactly the name of such a
 #     module or of anything in one — `'asyncio'`, `'src.llm.call'`,
 #     `'asyncio:wait_for'` — or the path of a file under `src/` or
@@ -926,19 +936,28 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     key or an `in` test, a write such as `sys.modules |= {k: fake}` included;
 #   - a namespace of a file's names, whose keys are names: `globals()`,
 #     `locals()`, a bare `vars()`, `__builtins__`, a function's
-#     `__globals__`, a frame's `f_globals`, `f_locals` and `f_builtins`; and
+#     `__globals__`, a frame's `f_globals`, `f_locals` and `f_builtins`, by
+#     any spelling and, as a string, whatever tool takes it
+#     (`operator.attrgetter('f_globals')`); and
 #     `eval`, `exec` and `compile`, which run names out of a string. A bare
-#     one of these names is the builtin wherever it is, and binding one
-#     anywhere in the file is refused: "unbound here" read off the file-wide
-#     table let an import of `vars` in one function turn the check off in
-#     every other (#499 review round 4);
-#   - `import_module`, `__import__`, `globals`, `locals` and `vars` named
-#     other than as a call's callee (`partial(importlib.import_module, x)`).
+#     one of these names is the builtin wherever it is, and so is one under
+#     an alias imported from `builtins` (`from builtins import eval as ev`);
+#     binding one anywhere in the file is refused: "unbound here" read off
+#     the file-wide table let an import of `vars` in one function turn the
+#     check off in every other (#499 review round 4). And the import roots
+#     the resolver assumes, `sys.path`, `sys.meta_path` and `sys.path_hooks`,
+#     used at all;
+#   - `import_module`, `__import__`, `globals`, `locals`, `vars` and the four
+#     reflection tools named other than as a call's callee
+#     (`partial(importlib.import_module, x)`, `sa = setattr`).
 #   Each refuses a benign use too — `asyncio.__name__`,
 #   `sys.modules[__name__]`, a log line that is exactly `'src.eval'` — and
 #   none is used in scope: of 2617 str and bytes literals in the 33 governed
-#   files when written, none named a read module, and none of those files
-#   used a dunder attribute, a namespace or `eval`.
+#   files when written, none named a read module or a namespace attribute,
+#   and none of those files used a dunder attribute of a read module, a
+#   namespace, `eval`, a class-body import or `sys.path`. (A dunder attribute
+#   of anything else, `type(exc).__name__`, is used 13 times, and is not one
+#   of these.)
 #
 #   **Left open, measured permitted**: a name computed at run time given to
 #   a resolver the fourth rule does not name — `pkgutil.resolve_name(name)`,
@@ -947,7 +966,14 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   built at run time given to a loader, `runpy.run_path(str(here /
 #   'llm.py'))`; and, filed as #500, a read module reached as an attribute of
 #   another module (`os.sys.modules`, `importlib.sys.modules`). A star import
-#   of one is refused, with every star import (`_star_imports`).
+#   of one is refused, with every star import (`_star_imports`). And, of the
+#   attribute rules, a dunder, a write or a computed attribute on a read
+#   member given to a tool other than the four reflection builtins —
+#   `operator.attrgetter('__dict__')`, `inspect.getattr_static`,
+#   `object.__setattr__` — since only a namespace attribute is refused by its
+#   string: a dunder string is used benignly in scope (`'__unparseable__'`);
+#   and an import root changed other than through `sys`, `site.addsitedir(d)`
+#   or `PYTHONPATH` in a child's environment.
 #
 #   **Not recognised**: a deadline built by hand — `loop.call_later(t,
 #   task.cancel)`, a sleep raced against the call — has no name to resolve,
@@ -1165,7 +1191,12 @@ class _Source:
         # it reads is these three kinds, and :meth:`_bindings` reads the same
         # three through the same two helpers, `_imported` and `_alias`. The
         # fourth kind, `self.stars`, is refused instead (:func:`_star_imports`).
-        self.bindings: list[tuple[int, int, str, str, str]] = sorted(self._bindings())
+        read = list(self._bindings())
+        self.bindings: list[tuple[int, int, str, str, str]] = sorted(b[:5] for b in read)
+        # The sites those bindings came from, from the same pass, before the
+        # pool exists, as the resolver read them (#499 review round 5: a
+        # second computation after the pool could disagree on an alias).
+        self.read_binding_ids = {id(b[5]) for b in read}
 
     def _imported(self, node: ast.Import | ast.ImportFrom) -> list[tuple[str, str]]:
         """The (local name, dotted target) pairs an import binds; ``"*"`` for a star's module."""
@@ -1190,29 +1221,19 @@ class _Source:
         ]
 
     def _bindings(self):
-        """(line, column, name, kind, dotted target) for every binding the resolver reads."""
+        """
+        (line, column, name, kind, dotted target, site) for every binding the
+        resolver reads; ``site`` is the node :func:`_binding_sites` yields for it.
+        """
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for name, target in self._imported(node):
                     if name != "*":
-                        yield node.lineno, node.col_offset, name, "import", target
+                        yield node.lineno, node.col_offset, name, "import", target, node
             elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and self.parent.get(node) is self.tree:
-                yield node.lineno, node.col_offset, node.name, "definition", f"{self.module}.{node.name}"
+                yield node.lineno, node.col_offset, node.name, "definition", f"{self.module}.{node.name}", node
             elif (alias := _alias(node)) and (target := self._local(node.value)) is not None:
-                yield node.lineno, node.col_offset, alias, "alias", target
-
-    @property
-    def read_binding_nodes(self) -> list[ast.AST]:
-        """The binding sites :meth:`_bindings` reads, as :func:`_binding_sites` yields them."""
-        nodes = []
-        for node in ast.walk(self.tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                nodes.append(node)
-            elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and self.parent.get(node) is self.tree:
-                nodes.append(node)
-            elif _alias(node) and self._local(node.value) is not None:
-                nodes.append(node.targets[0])
-        return nodes
+                yield node.lineno, node.col_offset, alias, "alias", target, node.targets[0]
 
     def _local(self, expr: ast.expr) -> str | None:
         """The dotted name an expression spells through this file's bindings alone."""
@@ -1349,22 +1370,28 @@ class _Pool:
 
     def forget_written(self, sources: list["_Source"]) -> None:
         """
-        Drop a coroutine function another file writes over: `module.f = ...`,
-        `del module.f`, or `setattr(module, "f", ...)` with a literal name.
-        A computed name outside the governed scope stays open, with the
-        lookup rules that would refuse it there.
+        Drop a coroutine function any file in the pool writes over, read
+        through :func:`_attribute_accesses`, so in every spelling it reads:
+        `module.f = ...`, `del module.f`, `setattr` or `delattr(module, "f")`
+        through any spelling of the tool the resolver reads, and
+        `vars(module)["f"]` or `module.__dict__["f"]` assigned — and a write to
+        an attribute of `f` itself, `module.f.__code__ = ...`, which changes
+        what it runs without rebinding it (#499 review rounds 4 and 5).
+
+        **Open outside the governed scope**, where the lookup rules do not
+        run: a write whose attribute is named at run time, and a reflection
+        tool under a name the resolver does not read (`sa = setattr`). In the
+        governed scope both are refused.
         """
         for s in sources:
-            for node in ast.walk(s.tree):
-                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                    self.coroutine_functions.discard(s.qualify(node))
-                elif (
-                    isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "setattr" and len(node.args) >= 2
-                    and (attr := _literal(node.args[1])) is not None
-                    and (owner := s.qualify(node.args[0])) is not None
-                ):
-                    self.coroutine_functions.discard(f"{owner}.{attr}")
+            for _, owner, attr, how in _attribute_accesses(s):
+                if how != "write" or isinstance(owner, str):
+                    continue
+                if (name := s.qualify(owner)) is None:
+                    continue
+                self.coroutine_functions.discard(name)  # an attribute of `f` itself
+                if attr is not None:
+                    self.coroutine_functions.discard(f"{name}.{attr}")
 
     def binds(self, module: str, name: str, seen: frozenset = frozenset()) -> bool:
         source = self.by_module.get(module)
@@ -1550,7 +1577,7 @@ def _twice_bound(sources: list[_Source]) -> list[str]:
         # `def`. The table is one per file, so `def cell(c, with_case=fake)`
         # read `with_case` as the wrapper (#499 review round 4, a sibling of
         # class D the sweep found).
-        read = {id(node) for node in s.read_binding_nodes}
+        read = s.read_binding_ids
         found.extend(
             f"{s.path}:{node.lineno}: {name} is bound here ({kind}), which the resolver does not read"
             for node, name, kind in s.sites
@@ -1658,6 +1685,11 @@ _LOOKUP_MODULES = {"importlib", "sys", "builtins"}
 # The builtins the net reads by their bare name. Binding one of these names
 # anywhere in a governed file is refused, so a bare name is always the builtin.
 _SHADOWING = _NAMESPACES | _CODE_FROM_STRINGS | {"__import__", "__builtins__"}
+# The builtins that read or write an attribute named by a string, and how.
+_REFLECTION = {"getattr": "read", "hasattr": "read", "setattr": "write", "delattr": "write"}
+_HOW = {ast.Load: "read", ast.Store: "write", ast.Del: "write"}
+# What the resolver assumes about where an import is found.
+_IMPORT_ROOTS = {"sys.path", "sys.meta_path", "sys.path_hooks"}
 # The script being run, under the name it runs as: its namespace by another
 # name than `globals()` (#499 review round 3), and a module the resolver
 # cannot place, since which file is `__main__` is decided at run time.
@@ -1685,8 +1717,10 @@ def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
     and an import of ``vars`` in one function turned the check off in every
     other (#499 review round 4, class D2).
     """
-    if isinstance(func, ast.Name):
-        return func.id in names
+    if isinstance(func, ast.Name) and func.id in names:
+        return True
+    # Through `builtins`, dotted or under an alias it binds — `from builtins
+    # import eval as ev` (#499 review round 5, F3).
     return s.qualify(func) in {f"builtins.{n}" for n in names}
 
 
@@ -1761,30 +1795,45 @@ def _unreadable(s: _Source):
                 and not _tests_membership_of_sys_modules(s, node) and not _is_the_main_guard(s, node)
             ):
                 yield node.lineno, node.col_offset, f"the string {text!r} names a module the net reads"
+            elif text in _NAMESPACE_ATTRS:
+                # Whatever takes it — `getattr`, `operator.attrgetter`,
+                # `inspect.getattr_static`, `object.__getattribute__`, a
+                # `vars(x)` key — a namespace attribute named by a string is
+                # one: the string net's move, for these names (#499 review
+                # round 5, class F).
+                yield node.lineno, node.col_offset, f"the string {text!r} names a namespace attribute"
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for _, target in s._imported(node):
                 if target.split(".")[0] in _MAIN_MODULES:
                     yield node.lineno, node.col_offset, f"importing {target} cannot be read"
+            # The class-body position, for every binding kind that binds a
+            # read name: an alias is refused below (A4), and an import is the
+            # other — `class K: from asyncio import wait_for` is reached as
+            # `K.wait_for`, which the resolver does not follow (#499 review
+            # round 5, F1).
+            if isinstance(s.scope_of(node), ast.ClassDef):
+                yield node.lineno, node.col_offset, "an import in a class body is reached as K.name, which cannot be read"
             continue
         if (
             isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
-            and s.qualify(node) != "sys.modules"  # its own rule, below, in any context
+            and s.qualify(node) not in {"sys.modules", *_IMPORT_ROOTS}  # their own rules, below
         ):
-            # A write over a read module's name: every use elsewhere is still
-            # read as the original (#499 review round 4).
-            if (name := _in_read_module(s, node.value)) is not None:
-                yield node.lineno, node.col_offset, f"writing {node.attr} on {name} cannot be read"
-            continue
+            continue  # a write: read by the attribute rules, at the end, in every spelling
         if isinstance(node, ast.Attribute) and node.attr in _NAMESPACE_ATTRS:
-            yield node.lineno, node.col_offset, f"{node.attr} cannot be read"
-            continue
+            continue  # the same
         if isinstance(node, ast.Name) and node.id == "__builtins__" and isinstance(node.ctx, ast.Load):
             yield node.lineno, node.col_offset, "__builtins__ cannot be read"
             continue
         # `sys.modules` in any context: a write (`sys.modules |= {k: fake}`,
         # `sys.modules = ...`) is a Store, and poisons the imports after it
         # (#499 review round 2).
+        if isinstance(node, (ast.Name, ast.Attribute)) and s.qualify(node) in _IMPORT_ROOTS:
+            # The resolver assumes the default import roots: `sys.path.insert(0,
+            # 'src/eval/sufficiency')` then `import llm` reaches the adapter
+            # under a name it reads as another module (#499 review round 5).
+            yield node.lineno, node.col_offset, f"{s.qualify(node)} changes the import roots the net assumes"
+            continue
         if isinstance(node, (ast.Name, ast.Attribute)) and s.qualify(node) == "sys.modules":
             key = parent.slice if isinstance(parent, ast.Subscript) and parent.value is node else None
             # A literal key is read; one naming a read module, the string net refuses.
@@ -1801,20 +1850,13 @@ def _unreadable(s: _Source):
                 yield node.lineno, node.col_offset, f"{ast.unparse(node)} cannot be read"
                 continue
             if not called and (
-                _builtin(s, node, _NAMESPACES | {"__import__"}) or s.qualify(node) in _DYNAMIC_IMPORTS
+                _builtin(s, node, _NAMESPACES | {"__import__", *_REFLECTION})
+                or s.qualify(node) in _DYNAMIC_IMPORTS
             ):
                 yield node.lineno, node.col_offset, f"{ast.unparse(node)} used as a value cannot be read"
                 continue
             if isinstance(parent, ast.Attribute) and parent.value is node:
-                # The inner part of a dotted name, read; but not a dunder of it,
-                # a module or anything in one (`stage_call.__call__`, A and B).
-                attr = parent.attr
-                if (
-                    attr.startswith("__") and attr.endswith("__") and attr not in _NAMESPACE_ATTRS
-                    and (name := _in_read_module(s, node))
-                ):
-                    yield node.lineno, node.col_offset, f"{attr} on {name} cannot be read"
-                continue
+                continue  # the inner part of a dotted name, read; its attribute, below
             name = _read_module(s, node)
             if name is None:
                 continue
@@ -1852,6 +1894,73 @@ def _unreadable(s: _Source):
                     yield node.lineno, node.col_offset, f"{spelling} on a relative name cannot be read"
             elif _builtin(s, node.func, _NAMESPACES) and not node.args and not node.keywords:
                 yield node.lineno, node.col_offset, f"{ast.unparse(node.func)}() cannot be read"
+    yield from _unreadable_attributes(s)
+
+
+def _attribute_accesses(s: _Source):
+    """
+    (node, owner, attribute, how) for every spelling of reading or writing one
+    attribute of one object (#499 review round 5, class F: each attribute rule
+    had been written against one spelling, and the next round found another):
+    - ``x.a``, read, assigned or deleted;
+    - ``from x import a``, read (``owner`` is the module's dotted name);
+    - ``getattr`` or ``hasattr(x, "a")``, read; ``setattr(x, "a", v)``,
+      assigned; ``delattr(x, "a")``, deleted — the tool reached as a bare
+      name, through ``builtins`` or under any alias the resolver reads;
+    - ``vars(x)["a"]`` and ``x.__dict__["a"]``, in the subscript's context.
+    ``attribute`` is ``None`` when the name is computed.
+    """
+    for node in ast.walk(s.tree):
+        if isinstance(node, ast.Attribute):
+            yield node, node.value, node.attr, _HOW[type(node.ctx)]
+        elif isinstance(node, ast.ImportFrom):
+            for name, target in s._imported(node):
+                if name != "*":
+                    module, _, attr = target.rpartition(".")
+                    yield node, module, attr, "read"
+        elif isinstance(node, ast.Call) and len(node.args) >= 2:
+            for tool, how in _REFLECTION.items():
+                if _builtin(s, node.func, {tool}):
+                    yield node, node.args[0], _literal(node.args[1]), how
+        elif isinstance(node, ast.Subscript):
+            owner = node.value
+            if isinstance(owner, ast.Attribute) and owner.attr == "__dict__":
+                yield node, owner.value, _literal(node.slice), _HOW[type(node.ctx)]
+            elif (
+                isinstance(owner, ast.Call) and _builtin(s, owner.func, {"vars"})
+                and len(owner.args) == 1 and not owner.keywords
+            ):
+                yield node, owner.args[0], _literal(node.slice), _HOW[type(node.ctx)]
+
+
+def _unreadable_attributes(s: _Source):
+    """
+    The attribute rules, each read once over :func:`_attribute_accesses`, so
+    every rule holds for every spelling: a namespace attribute of anything; a
+    dunder attribute of a read module or of anything in one; a write over an
+    attribute of one; and, on anything in one that is not itself a module, an
+    attribute named at run time (a module is refused as a value already).
+    """
+    for node, owner, attr, how in _attribute_accesses(s):
+        by_string = isinstance(node, (ast.Call, ast.Subscript))
+        if isinstance(owner, str):
+            name = owner if owner.split(".")[0] in _READ_ROOTS else None
+        else:
+            name = _in_read_module(s, owner)
+            if name == "sys.modules" or s.qualify(node) in {"sys.modules", *_IMPORT_ROOTS}:
+                continue  # their own rule, in any context
+        line, column = node.lineno, node.col_offset
+        if attr is None:
+            if name is not None and not (isinstance(owner, ast.expr) and _read_module(s, owner)):
+                yield line, column, f"an attribute of {name} named at run time cannot be read"
+            continue
+        if attr in _NAMESPACE_ATTRS:
+            if not by_string:  # the string net reports the string spellings
+                yield line, column, f"{attr} cannot be read"
+        elif name is not None and attr.startswith("__") and attr.endswith("__"):
+            yield line, column, f"{attr} on {name} cannot be read"
+        if how != "read" and name is not None:
+            yield line, column, f"writing {attr} on {name} cannot be read"
 
 
 def _unreadable_lookups(sources: list[_Source]) -> list[str]:
@@ -2603,6 +2712,111 @@ def test_a_star_import_is_refused_in_every_file_the_pool_reads(files, expected):
     assert _star_imports(sources) == expected
 
 
+# ---- class F: every attribute rule, against every spelling -----------------
+#
+# #499 review round 5: each attribute rule had been written against one
+# spelling, and each round found another. The rules now read one triple —
+# (owner, attribute, read or write) — that :func:`_attribute_accesses` builds
+# from all four spellings: `x.a`, `from x import a`, `getattr`/`hasattr`/
+# `setattr`/`delattr(x, "a")` through any spelling of the tool, and
+# `vars(x)["a"]` / `x.__dict__["a"]`. This matrix is each rule against each
+# spelling, so a rule that reads fewer is one red row.
+
+_MATRIX_HEAD = "import asyncio\nimport builtins\nfrom builtins import getattr as ga\ndef cell():\n    pass\ndef f(k, v):\n"
+
+
+@pytest.mark.parametrize("statement, expected", [
+    pytest.param("    return cell.__globals__\n", ["scripts/probe.py:7: __globals__ cannot be read"], id="namespace x.a"),
+    pytest.param("    from scripts.util import __globals__\n", ["scripts/probe.py:7: __globals__ cannot be read"], id="namespace import"),
+    pytest.param("    return getattr(cell, '__globals__')\n", ["scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace getattr"),
+    pytest.param("    return builtins.getattr(cell, '__globals__')\n", ["scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace builtins.getattr"),
+    pytest.param("    return ga(cell, '__globals__')\n", ["scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace aliased getattr"),
+    pytest.param("    return hasattr(cell, '__globals__')\n", ["scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace hasattr"),
+    pytest.param("    setattr(cell, '__globals__', v)\n", ["scripts/probe.py:7: writing __globals__ on scripts.probe.cell cannot be read", "scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace setattr"),
+    pytest.param("    return vars(cell)['__globals__']\n", ["scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace vars"),
+    pytest.param("    return cell.__dict__['__globals__']\n", ["scripts/probe.py:7: __dict__ on scripts.probe.cell cannot be read", "scripts/probe.py:7: the string '__globals__' names a namespace attribute"], id="namespace __dict__"),
+    pytest.param("    return asyncio.Timeout.__dict__\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder x.a"),
+    pytest.param("    from asyncio import __dict__\n", ["scripts/probe.py:7: __dict__ on asyncio cannot be read"], id="dunder import"),
+    pytest.param("    return getattr(asyncio.Timeout, '__dict__')\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder getattr"),
+    pytest.param("    return builtins.getattr(asyncio.Timeout, '__dict__')\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder builtins.getattr"),
+    pytest.param("    return ga(asyncio.Timeout, '__dict__')\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder aliased getattr"),
+    pytest.param("    return vars(asyncio.Timeout)['__dict__']\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder vars"),
+    pytest.param("    return asyncio.Timeout.__dict__['__dict__']\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read", "scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read"], id="dunder __dict__"),
+    pytest.param("    asyncio.Timeout.reschedule = v\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write x.a"),
+    pytest.param("    del asyncio.Timeout.reschedule\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write del x.a"),
+    pytest.param("    setattr(asyncio.Timeout, 'reschedule', v)\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write setattr"),
+    pytest.param("    builtins.setattr(asyncio.Timeout, 'reschedule', v)\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write builtins.setattr"),
+    pytest.param("    delattr(asyncio.Timeout, 'reschedule')\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write delattr"),
+    pytest.param("    vars(asyncio.Timeout)['reschedule'] = v\n", ["scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write vars"),
+    pytest.param("    asyncio.Timeout.__dict__['reschedule'] = v\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read", "scripts/probe.py:7: writing reschedule on asyncio.Timeout cannot be read"], id="write __dict__"),
+    pytest.param("    return getattr(asyncio.Timeout, k)\n", ["scripts/probe.py:7: an attribute of asyncio.Timeout named at run time cannot be read"], id="computed getattr"),
+    pytest.param("    setattr(asyncio.Timeout, k, v)\n", ["scripts/probe.py:7: an attribute of asyncio.Timeout named at run time cannot be read"], id="computed setattr"),
+    pytest.param("    return vars(asyncio.Timeout)[k]\n", ["scripts/probe.py:7: an attribute of asyncio.Timeout named at run time cannot be read"], id="computed vars"),
+    pytest.param("    return asyncio.Timeout.__dict__[k]\n", ["scripts/probe.py:7: __dict__ on asyncio.Timeout cannot be read", "scripts/probe.py:7: an attribute of asyncio.Timeout named at run time cannot be read"], id="computed __dict__"),
+    pytest.param("    return getattr(asyncio, k)\n", ["scripts/probe.py:7: getattr on asyncio cannot be read"], id="computed on a module: the value rule, once"),
+    pytest.param("    return asyncio.Timeout.reschedule, getattr(asyncio.Timeout, 'reschedule')\n", [], id="control read member"),
+    pytest.param("    v.attr = 1\n    setattr(v, 'b', 2)\n    return getattr(v, k), vars(v)['c']\n", [], id="control local"),
+    # A fifth spelling of the namespace attributes: any other tool given the
+    # name as a string, refused by the string.
+    pytest.param("    import operator, inspect\n    return operator.attrgetter('f_globals'), inspect.getattr_static(cell, '__builtins__')\n",
+                 ["scripts/probe.py:8: the string 'f_globals' names a namespace attribute",
+                  "scripts/probe.py:8: the string '__builtins__' names a namespace attribute"],
+                 id="namespace by any other tool"),
+])
+def test_every_attribute_rule_reads_every_spelling(statement, expected):
+    sources = _sources({
+        JUDGE_ADAPTER: _ADAPTER,
+        "src/llm/call.py": "async def llm_call(r, p):\n    pass\n",
+        "scripts/util.py": _UTIL,
+        "scripts/probe.py": _MATRIX_HEAD + statement,
+    })
+
+    assert _unreadable_lookups(sources) == expected
+
+
+@pytest.mark.parametrize("probe, expected", [
+    # The builtins the net reads by name, in every spelling: bare, through
+    # `builtins`, under an alias imported from it, and held as a value (F3).
+    pytest.param("def f(k):\n    return eval(k), builtins.eval(k)\nimport builtins\n",
+                 ["scripts/probe.py:2: eval cannot be read", "scripts/probe.py:2: builtins.eval cannot be read"],
+                 id="eval bare and dotted"),
+    pytest.param("from builtins import eval as ev\ndef f(k):\n    return ev(k)\n",
+                 ["scripts/probe.py:3: ev cannot be read"], id="eval imported under an alias"),
+    pytest.param("from builtins import globals as g\ndef f(k):\n    return g()[k]\n",
+                 ["scripts/probe.py:3: g() cannot be read"], id="globals imported under an alias"),
+    pytest.param("def f():\n    ev = eval\n    sa = setattr\n    return ev, sa\n",
+                 ["scripts/probe.py:2: eval cannot be read", "scripts/probe.py:3: setattr used as a value cannot be read"],
+                 id="eval and setattr held as values"),
+    # The class-body position, against every binding kind that binds a read
+    # name: an alias (A4), an import of a module or of a name from one (F1).
+    pytest.param("import asyncio\nclass K:\n    m = asyncio\n",
+                 ["scripts/probe.py:3: asyncio used as a value cannot be read"], id="class body alias"),
+    pytest.param("class K:\n    import asyncio\n    from asyncio import wait_for\n    from src.llm.call import llm_call\n",
+                 ["scripts/probe.py:2: an import in a class body is reached as K.name, which cannot be read",
+                  "scripts/probe.py:3: an import in a class body is reached as K.name, which cannot be read",
+                  "scripts/probe.py:4: an import in a class body is reached as K.name, which cannot be read"],
+                 id="class body imports"),
+    pytest.param("class K:\n    x: int = 1\n    def m(self):\n        import asyncio\n        return asyncio.sleep(0)\n",
+                 [], id="control: an import in a method body"),
+    # The import roots the resolver assumes (#499 review round 5, sys.path).
+    pytest.param("import sys\nsys.path.insert(0, 'src/eval/sufficiency')\nsys.meta_path = []\n",
+                 ["scripts/probe.py:2: sys.path changes the import roots the net assumes",
+                  "scripts/probe.py:3: sys.meta_path changes the import roots the net assumes"],
+                 id="sys.path and sys.meta_path"),
+    pytest.param("from sys import path\npath.append('src/eval/sufficiency')\n",
+                 ["scripts/probe.py:2: sys.path changes the import roots the net assumes"],
+                 id="sys.path imported"),
+])
+def test_the_builtins_the_positions_and_the_import_roots_in_every_spelling(probe, expected):
+    sources = _sources({
+        JUDGE_ADAPTER: _ADAPTER,
+        "src/llm/call.py": "async def llm_call(r, p):\n    pass\n",
+        "scripts/probe.py": probe,
+    })
+
+    assert _unreadable_lookups(sources) == expected
+
+
 # ---- the deadline clauses, on literal sources -----------------------------
 
 _PROBE_HEAD = (
@@ -2977,6 +3191,20 @@ def test_clause_5_wants_a_wrapper_on_every_path_from_a_root_to_a_stage(body, exp
      ["scripts/probe.py:10: scripts.probe._run"]),
     ({"src/clause_and_effect/z.py": "from scripts import util3\ndel util3.wrap\n"},
      ["scripts/probe.py:10: scripts.probe._run"]),
+    # #499 review round 5: the other spellings of a write, read through the
+    # same attribute triple as the governed rules; measured `[]` at e2b3455.
+    ({"src/clause_and_effect/z.py": "from scripts import util3\nutil3.__dict__['wrap'] = print\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    ({"src/clause_and_effect/z.py": "from scripts import util3\nvars(util3)['wrap'] = print\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    ({"src/clause_and_effect/z.py": "import builtins\nfrom scripts import util3\nbuiltins.setattr(util3, 'wrap', print)\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    ({"src/clause_and_effect/z.py": "from scripts import util3\ndef f(c):\n    return c\nutil3.wrap.__code__ = f.__code__\n"},
+     ["scripts/probe.py:10: scripts.probe._run"]),
+    # Open outside the governed scope, and named so: a computed attribute,
+    # and the tool under a name the resolver does not read.
+    ({"src/clause_and_effect/z.py": "from scripts import util3\ndef f(k):\n    setattr(util3, k, print)\n"}, []),
+    ({"src/clause_and_effect/z.py": "from scripts import util3\nsa = setattr\nsa(util3, 'wrap', print)\n"}, []),
 ])
 def test_clause_5_does_not_read_through_an_async_def_another_file_writes_over(writer, expected):
     sources = _sources({
