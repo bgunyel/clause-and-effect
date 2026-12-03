@@ -1753,9 +1753,11 @@ back-filling it by multiplication would replace an honest gap with a number that
 looks like a measurement and is not one. If a computed estimate is ever wanted,
 it belongs in a separate column that says so in its name.
 
-This does not touch `compliance_agent.py` or `gdpr_test_data_generation.py`,
-which use `calculate_token_cost` today for their own reporting. Whether that
-reporting is trustworthy is a different question and belongs in `todo.md`.
+Nothing in the repository computes a cost with `calculate_token_cost` today.
+`gdpr_test_data_generation.py` imports it and never calls it;
+`compliance_agent.py` did the same until the import was removed in #456. Should
+either start reporting a computed cost, whether that figure is trustworthy is a
+different question and belongs in `todo.md`.
 
 ### Not every call is an OpenRouter call
 

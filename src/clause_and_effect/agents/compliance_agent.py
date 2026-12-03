@@ -6,7 +6,6 @@ import time
 
 from pydantic import SecretStr
 
-from ai_common import calculate_token_cost
 from src.clause_and_effect.generators import Generator
 from src.clause_and_effect.retrieval import VectorDatabase
 
@@ -78,7 +77,7 @@ class ComplianceAgent:
 
         return {
             "vector_db": db_info,
-            "generator_model": self.generator.model,
+            "generator_model": self.generator.model_name,
             "embedding_model": self.vector_db.embedding_generator.model,
             "status": "ready" if db_info.get("points_count", 0) > 0 else "not_indexed"
         }
