@@ -761,7 +761,21 @@ points were added since — with no predicate and no exemption
 list, since the seam costs a third of a second where it is unnecessary.
 `tests/test_call_log_run_adoption.py` enumerates them with `git ls-files` and
 `ast`, derives the flavour from whether the file calls `asyncio.run`, and
-fails on any that does not enter the right one. At run time
+fails on any that does not enter the right one — and on any that may run a loop
+some other way (an `asyncio` alias, a `from asyncio` import, `anyio`, `trio`,
+`uvloop`, `run_until_complete`, `run_forever`, `Runner`, `import_module` or
+`__import__` — by name or in a string — `sys.modules`, a dunder on `asyncio`,
+`asyncio` or one of its submodules used as an object, or a `run` rooted at
+`asyncio` that is not the call `asyncio.run(...)`), which it cannot classify.
+Each name is read where the file spells it whole, in forms the test's
+docstring states per kind of name — a loop name or importer also as a string,
+`asyncio`, its submodules and `sys.modules` deliberately not, since
+`logging.getLogger("asyncio")` is ordinary. That is the boundary, stated as a
+rule rather than a list, and a loop reached outside those forms, by code in
+`exec`, or by a library not named reads as sync by that rule (#494 review
+rounds 3 and 4). A
+failure to enumerate, an empty listing included, is a named failing test, not a
+collection error (#453). At run time
 `build_structured_llm` warns once per process when the log is enabled and
 `entered()` is false — the seam's own flag, not the installer's.
 `.github/scripts/check_hooks_ci.py` has a `__main__` and is outside that scope:

@@ -13,9 +13,10 @@ found in. The whole tree was clean when this was written;
 written here to go stale.
 
 Compiled, never imported: the check costs no import time and runs no module
-code. Files are found by ``git ls-files``, as
-``tests/test_call_log_run_adoption.py`` finds its entry points, so a virtualenv
-or a scratch file in the tree is not swept up.
+code. Files are found by ``git ls-files``, so a virtualenv or a scratch file
+in the tree is not swept up. The listing is decoded as text, which a tracked
+name that is not UTF-8 would fail; ``tests/test_call_log_run_adoption.py``
+reads git's output as bytes since #494, and #496 is this module's.
 """
 import subprocess
 import warnings
