@@ -1053,7 +1053,7 @@ finite real number (`None` included), `with_case` a case id that is not a
 non-empty `str`, and all three refuse anything that is not a coroutine. On a refusal, the coroutine passed in is closed, and so is
 every unstarted coroutine passed to it as an argument, transitively, so
 nothing is reported as never awaited. That includes one inside a tuple,
-list, set, frozenset or dict value passed as an argument (those exact types: a
+list, set or frozenset, or a dict's key or value, passed as an argument (those exact types: a
 subclass may run code when iterated), so `with_deadline(0,
 run_all(my_list))` closes the coroutines in `my_list`: they were handed to
 the refused coroutine to run. Two things are left alone, because they are
@@ -1102,9 +1102,11 @@ net:
     anything named at run time, a local's included, since a computed name
     may be a namespace attribute. A plain `getattr(obj, k)` is refused with
     it.
-  - a str or bytes literal that is exactly the name of such a module or of
-    anything in one (`'asyncio'`, `'src.llm.call'`, `'asyncio:wait_for'`), or
-    the path of a file under `src/` or `scripts/`, whatever it is given to:
+  - a str or bytes literal that begins with the name of such a module
+    followed by a separator or nothing (`'asyncio'`, `'src.llm.call'`,
+    `'asyncio:wait_for'`, and the other spellings the resolvers accept, such
+    as `'asyncio:'` or `'asyncio..wait_for'`), or a path to anything under
+    `src/` or `scripts/`, whatever it is given to:
     `import_module`, `__import__`, `sys.modules`, `pkgutil.resolve_name`,
     `pydoc.locate`, `find_spec`, `eval`, or a namespace's key. The
     exceptions read nothing: the left side of `in sys.modules`, and a
@@ -1125,7 +1127,8 @@ net:
     roots the resolver assumes.
   - `import_module`, `__import__`, `globals`, `locals`, `vars`, `getattr`,
     `hasattr`, `setattr` and `delattr` named other than as the callee of a
-    call.
+    call, or called with a `*` or `**` splat, whose arguments
+    cannot be read.
 
   Left open, and measured permitted: a name computed at run time given to
   any other resolver, such as `pkgutil.resolve_name(name)` or
@@ -1140,7 +1143,7 @@ net:
   such as `operator.attrgetter("__dict__")` or `object.__setattr__`; a
   dunder string is used benignly in scope, so only a namespace attribute is
   refused by its string. And an import root changed other than through
-  `sys`, such as `site.addsitedir(d)`.
+  `sys`, by a path computed at run time, such as `site.addsitedir(d)`.
 
   A deadline built by hand, such as `loop.call_later(t, task.cancel)`, has
   no name to match and is left to the runtime register. So is a deadline
@@ -1161,7 +1164,13 @@ net:
   resolver binds may not be bound again in its governed file by a binding
   it does not read: a parameter, a type parameter, an assignment it cannot
   resolve, a loop target, a nested `def`, an `except ... as`. The table is one per file, so
-  `def cell(c, with_case=fake)` read `with_case` as the wrapper.
+  `def cell(c, with_case=fake)` read `with_case` as the wrapper. The same is
+  held of every other module under `src/` and `scripts/` that a governed
+  name is resolved through, for that name: its table is a premise of the
+  resolution. There, a binding that does not change the module's attribute,
+  such as a parameter of the same name, is not counted. Open: such a module
+  binding the name only by a site no table reads, such as `timeout =
+  getattr(asyncio, "timeout")`.
 - **Clause 5.** Every path from a root to a stage site crosses a wrapper. A
   use counts as declared when its call reaches a wrapper's coroutine argument
   through nothing but calls that only create a coroutine: a module-level

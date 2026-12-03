@@ -367,8 +367,9 @@ async def _run_all(*cs):
     lambda wc: _run_one([wc]),
     lambda wc: _run_one({wc}),
     lambda wc: _run_one({"k": wc}),
+    lambda wc: _run_one({wc: "k"}),  # a key (#499 review round 7)
     lambda wc: _run_one([("k", {"k": wc})]),  # containers inside containers
-], ids=["local", "tuple", "list", "set", "dict-value", "nested"])
+], ids=["local", "tuple", "list", "set", "dict-value", "dict-key", "nested"])
 def test_a_refusal_closes_the_coroutines_held_inside_containers(hold):
     """
     #460 item 8: ``with_deadline(0, run_all(with_case("c", stage())))``
@@ -925,10 +926,13 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     name is computed, nothing says it is not a namespace attribute (#499
 #     review round 6). The trade: a plain `getattr(obj, k)` is refused too;
 #     none is used in scope;
-#   - a string literal, str or bytes, that is exactly the name of such a
-#     module or of anything in one — `'asyncio'`, `'src.llm.call'`,
-#     `'asyncio:wait_for'` — or the path of a file under `src/` or
-#     `scripts/`, whatever it is given to: `import_module`, `__import__`,
+#   - a string literal, str or bytes, that begins with the name of such a
+#     module followed by a separator or nothing — `'asyncio'`,
+#     `'src.llm.call'`, `'asyncio:wait_for'`, and the spellings the resolvers
+#     also accept, `'asyncio:'`, `'asyncio..wait_for'`, `'.asyncio'`, a
+#     trailing newline (#499 review round 7: matched as a prefix, not against
+#     one spelling of the whole name) — or a path to anything under `src/`
+#     or `scripts/`, a directory included, whatever it is given to: `import_module`, `__import__`,
 #     `sys.modules`, `pkgutil.resolve_name`, `pydoc.locate`, `find_spec`,
 #     `eval`, a namespace's key. The exceptions read nothing: the left side
 #     of `in sys.modules`, and a string compared with `__name__` (`if
@@ -952,7 +956,9 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     used at all;
 #   - `import_module`, `__import__`, `globals`, `locals`, `vars` and the four
 #     reflection tools named other than as a call's callee
-#     (`partial(importlib.import_module, x)`, `sa = setattr`).
+#     (`partial(importlib.import_module, x)`, `sa = setattr`), or called with
+#     a `*` or `**` splat, whose arguments cannot be read (`getattr(*(g, k))`,
+#     `globals(*())`; #499 review round 7).
 #   Each refuses a benign use too — `asyncio.__name__`,
 #   `sys.modules[__name__]`, a log line that is exactly `'src.eval'` — and
 #   none is used in scope: of 2617 str and bytes literals in the 33 governed
@@ -975,8 +981,9 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #   `operator.attrgetter('__dict__')`, `inspect.getattr_static`,
 #   `object.__setattr__` — since only a namespace attribute is refused by its
 #   string: a dunder string is used benignly in scope (`'__unparseable__'`);
-#   and an import root changed other than through `sys`, `site.addsitedir(d)`
-#   or `PYTHONPATH` in a child's environment.
+#   and an import root changed other than through `sys`, by a path computed
+#   at run time (`site.addsitedir(d)`; a literal one under `src/` is refused
+#   by its string) or `PYTHONPATH` in a child's environment.
 #
 #   **Not recognised**: a deadline built by hand — `loop.call_later(t,
 #   task.cancel)`, a sleep raced against the call — has no name to resolve,
@@ -1056,7 +1063,16 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # store it cannot resolve, a loop target, a nested `def`, an `except ... as`
 # — since its table is one per file and a claim about a scope read off it is
 # unchecked: `def cell(c, with_case=fake)` read `with_case` as the wrapper,
-# and clause 2 reported its site wrapped (#499 review round 4). None was, over 33
+# and clause 2 reported its site wrapped (#499 review round 4). The same holds
+# of every other pool module a governed name is resolved *through*, for the
+# name it is read for there, since its table is a premise of the resolution:
+# there, two targets, a site the table does not read that binds the module's
+# attribute (at module scope, or under `global`), or an alias the resolver did
+# not record is refused (#499 review round 7). Over the whole pool that would
+# refuse 32 benign bindings; over those hops, none. Left open: a hop module
+# that binds the name only by a site no table reads — `timeout =
+# getattr(asyncio, 'timeout')` — where the resolution stops at the module,
+# with the lookup rules outside the governed scope. None was, over 33
 # files and 701 bindings, 474 of them imports, when written. **The
 # trade**: a deliberate shadow is refused although benign — a later binding
 # that the use really does run, or a local import of another `dumps` — and a
@@ -1405,7 +1421,7 @@ class _Pool:
         """
         for s in sources:
             for _, owner, attr, how in _attribute_accesses(s):
-                if how != "write" or isinstance(owner, str):
+                if how != "write" or owner is None or isinstance(owner, str):
                     continue
                 if (name := s.qualify(owner)) is None:
                     continue
@@ -1429,7 +1445,16 @@ class _Pool:
         return next((star for star in stars if self.binds(star, name)), None)
 
     def canonical(self, dotted: str) -> str:
-        seen = set()
+        return self.resolve(dotted)[0]
+
+    def resolve(self, dotted: str) -> tuple[str, list[tuple[str, str]]]:
+        """
+        Where a dotted name is defined, and the (module, name) hops on the way:
+        each pool module whose table was read for a name. Those tables are
+        premises of the resolution wherever it starts, governed or not
+        (:func:`_twice_bound`).
+        """
+        seen, hops = set(), []
         while dotted not in seen:
             seen.add(dotted)
             parts = dotted.split(".")
@@ -1438,15 +1463,16 @@ class _Pool:
                 if module in self.by_module:
                     break
             else:
-                return dotted
+                return dotted, hops
             source, head, rest = self.by_module[module], parts[i], parts[i + 1:]
+            hops.append((module, head))
             target = source.names.get(head)
             if target is None and (star := self.star_source(source.stars, head)):
                 target = f"{star}.{head}"
             if target is None or target == f"{module}.{head}":
-                return dotted
+                return dotted, hops
             dotted = ".".join([target, *rest])
-        return dotted
+        return dotted, hops
 
 
 def _own_calls(function: ast.AST):
@@ -1580,32 +1606,92 @@ def _same_target(a: tuple, b: tuple) -> bool:
     return a[1] is b[1] if a[0] == "object" else a[1] == b[1]
 
 
+def _binds_the_module(s: _Source, node: ast.AST, name: str) -> bool:
+    """Whether a binding site binds the module's attribute: at module scope, or under ``global``."""
+    scope = s.scope_of(node)
+    if scope is None:
+        return True
+    return isinstance(scope, _FUNCTIONS) and any(
+        isinstance(g, ast.Global) and name in g.names for g in _own_body(scope)
+    )
+
+
+def _own_body(function: ast.AST):
+    """Every node in a function's own body, not in a function or class defined inside it."""
+    stack = list(ast.iter_child_nodes(function))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _SCOPES):
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _bound_more_than_one_way(s: _Source, names: set[str] | None = None, attribute: bool = False):
+    """
+    (line, why) for each name of ``names`` (every name, for ``None``) that one
+    file's table cannot settle: bound to two different targets by the
+    bindings the resolver reads, or bound again by a site it does not read —
+    a parameter, a store it cannot resolve, a loop target, a nested `def`.
+    The table is one per file, so such a name reads as one binding at every
+    use (#460 item 3; #499 review round 4).
+    """
+    first: dict[str, tuple[tuple, str]] = {}
+    for line, _, name, _, local in s.bindings:
+        if names is not None and name not in names:
+            continue
+        target = s.pool.canonical(local)
+        key = _identity(target)
+        if name not in first:
+            first[name] = key, target
+        elif not _same_target(first[name][0], key):
+            yield line, f"{name} is bound to {first[name][1]} and to {target}"
+    for node, name, kind in s.sites:
+        if (names is None or name in names) and name in s.names and id(node) not in s.read_binding_ids:
+            # Read as a module attribute (`attribute`), only a site that binds
+            # the attribute is one: a parameter named `timeout` in a function
+            # of the module leaves `module.timeout` as the table says.
+            if not attribute or _binds_the_module(s, node, name):
+                yield node.lineno, f"{name} is bound here ({kind}), which the resolver does not read"
+
+
 def _twice_bound(sources: list[_Source]) -> list[str]:
     """
-    #460 item 3: a name bound to two different targets in one governed file,
-    at each binding that differs from the first. The resolver keeps one target
-    per name per file, so such a name reads as one of them at every use.
+    A name whose file's table cannot settle it (:func:`_bound_more_than_one_way`),
+    over every governed file — and over every other pool module a governed
+    name is resolved *through*, for the name it is read for there: the
+    resolver reads that module's table as a premise too, and checking only
+    the governed half left `from asyncio import timeout` beside a deferred
+    `from scripts.util import timeout` in a non-governed module read as
+    util's (#499 review round 7, class B). Over the whole pool it would
+    refuse 32 benign bindings (loop variables in `src/db/repos/`, measured);
+    over the hops, none. A hop module that binds the name only by an alias
+    the resolver did not record (`b = a` before the `if` that binds `a`) is
+    refused there too: the resolution stops at `module.b`, unchecked.
     """
     found = []
     for s in _governed(sources):
-        first: dict[str, tuple[tuple, str]] = {}
-        for line, _, name, _, local in s.bindings:
-            target = s.pool.canonical(local)
-            key = _identity(target)
-            if name not in first:
-                first[name] = key, target
-            elif not _same_target(first[name][0], key):
-                found.append(f"{s.path}:{line}: {name} is bound to {first[name][1]} and to {target}")
-        # A name the resolver binds, bound again by a site it does not read: a
-        # parameter, a store it cannot resolve, a loop target, a nested
-        # `def`. The table is one per file, so `def cell(c, with_case=fake)`
-        # read `with_case` as the wrapper (#499 review round 4, a sibling of
-        # class D the sweep found).
-        read = s.read_binding_ids
+        found.extend(f"{s.path}:{line}: {why}" for line, why in _bound_more_than_one_way(s))
+    pool = sources[0].pool if sources else None
+    through: dict[str, set[str]] = {}
+    for s in _governed(sources):
+        locals_ = [b[4] for b in s.bindings] + [
+            local for node in ast.walk(s.tree)
+            if isinstance(node, (ast.Name, ast.Attribute)) and (local := s._local(node)) is not None
+        ]
+        for local in locals_:
+            for module, head in pool.resolve(local)[1]:
+                if not pool.by_module[module].governed:
+                    through.setdefault(module, set()).add(head)
+    for module, heads in sorted(through.items()):
+        m = pool.by_module[module]
+        found.extend(f"{m.path}:{line}: {why}" for line, why in _bound_more_than_one_way(m, heads, attribute=True))
         found.extend(
-            f"{s.path}:{node.lineno}: {name} is bound here ({kind}), which the resolver does not read"
-            for node, name, kind in s.sites
-            if name in s.names and id(node) not in read
+            f"{m.path}:{node.lineno}: {alias} is an alias the resolver did not record"
+            for node in ast.walk(m.tree)  # module scope, inside an `if` or `try` too
+            if m.scope_of(node) is None
+            and (alias := _alias(node)) in heads and alias not in m.names
+            and isinstance(node.value, (ast.Name, ast.Attribute))
         )
     return found
 
@@ -1727,9 +1813,22 @@ _READ_ROOTS = (*_PRIMITIVE_ROOTS, *_POOL_ROOTS, *sorted(_LOOKUP_MODULES), *_MAIN
 # `pydoc.locate`, `find_spec`, `eval`, a namespace's key) is refused through
 # its literal, whichever tool it is (#499 review round 1, A1, A2, A5, A6).
 _NAMES_A_READ_MODULE = re.compile(
-    rf"(?:{'|'.join(_READ_ROOTS)})(?:[.:][A-Za-z_]\w*)*"
-    rf"|(?:\S*/)?(?:{'|'.join(_POOL_ROOTS)})/\S*\.py"
+    # A read root, then a separator or the end: matched as a prefix, not
+    # against one spelling of the whole name, because the resolvers that take
+    # one accept several — `pkgutil.resolve_name("asyncio:")`, a trailing
+    # newline its `$` lets through, `pydoc.locate("asyncio..wait_for")` with
+    # its empty segments dropped (#499 review round 7, class A). Over the
+    # 2617 governed literals it refuses nothing more than the whole-name
+    # match did (measured).
+    rf"\s*[.:]*(?:{'|'.join(_READ_ROOTS)})(?:[.:]|\s*$)"
+    # A path to anything under `src/` or `scripts/`, a directory included.
+    rf"|\s*(?:\S*/)?(?:{'|'.join(_POOL_ROOTS)})(?:/\S*)?\s*$"
 )
+
+
+def _splatted(call: ast.Call) -> bool:
+    """Whether a call carries a `*` or a `**` splat, whose arguments cannot be read."""
+    return any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords)
 
 
 def _builtin(s: _Source, func: ast.expr, names: set[str]) -> bool:
@@ -1815,7 +1914,7 @@ def _unreadable(s: _Source):
         text = _literal(node)
         if text is not None:
             if (
-                _NAMES_A_READ_MODULE.fullmatch(text)
+                _NAMES_A_READ_MODULE.match(text)
                 and not _tests_membership_of_sys_modules(s, node) and not _is_the_main_guard(s, node)
             ):
                 yield node.lineno, node.col_offset, f"the string {text!r} names a module the net reads"
@@ -1903,6 +2002,17 @@ def _unreadable(s: _Source):
             else:
                 yield node.lineno, node.col_offset, f"{name} used as a value cannot be read"
         elif isinstance(node, ast.Call):
+            if _splatted(node) and (
+                _builtin(s, node.func, _NAMESPACES | {"__import__", *_REFLECTION})
+                or s.qualify(node.func) in _DYNAMIC_IMPORTS
+            ):
+                # A `*` or `**` splat on a lookup tool: its arguments cannot be
+                # read, whatever they are — `getattr(*(g, k))`, `globals(*())`,
+                # `vars(*x)`, `import_module(*names)`, `__import__(**kw)`
+                # (#499 review round 7, class F: the reflection tools were read
+                # only with two plain arguments).
+                yield node.lineno, node.col_offset, f"{ast.unparse(node.func)} with splatted arguments cannot be read"
+                continue
             if _builtin(s, node.func, {"__import__"}) or s.qualify(node.func) in _DYNAMIC_IMPORTS:
                 key = node.args[0] if node.args else next(
                     (k.value for k in node.keywords if k.arg == "name"), None)
@@ -1942,19 +2052,24 @@ def _attribute_accesses(s: _Source):
                 if name != "*":
                     module, _, attr = target.rpartition(".")
                     yield node, module, attr, "read"
-        elif isinstance(node, ast.Call) and len(node.args) >= 2:
+        elif isinstance(node, ast.Call):
             for tool, how in _REFLECTION.items():
                 if _builtin(s, node.func, {tool}):
-                    yield node, node.args[0], _literal(node.args[1]), how
+                    if _splatted(node) or len(node.args) < 2:
+                        # Neither owner nor attribute can be read; the call
+                        # itself is refused by `_unreadable` (#499 review round 7).
+                        yield node, None, None, how
+                    else:
+                        yield node, node.args[0], _literal(node.args[1]), how
         elif isinstance(node, ast.Subscript):
             owner = node.value
             if isinstance(owner, ast.Attribute) and owner.attr == "__dict__":
                 yield node, owner.value, _literal(node.slice), _HOW[type(node.ctx)]
-            elif (
-                isinstance(owner, ast.Call) and _builtin(s, owner.func, {"vars"})
-                and len(owner.args) == 1 and not owner.keywords
-            ):
-                yield node, owner.args[0], _literal(node.slice), _HOW[type(node.ctx)]
+            elif isinstance(owner, ast.Call) and _builtin(s, owner.func, {"vars"}) and owner.args:
+                if _splatted(owner) or len(owner.args) != 1:
+                    yield node, None, None, _HOW[type(node.ctx)]
+                else:
+                    yield node, owner.args[0], _literal(node.slice), _HOW[type(node.ctx)]
 
 
 def _unreadable_attributes(s: _Source):
@@ -1966,6 +2081,8 @@ def _unreadable_attributes(s: _Source):
     module excepted, which is refused as a value already.
     """
     for node, owner, attr, how in _attribute_accesses(s):
+        if owner is None:
+            continue  # a splatted call: refused as one, by `_unreadable`
         by_string = isinstance(node, (ast.Call, ast.Subscript))
         if isinstance(owner, str):
             name = owner if owner.split(".")[0] in _READ_ROOTS else None
@@ -2758,6 +2875,76 @@ def test_a_star_import_is_refused_in_every_file_the_pool_reads(files, expected):
     assert _star_imports(sources) == expected
 
 
+@pytest.mark.parametrize("hop, expected", [
+    # The control: a non-governed module a governed name resolves through,
+    # with one binding of the name, read as it is.
+    ("from asyncio import timeout\n", []),
+    # #499 review round 7, class B: the module's table settles the governed
+    # name, and was not checked — a deferred import outranked asyncio's
+    # module-level `timeout`, and clause 4 read util's; measured `[]` at 5599e18.
+    ("from asyncio import timeout\n"
+     "def _later():\n"
+     "    from scripts.util import timeout\n"
+     "    return timeout\n",
+     ["src/clause_and_effect/x.py:3: timeout is bound to asyncio.timeout and to scripts.util.timeout"]),
+    # ... a site the resolver does not read, that binds the module's attribute
+    # — at module scope, or under `global` — ...
+    ("import asyncio\n"
+     "from scripts.util import timeout\n"
+     "timeout = getattr(asyncio, 'timeout')\n",
+     ["src/clause_and_effect/x.py:3: timeout is bound here (store), which the resolver does not read"]),
+    ("import asyncio\n"
+     "from scripts.util import timeout\n"
+     "def rebind():\n"
+     "    global timeout\n"
+     "    timeout = getattr(asyncio, 'timeout')\n",
+     ["src/clause_and_effect/x.py:5: timeout is bound here (store), which the resolver does not read"]),
+    # ... but not a parameter or a local, which leaves `x.timeout` as the
+    # table says: the module is read for an attribute, not for a scope.
+    ("from asyncio import timeout\n"
+     "def other(timeout):\n"
+     "    return timeout\n",
+     []),
+    # ... and an alias the resolver did not record, where the resolution stops
+    # at `x.timeout`, unchecked (the sweep of class B).
+    ("import asyncio\n"
+     "if True:\n"
+     "    a = asyncio.timeout\n"
+     "timeout = a\n",
+     ["src/clause_and_effect/x.py:4: timeout is an alias the resolver did not record"]),
+    # Inside a module-level block too, which binds the module's attribute;
+    # the target deeper than the alias, so the one pass meets the alias first.
+    ("import asyncio\n"
+     "if True:\n"
+     "    if True:\n"
+     "        a = asyncio.timeout\n"
+     "try:\n"
+     "    timeout = a\n"
+     "except NameError:\n"
+     "    pass\n",
+     ["src/clause_and_effect/x.py:6: timeout is an alias the resolver did not record"]),
+])
+def test_a_module_a_governed_name_resolves_through_is_held_to_one_binding(hop, expected):
+    """
+    The resolver reads every pool module a governed name passes through, so
+    each such table is a premise of the governed resolution; checking the
+    governed files alone left those premises unread (#499 review round 7).
+    """
+    sources = _sources({
+        _STAGE_PATH: _STAGE,
+        "scripts/util.py": _UTIL,
+        "src/clause_and_effect/x.py": hop,
+        "scripts/probe.py": (
+            "from src.clause_and_effect.x import timeout\n"
+            "async def cell(c):\n"
+            "    async with timeout(5):\n"
+            "        pass\n"
+        ),
+    })
+
+    assert _twice_bound(sources) == expected
+
+
 # ---- class F: every attribute rule, against every spelling -----------------
 #
 # #499 review round 5: each attribute rule had been written against one
@@ -2767,6 +2954,9 @@ def test_a_star_import_is_refused_in_every_file_the_pool_reads(files, expected):
 # `setattr`/`delattr(x, "a")` through any spelling of the tool, and
 # `vars(x)["a"]` / `x.__dict__["a"]`. This matrix is each rule against each
 # spelling, so a rule that reads fewer is one red row.
+# A `*` or `**` splat on any of those tools says neither owner nor attribute,
+# and is refused as a call, for every lookup tool at once (#499 review round 7;
+# the "splats on every lookup tool" row of the next test).
 
 _MATRIX_HEAD = "import asyncio\nimport builtins\nfrom builtins import getattr as ga\ndef cell():\n    pass\ndef f(k, v):\n"
 
@@ -2855,11 +3045,40 @@ def test_every_attribute_rule_reads_every_spelling(statement, expected):
     # The import roots the resolver assumes (#499 review round 5, sys.path).
     pytest.param("import sys\nsys.path.insert(0, 'src/eval/sufficiency')\nsys.meta_path = []\n",
                  ["scripts/probe.py:2: sys.path changes the import roots the net assumes",
+                  "scripts/probe.py:2: the string 'src/eval/sufficiency' names a module the net reads",
                   "scripts/probe.py:3: sys.meta_path changes the import roots the net assumes"],
                  id="sys.path and sys.meta_path"),
     pytest.param("from sys import path\npath.append('src/eval/sufficiency')\n",
-                 ["scripts/probe.py:2: sys.path changes the import roots the net assumes"],
+                 ["scripts/probe.py:2: sys.path changes the import roots the net assumes",
+                  "scripts/probe.py:2: the string 'src/eval/sufficiency' names a module the net reads"],
                  id="sys.path imported"),
+    # #499 review round 7, class F: a `*` or `**` splat on a lookup tool,
+    # whose arguments cannot be read; the getattr row measured `[]` at 5599e18.
+    pytest.param("import importlib\ndef f(g, k, kw):\n"
+                 "    return (getattr(*(g, k)), setattr(*(g, 'a', k)), vars(*(g,))[k], globals(*())[k],\n"
+                 "            importlib.import_module(*(k,)), __import__(**kw))\n",
+                 ["scripts/probe.py:3: getattr with splatted arguments cannot be read",
+                  "scripts/probe.py:3: setattr with splatted arguments cannot be read",
+                  "scripts/probe.py:3: vars with splatted arguments cannot be read",
+                  "scripts/probe.py:3: globals with splatted arguments cannot be read",
+                  "scripts/probe.py:4: importlib.import_module with splatted arguments cannot be read",
+                  "scripts/probe.py:4: __import__ with splatted arguments cannot be read"],
+                 id="splats on every lookup tool"),
+    # #499 review round 7, class A: the resolvers accept more than one
+    # spelling of a name, and the string net matched one; measured `[]` at
+    # 5599e18. Now a read root followed by a separator or the end, anywhere
+    # whitespace and separators are accepted around it.
+    pytest.param("import pkgutil, pydoc, site\ndef f():\n"
+                 "    return (pkgutil.resolve_name('asyncio:'), pkgutil.resolve_name('src.llm.call:llm_call\\n'),\n"
+                 "            pydoc.locate('asyncio..wait_for'), pydoc.locate('.asyncio'), site.addsitedir('src/eval/sufficiency'))\n",
+                 ["scripts/probe.py:3: the string 'asyncio:' names a module the net reads",
+                  "scripts/probe.py:3: the string 'src.llm.call:llm_call\\n' names a module the net reads",
+                  "scripts/probe.py:4: the string 'asyncio..wait_for' names a module the net reads",
+                  "scripts/probe.py:4: the string '.asyncio' names a module the net reads",
+                  "scripts/probe.py:4: the string 'src/eval/sufficiency' names a module the net reads"],
+                 id="the resolvers' other spellings of a name"),
+    pytest.param("def f():\n    return ('asyncio_helper', 'sys is down', 'see src/llm/call.py', 'scripts_dir')\n",
+                 [], id="control: a read root as part of a longer word or of prose"),
 ])
 def test_the_builtins_the_positions_and_the_import_roots_in_every_spelling(probe, expected):
     sources = _sources({
