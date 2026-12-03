@@ -186,10 +186,11 @@ parser. A receiver is read as a parser when it is a call of ``ArgumentParser``,
 ``add_parser`` or a class the file derives from one; a call of a function of
 the file's own that returns one; or a name the file binds to one. A name is
 bound to one by ``=``, an annotated assignment or a walrus, a tuple's element by
-position included; and as a parameter, by a call of a function of the file's
-own that hands it a parser by position or by keyword, or by its default. A
-function returns one when a ``return`` of its own hands one back, whole or as a
-tuple's element. Each route can feed another, so they are read to a fixed point
+position included, one level deep; and as a parameter, by a call of a function
+of the file's own that hands it a parser by position or by keyword, or by its
+default. A function returns one when a ``return`` of its own hands one back,
+whole or as a tuple's element, one level deep. Each route can feed another, so
+they are read to a fixed point
 (#462 review round 1, A: a parser handed to a validator as ``parser`` was not
 read, because only the name it was made under counted). **The trades**, each
 refusing and each one edit: an object of the caller's own with a ``parse_args``
@@ -755,12 +756,13 @@ def _parser_reader(tree: ast.Module) -> Callable[[ast.AST], bool]:
     a function of the file's own that returns one; or a walrus of one.
 
     A name is bound to a parser by ``=``, an annotated assignment or a walrus,
-    a tuple's element by position included; as a parameter, by a call of a
-    function of the file's own that hands it one, by position or by keyword,
-    or by its default; and a function returns one when a ``return`` of its own
-    hands back a parser, whole or as a tuple's element (#462 review round 1, A:
-    a parser handed to a validator under another name, ``parser``, was not
-    read). Read to a fixed point, since each route can feed another.
+    a tuple's element by position included, one level deep; as a parameter, by
+    a call of a function of the file's own that hands it one, by position or by
+    keyword, or by its default; and a function returns one when a ``return`` of
+    its own hands back a parser, whole or as a tuple's element, one level deep
+    (#462 review round 1, A: a parser handed to a validator under another name,
+    ``parser``, was not read). Read to a fixed point, since each route can
+    feed another.
 
     Names and returns are file-wide, not per scope: a name that is a parser
     anywhere is read as one everywhere, and a function is matched to a call by
