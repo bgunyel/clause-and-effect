@@ -1363,8 +1363,9 @@ three round trips delivering it — 141 ms against 48 ms. The one place a
 transaction earns its extra round trips is the enrichment sweep, which writes
 many rows and wants all or none of them: a sweep that half-lands leaves rows
 stamped `enriched_at` whose findings were rolled back, and trap 4 makes that
-permanent, since a stamped row is never swept again. The one exception is an
-`UNREACHABLE` that an overlapping sweep's answer replaces (#463).
+permanent, since a stamped row is never swept again. That permanence has one
+exception, though no stamped row is swept again: an `UNREACHABLE` stamp that an
+overlapping sweep's answer, fetched before the stamp committed, replaces (#463).
 
 **There is no method that writes a call together with its attempts**, though the
 latency argument would favour one. It is not possible under this design and is
