@@ -1585,9 +1585,9 @@ patch. **This is the table that says what a call actually cost.**
 | `routing_chain` | 2 | generation endpoint — JSONB, one object per **upstream try**, `provider_responses[]` verbatim |
 | `latency` | 2 | generation endpoint; **not** `generation_time` — 718 ms against 780 ms on the same generation |
 | `generation_record` | 2 | the generation endpoint body, archived whole — JSONB, 45 fields, not a cost source |
-| `enriched_at` | 2 | null until a pass **stamps**; the terminal marker, and what the partial index is built on |
+| `enriched_at` | 2 | null until a pass **stamps**; the terminal marker, and what the partial index is built on. Terminal except in one case: an overlapping sweep's answer may re-stamp an `UNREACHABLE` row, which rewrites this time to that answer's `now()` (#463) |
 | `enrichment_outcome` | 2 | `FOUND` / `ABSENT` / `UNREACHABLE`; null exactly when `enriched_at` is null |
-| `enrich_attempts` | 2 | int, not null, default 0 — how many passes looked at this row. In no predicate |
+| `enrich_attempts` | 2 | int, not null, default 0 — how many passes' looks were written to this row. A look is counted only when its write matches the row, so a write that an overlapping sweep's stamp made a no-op adds none, and the count can fall short of the fetches made (#463). In no predicate |
 | `last_enrich_attempt_at` | 2 | what the sweep's 60 s rate floor reads |
 | `created_at`, `updated_at` | — | **departure 4** |
 
@@ -2133,12 +2133,19 @@ unstamped row (`_unstamped`). An answer, `FOUND` or `ABSENT`, also matches a row
 stamped `UNREACHABLE` (`_answerable`). In either commit order the row ends with
 the answer, and two answers never replace each other. **The trade:** a row is
 no longer stamped exactly once. An `UNREACHABLE` row can be re-stamped, and its
-`enriched_at` moves to the answer's commit. This happens only while sweeps
-overlap, because a stamped row leaves the working set. The lost-record case
-was found by reading and never measured. One way the record can still be lost
-is left open. If the database refuses the answer's write, `enrich_attempts`
-sets it aside as a deferral, and a deferral matches nothing once an
-overlapping `UNREACHABLE` has committed.
+`enriched_at` is rewritten to the answer's `now()`. In Postgres that is the
+start of the answer's transaction, not its commit. That transaction may have
+begun before the `UNREACHABLE`'s, so the time can move backwards. This follows
+from Postgres's documented `now()` and is not measured. It happens only while
+sweeps overlap, because a stamped row leaves the working set. The lost-record
+case was found by reading and never measured. One way the record can still be
+lost is left open. If the database refuses the answer's write,
+`enrich_attempts` sets it aside as a deferral, which only an unstamped row
+matches, and the row ends `UNREACHABLE` in either commit order. After an
+`UNREACHABLE`, the deferral matches nothing. Before one, it leaves the row
+unstamped, and the `UNREACHABLE` then stamps it. Without an overlap the row
+would stay pending, set aside on every sweep. `tests/test_db_sweep.py` pins
+both orders.
 
 **Duplicate fetches are accepted, not closed** (Bertan's decision on #463). What
 they cost is a second fetch. Nobody has measured it. A look is counted only when
@@ -2759,7 +2766,7 @@ match, and no number was spent.
   panel run is one process and cannot show it. Since #463, `FOUND` or `ABSENT`
   replaces an overlapping sweep's `UNREACHABLE`, so the race loses no answer.
   The exception is an answer whose write the database refuses: it is set aside
-  as a deferral, and that deferral matches nothing. The cost is duplicate
+  as a deferral, and the row ends `UNREACHABLE` in either commit order. The cost is duplicate
   fetches at exit, with a pending row's deferral counted twice. It is accepted
   and unmeasured.
 - **A write failure's warning carries its bound parameters.** The ledger's

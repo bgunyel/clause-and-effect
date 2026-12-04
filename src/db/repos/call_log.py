@@ -257,6 +257,8 @@ class AsyncCallLog:
         multi-row write in the log, and a pass that half-lands leaves rows
         stamped ``enriched_at`` whose siblings' findings were rolled back —
         which trap 4 makes permanent, since a stamped row is never swept again.
+        The one exception is an ``UNREACHABLE`` that an overlapping sweep's
+        answer replaces (``statements._answerable``, #463).
 
         Each write is a stamp or a deferral
         (:func:`~src.db.repos.statements.enrichment_write`), **built inside the

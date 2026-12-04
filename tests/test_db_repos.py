@@ -411,11 +411,14 @@ def test_an_answer_stamp_overwrites_only_an_unreachable_one(kwargs):
     ``UNREACHABLE`` from one sweep beat the record an overlapping sweep fetched
     for the same row, and the record was lost for good. An answer — a record,
     or the endpoint's own 404 — replaces a non-answer; it still replaces no
-    other answer, and nothing replaces it.
+    other answer, and nothing replaces it. **The trade:** the same statement
+    sets ``enriched_at=now()``, so a re-stamp rewrites the time to the
+    answer's transaction start, not its commit, and it can move backwards.
     """
     statement = statements.enrich_attempt(ATTEMPT_ID, **kwargs)
     compiled = statement.compile(dialect=postgresql.dialect())
 
+    assert "enriched_at=now()" in str(compiled).split(" SET ", 1)[1].split(" WHERE ", 1)[0]
     assert str(compiled).endswith(
         "WHERE llm_attempt.attempt_id = %(attempt_id_1)s::UUID "
         "AND (llm_attempt.enriched_at IS NULL "

@@ -860,6 +860,9 @@ class ClockedStore:
     ``enrich_attempts`` does. The order is the statement's, pinned as compiled
     SQL in ``test_db_repos.py``; this applies it, so the scenarios below say
     what that order and the sweep do together, and nothing about the SQL.
+    Sweeps here run one after another, so none writes a stamped row, and a
+    write to one fails the test rather than restating a guard (see
+    :class:`Store`).
     """
 
     def __init__(self, rows, refuse=()):
@@ -890,8 +893,7 @@ class ClockedStore:
         set_aside = set()
         for write in writes:
             row = self.rows[write.attempt_id]
-            if row["outcome"] is not None:
-                continue
+            assert row["outcome"] is None, "one sweep at a time wrote a stamped row"
             outcome = write.outcome
             if outcome is not None and write.attempt_id in self.refuse:
                 set_aside.add(write.attempt_id)
@@ -1145,7 +1147,11 @@ class Store:
     The pending rows, kept the way the database keeps them for the sweep: a
     stamp takes a row out of the working set, and a look puts it behind the
     60 s floor, which this whole test runs inside. Applies what the statements
-    say; that the statements say it is ``test_db_repos.py``'s.
+    say to an unstamped row; that the statements say it is
+    ``test_db_repos.py``'s. One sweep at a time never writes a stamped row,
+    since a stamp takes it out of the working set, so a write to one fails the
+    test instead of being decided by a copy of a guard. Since #463 the guard
+    depends on the outcome, and overlap is :class:`SharedStore`'s.
     """
 
     def __init__(self, rows):
@@ -1169,8 +1175,7 @@ class Store:
     def enrich_attempts(self, writes):
         for write in writes:
             row = self.rows[write.attempt_id]
-            if row["stamped"]:
-                continue
+            assert not row["stamped"], "one sweep at a time wrote a stamped row"
             row["looks"] += 1
             if write.outcome is not None:
                 row.update(stamped=True, outcome=write.outcome, record=write.generation_record)
@@ -1243,24 +1248,33 @@ class SharedStore:
     processes can when one selects while the other is still fetching (#463).
     A write is applied only where the real statement's WHERE holds of the row
     (:func:`where_holds`). The SET is read off the write, because the guard
-    is what decides here.
+    is what decides here; that the SET writes ``enriched_at=now()`` is
+    ``test_db_repos.py``'s. ``enriched_at`` is held as that ``now()``, not as
+    a time: in Postgres it is the transaction's start, not its commit, and
+    only whether it is set is read here. ``refuse`` names rows whose record
+    the database refuses (a ``\\u0000`` in it is the known shape), so only a
+    ``FOUND`` write is refused. Like ``enrich_attempts``, the fake sets it
+    aside as :func:`~src.db.repos.statements.defer_enrichment`, whose WHERE
+    then decides. That the repository writes exactly that statement is
+    ``test_db_repos.py``'s too.
 
     **Unlike** :class:`Store` **and** :class:`ClockedStore`, **it evaluates the
-    real statement rather than restating it.** Those fakes apply one guard,
-    and a restatement of it is enough. Here, which write lands depends on
-    which guard the statement chose for its outcome, and that choice is the
-    fix. A fake restating it would pass with the fix removed, so the triage's
+    real statement rather than restating it.** Those fakes run one sweep at a
+    time, so no write of theirs reaches a stamped row, and they assert that
+    instead of restating a guard. Here, which write lands depends on which
+    guard the statement chose for its outcome, and that choice is the fix. A
+    fake restating it would pass with the fix removed, so the triage's
     mutation would leave this test green.
     """
 
-    def __init__(self, rows):
+    def __init__(self, rows, refuse=()):
         self.rows = {
             attempt_id: {"attempt_id": attempt_id, "generation_id": gid, "past_bound": old,
                          "enriched_at": None, "enrichment_outcome": None, "record": None,
                          "enrich_attempts": 0}
             for attempt_id, gid, old in rows
         }
-        self.clock = 0
+        self.refuse = set(refuse)
 
     def view(self):
         store, held = self, []
@@ -1280,14 +1294,18 @@ class SharedStore:
         return View(), held
 
     def commit(self, writes):
-        self.clock += 1
         for write in writes:
             row = self.rows[write.attempt_id]
-            if not where_holds(statements.enrichment_write(write).whereclause, row):
+            if write.generation_record is not None and write.attempt_id in self.refuse:
+                write = EnrichmentWrite(write.attempt_id, None)
+                statement = statements.defer_enrichment(write.attempt_id)
+            else:
+                statement = statements.enrichment_write(write)
+            if not where_holds(statement.whereclause, row):
                 continue
             row["enrich_attempts"] += 1
             if write.outcome is not None:
-                row.update(enriched_at=self.clock, enrichment_outcome=write.outcome.value,
+                row.update(enriched_at="now()", enrichment_outcome=write.outcome.value,
                            record=write.generation_record)
 
     def state(self):
@@ -1374,6 +1392,35 @@ def test_of_two_overlapping_answers_the_first_committed_stands(first):
     assert store.state()[OLD_OVERLAPPED] == (
         ("FOUND", 1, OLD_RECORD) if first == "found" else ("ABSENT", 1, None)
     )
+
+
+@pytest.mark.parametrize("unreachable_commits", ["first", "second"])
+def test_a_refused_answer_under_overlap_leaves_the_row_unreachable(unreachable_commits):
+    """
+    The case #463 leaves open, pinned so that closing it, or widening it,
+    turns this red. The database refuses the answer's write (a record holding
+    ``\\u0000`` is the known shape), so ``enrich_attempts`` sets it aside as a
+    deferral, which only an unstamped row matches. If the ``UNREACHABLE``
+    commits first, the deferral matches nothing (1 look). If the deferral
+    commits first, the row is still unstamped, so the ``UNREACHABLE`` stamps
+    it after (2 looks). Either way the row ends ``UNREACHABLE`` with no
+    record, though the endpoint answered.
+    """
+    store = SharedStore(OVERLAP, refuse={OLD_OVERLAPPED})
+    blip = Endpoint({"gen-old": (502, "Bad Gateway"), "gen-young": NOT_FOUND})
+    answered = Endpoint({"gen-old": (200, RECORD), "gen-young": NOT_FOUND})
+
+    a_writes, b_writes = overlapping_sweeps(store, blip, answered)
+    assert b_writes[0].outcome is EnrichmentOutcome.FOUND
+    for writes in ([a_writes, b_writes] if unreachable_commits == "first"
+                   else [b_writes, a_writes]):
+        store.commit(writes)
+
+    looks = 1 if unreachable_commits == "first" else 2
+    assert store.state() == {
+        OLD_OVERLAPPED: ("UNREACHABLE", looks, None),
+        YOUNG_404: (None, 2, None),
+    }
 
 
 # --------------------------------------------------------------------------

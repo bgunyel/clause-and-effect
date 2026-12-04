@@ -328,16 +328,22 @@ def _answerable(attempt_id: uuid.UUID):
     guarded by :func:`_unstamped`, so it never replaces an answer in either
     commit order. **The trade:** a row is no longer stamped exactly once. An
     ``UNREACHABLE`` row can be re-stamped by an answer, and ``enriched_at``
-    then moves to the answer's commit. It can happen only while two sweeps
-    overlap, because a stamped row leaves the working set, so no later sweep
-    fetches it again.
+    is then rewritten to the answer's ``now()``. In Postgres that is the
+    start of the answer's transaction, not its commit. That transaction may
+    have begun before the ``UNREACHABLE``'s, so the time can move backwards.
+    This follows from Postgres's documented ``now()`` and is not measured. It
+    can happen only while two sweeps overlap, because a stamped row leaves the
+    working set, so no later sweep fetches it again.
 
     **One way the record can still be lost:** the database refuses the answer's
     write. ``enrich_attempts`` then sets the write aside as a deferral, which
-    :func:`_unstamped` guards. If an overlapping ``UNREACHABLE`` committed
-    first, the deferral matches nothing. That needs a refused write (a record
-    holding ``\\u0000`` is the one known shape) and an overlap at once. It is
-    left open.
+    :func:`_unstamped` guards, and the row ends ``UNREACHABLE`` in either
+    commit order. If the ``UNREACHABLE`` committed first, the deferral matches
+    nothing. If the deferral committed first, the row is still unstamped, so
+    the ``UNREACHABLE`` then stamps it. Without an overlap the row would stay
+    pending and be set aside on every sweep. That needs a refused write (a
+    record holding ``\\u0000`` is the one known shape) and an overlap at once.
+    It is left open, and ``test_db_sweep.py`` pins both orders.
 
     **Duplicate fetches are not closed here, and are accepted** (Bertan's
     decision on #463). Claiming rows before fetching would take a second
