@@ -18,8 +18,10 @@ import uuid
 
 import httpx
 import pytest
+from sqlalchemy.sql import elements, operators
 
 from src.db import sweep
+from src.db.repos import statements
 from src.db.models import EnrichmentOutcome
 from src.db.repos.ledger import LEDGER
 from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
@@ -30,6 +32,7 @@ YOUNG_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000002")
 OLD_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000003")
 ROW_4 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000004")
 ROW_5 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000005")
+OLD_OVERLAPPED = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000006")
 
 CHAIN = [
     {"provider_name": "Parasail", "status": 429, "latency": 120},
@@ -857,6 +860,9 @@ class ClockedStore:
     ``enrich_attempts`` does. The order is the statement's, pinned as compiled
     SQL in ``test_db_repos.py``; this applies it, so the scenarios below say
     what that order and the sweep do together, and nothing about the SQL.
+    Sweeps here run one after another, so none writes a stamped row, and a
+    write to one fails the test rather than restating a guard (see
+    :class:`Store`).
     """
 
     def __init__(self, rows, refuse=()):
@@ -887,8 +893,7 @@ class ClockedStore:
         set_aside = set()
         for write in writes:
             row = self.rows[write.attempt_id]
-            if row["outcome"] is not None:
-                continue
+            assert row["outcome"] is None, "one sweep at a time wrote a stamped row"
             outcome = write.outcome
             if outcome is not None and write.attempt_id in self.refuse:
                 set_aside.add(write.attempt_id)
@@ -1142,7 +1147,11 @@ class Store:
     The pending rows, kept the way the database keeps them for the sweep: a
     stamp takes a row out of the working set, and a look puts it behind the
     60 s floor, which this whole test runs inside. Applies what the statements
-    say; that the statements say it is ``test_db_repos.py``'s.
+    say to an unstamped row; that the statements say it is
+    ``test_db_repos.py``'s. One sweep at a time never writes a stamped row,
+    since a stamp takes it out of the working set, so a write to one fails the
+    test instead of being decided by a copy of a guard. Since #463 the guard
+    depends on the outcome, and overlap is :class:`SharedStore`'s.
     """
 
     def __init__(self, rows):
@@ -1166,8 +1175,7 @@ class Store:
     def enrich_attempts(self, writes):
         for write in writes:
             row = self.rows[write.attempt_id]
-            if row["stamped"]:
-                continue
+            assert not row["stamped"], "one sweep at a time wrote a stamped row"
             row["looks"] += 1
             if write.outcome is not None:
                 row.update(stamped=True, outcome=write.outcome, record=write.generation_record)
@@ -1199,6 +1207,219 @@ def test_a_second_sweep_over_the_same_fixtures_changes_nothing():
         OLD_FOUND: (EnrichmentOutcome.FOUND, 1),
         YOUNG_404: (None, 1),
         OLD_404: (EnrichmentOutcome.ABSENT, 1),
+    }
+
+
+# --------------------------------------------------------------------------
+# Overlapping sweeps (#463)
+# --------------------------------------------------------------------------
+
+
+def where_holds(clause, row: dict) -> bool:
+    """
+    Whether a statement's WHERE matches ``row``: the clause SQLAlchemy built,
+    evaluated, so the guard under test is the one ``statements`` writes and
+    not a copy of it here. Only the shapes the enrichment guards use. Anything
+    else raises, so a guard rewritten into another shape fails loudly and
+    never passes by being misread.
+    """
+    if isinstance(clause, elements.Grouping):
+        return where_holds(clause.element, row)
+    if isinstance(clause, elements.BooleanClauseList):
+        parts = [where_holds(part, row) for part in clause.clauses]
+        if clause.operator is operators.and_:
+            return all(parts)
+        if clause.operator is operators.or_:
+            return any(parts)
+    if isinstance(clause, elements.BinaryExpression):
+        left = row[clause.left.name]
+        if clause.operator is operators.is_ and isinstance(clause.right, elements.Null):
+            return left is None
+        if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
+            return left == clause.right.value
+    raise AssertionError(f"a WHERE shape this fake does not read: {clause!r}")
+
+
+class SharedStore:
+    """
+    One table that several sweeps read and write, each through a
+    :meth:`view` that holds its pass's writes until :meth:`commit` applies
+    them. So two sweeps can both select before either commits, as two
+    processes can when one selects while the other is still fetching (#463).
+    A write is applied only where the real statement's WHERE holds of the row
+    (:func:`where_holds`). The SET is read off the write, because the guard
+    is what decides here; that the SET writes ``enriched_at=now()`` is
+    ``test_db_repos.py``'s. ``enriched_at`` is held as that ``now()``, not as
+    a time: in Postgres it is the transaction's start, not its commit, and
+    only whether it is set is read here. ``refuse`` names rows whose record
+    the database refuses (a ``\\u0000`` in it is the known shape), so only a
+    ``FOUND`` write is refused. Like ``enrich_attempts``, the fake sets it
+    aside as :func:`~src.db.repos.statements.defer_enrichment`, whose WHERE
+    then decides. That the repository writes exactly that statement is
+    ``test_db_repos.py``'s too.
+
+    **Unlike** :class:`Store` **and** :class:`ClockedStore`, **it evaluates the
+    real statement rather than restating it.** Those fakes run one sweep at a
+    time, so no write of theirs reaches a stamped row, and they assert that
+    instead of restating a guard. Here, which write lands depends on which
+    guard the statement chose for its outcome, and that choice is the fix. A
+    fake restating it would pass with the fix removed, so the triage's
+    mutation would leave this test green.
+    """
+
+    def __init__(self, rows, refuse=()):
+        self.rows = {
+            attempt_id: {"attempt_id": attempt_id, "generation_id": gid, "past_bound": old,
+                         "enriched_at": None, "enrichment_outcome": None, "record": None,
+                         "enrich_attempts": 0}
+            for attempt_id, gid, old in rows
+        }
+        self.refuse = set(refuse)
+
+    def view(self):
+        store, held = self, []
+
+        class View:
+            def pending_enrichment(self, llm_server, *, limit):
+                return [(a, r["generation_id"], r["past_bound"])
+                        for a, r in store.rows.items() if r["enriched_at"] is None][:limit]
+
+            def newest_pending(self, llm_server):
+                return None
+
+            def enrich_attempts(self, writes):
+                held.extend(writes)
+                return EnrichmentLanded(len(writes))
+
+        return View(), held
+
+    def commit(self, writes):
+        for write in writes:
+            row = self.rows[write.attempt_id]
+            if write.generation_record is not None and write.attempt_id in self.refuse:
+                write = EnrichmentWrite(write.attempt_id, None)
+                statement = statements.defer_enrichment(write.attempt_id)
+            else:
+                statement = statements.enrichment_write(write)
+            if not where_holds(statement.whereclause, row):
+                continue
+            row["enrich_attempts"] += 1
+            if write.outcome is not None:
+                row.update(enriched_at="now()", enrichment_outcome=write.outcome.value,
+                           record=write.generation_record)
+
+    def state(self):
+        return {a: (r["enrichment_outcome"], r["enrich_attempts"], r["record"])
+                for a, r in self.rows.items()}
+
+
+def overlapping_sweeps(store, *endpoints):
+    """Every sweep selects and fetches before any commits; their writes, held, in order."""
+    held = []
+    for endpoint in endpoints:
+        log, writes = store.view()
+        with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+            sweep.sweep_sync(log, passes=1, client=client, api_key=KEY)
+        held.append(writes)
+    return held
+
+
+# A past-bound row that one sweep sees fail once, while the endpoint answers
+# that sweep's next fetch, and a young row behind it that both see inside the
+# lag. The record served for gen-old is RECORD with its id: the literal below.
+OVERLAP = [(OLD_OVERLAPPED, "gen-old", True), (YOUNG_404, "gen-young", False)]
+OLD_RECORD = {"data": {**RECORD["data"], "id": "gen-old"}}
+
+
+@pytest.mark.parametrize("unreachable_commits", ["first", "second"])
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ((200, RECORD), ("FOUND", OLD_RECORD)),
+        (NOT_FOUND, ("ABSENT", None)),
+    ],
+    ids=["found", "absent"],
+)
+def test_overlapping_sweeps_never_leave_unreachable_over_an_answer(
+    answer, expected, unreachable_commits,
+):
+    """
+    #463, from rev-agent-436 on PR #461. Sweep A gets a 502 on the past-bound
+    row, then an answer for the next row, so it stamps that row
+    ``UNREACHABLE``. Sweep B fetched the same row and got the answer. Whichever
+    commits first, the row ends with the answer. Before the fix, an
+    ``UNREACHABLE`` that committed first won, and the record was lost for good.
+    The count follows what matched: the answer written over an
+    ``UNREACHABLE`` adds its look (2), while an ``UNREACHABLE`` after the
+    answer matches no row and adds nothing (1). The young row's deferral is
+    counted twice in either order. That is the duplicate fetch, accepted and
+    recorded.
+    """
+    store = SharedStore(OVERLAP)
+    blip = Endpoint({"gen-old": (502, "Bad Gateway"), "gen-young": NOT_FOUND})
+    answered = Endpoint({"gen-old": answer, "gen-young": NOT_FOUND})
+
+    a_writes, b_writes = overlapping_sweeps(store, blip, answered)
+    assert a_writes[0] == EnrichmentWrite(OLD_OVERLAPPED, EnrichmentOutcome.UNREACHABLE)
+    for writes in ([a_writes, b_writes] if unreachable_commits == "first"
+                   else [b_writes, a_writes]):
+        store.commit(writes)
+
+    outcome, record = expected
+    looks = 2 if unreachable_commits == "first" else 1
+    assert store.state() == {
+        OLD_OVERLAPPED: (outcome, looks, record),
+        YOUNG_404: (None, 2, None),
+    }
+
+
+@pytest.mark.parametrize("first", ["found", "absent"])
+def test_of_two_overlapping_answers_the_first_committed_stands(first):
+    """
+    An answer replaces only a non-answer (#463): a record and the endpoint's
+    404 for one row never replace each other, so the first answer committed
+    stands. The second matches no row, so it does not even add its look to
+    the count. This is #436's rule, unchanged.
+    """
+    store = SharedStore(OVERLAP)
+    found = Endpoint({"gen-old": (200, RECORD), "gen-young": NOT_FOUND})
+    absent = Endpoint({"gen-old": NOT_FOUND, "gen-young": NOT_FOUND})
+
+    held = overlapping_sweeps(store, found, absent)
+    for writes in (held if first == "found" else held[::-1]):
+        store.commit(writes)
+
+    assert store.state()[OLD_OVERLAPPED] == (
+        ("FOUND", 1, OLD_RECORD) if first == "found" else ("ABSENT", 1, None)
+    )
+
+
+@pytest.mark.parametrize("unreachable_commits", ["first", "second"])
+def test_a_refused_answer_under_overlap_leaves_the_row_unreachable(unreachable_commits):
+    """
+    The case #463 leaves open, pinned so that closing it, or widening it,
+    turns this red. The database refuses the answer's write (a record holding
+    ``\\u0000`` is the known shape), so ``enrich_attempts`` sets it aside as a
+    deferral, which only an unstamped row matches. If the ``UNREACHABLE``
+    commits first, the deferral matches nothing (1 look). If the deferral
+    commits first, the row is still unstamped, so the ``UNREACHABLE`` stamps
+    it after (2 looks). Either way the row ends ``UNREACHABLE`` with no
+    record, though the endpoint answered.
+    """
+    store = SharedStore(OVERLAP, refuse={OLD_OVERLAPPED})
+    blip = Endpoint({"gen-old": (502, "Bad Gateway"), "gen-young": NOT_FOUND})
+    answered = Endpoint({"gen-old": (200, RECORD), "gen-young": NOT_FOUND})
+
+    a_writes, b_writes = overlapping_sweeps(store, blip, answered)
+    assert b_writes[0].outcome is EnrichmentOutcome.FOUND
+    for writes in ([a_writes, b_writes] if unreachable_commits == "first"
+                   else [b_writes, a_writes]):
+        store.commit(writes)
+
+    looks = 1 if unreachable_commits == "first" else 2
+    assert store.state() == {
+        OLD_OVERLAPPED: ("UNREACHABLE", looks, None),
+        YOUNG_404: (None, 2, None),
     }
 
 

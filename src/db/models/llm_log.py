@@ -210,6 +210,11 @@ class EnrichmentOutcome(Enum):
     endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
     #436's review rounds 2 to 4). Never ``ABSENT`` for a row the sweep did not reach
     — that would assert the endpoint answered when it did not.
+
+    ``UNREACHABLE`` is the one outcome another stamp may replace. ``FOUND`` or
+    ``ABSENT`` from an overlapping sweep is written over it, because an answer
+    beats a non-answer (#463, ``statements._answerable``). No other stamp is
+    ever replaced.
     """
 
     FOUND = "FOUND"
@@ -547,14 +552,20 @@ class LlmAttempt(Base):
     # generations forever. *Not yet swept* and *swept, nothing there* must stay
     # distinguishable, which is why this is a timestamp and not a boolean
     # derived from `routing_chain IS NULL`. The terminal marker, and what the
-    # partial index is built on.
+    # partial index is built on. Terminal except in one case: an overlapping
+    # sweep's answer may re-stamp an `UNREACHABLE` row, which rewrites this
+    # time to the answer's `now()`: its transaction's start, not its commit, so
+    # it can move backwards (#463, `statements._answerable`).
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # `EnrichmentOutcome.value` — never `sqlalchemy.Enum` (decision 12). Null
     # exactly when `enriched_at` is null, kept by the statements (see the enum).
     enrichment_outcome: Mapped[str | None] = mapped_column(String)
-    # How many passes looked at this row, stamping or deferring. In **no**
-    # predicate: the record that a row was looked at N times, which cannot be
-    # reconstructed after the fact (#23). The database's 0, so the socket's
+    # How many passes' looks were written to this row, stamping or deferring.
+    # A look is counted only when its write matches the row, so a write that an
+    # overlapping sweep's stamp made a no-op adds none, and the count can fall
+    # short of the fetches made (#463). In **no** predicate: the record that a
+    # row was looked at N times, which cannot be reconstructed after the fact
+    # (#23). The database's 0, so the socket's
     # insert need not name it.
     enrich_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
