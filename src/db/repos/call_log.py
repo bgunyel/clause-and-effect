@@ -263,7 +263,9 @@ class AsyncCallLog:
         transaction**, so a write the builder refuses fails the transaction and
         is counted, for :meth:`_write`'s reason. The count is of writes
         executed, not rows changed: a write to a row another sweep stamped
-        first matches nothing, on purpose (``statements._unstamped``).
+        first matches nothing, on purpose (``statements._unstamped``), except
+        an answer written over an ``UNREACHABLE``, which replaces it
+        (``statements._answerable``, #463).
 
         **A failed transaction is tried once more, with each write in a
         savepoint** (#436's review round 2, F4). A write the database or the

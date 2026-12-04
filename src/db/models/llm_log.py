@@ -210,6 +210,11 @@ class EnrichmentOutcome(Enum):
     endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
     #436's review rounds 2 to 4). Never ``ABSENT`` for a row the sweep did not reach
     — that would assert the endpoint answered when it did not.
+
+    ``UNREACHABLE`` is the one outcome another stamp may replace. ``FOUND`` or
+    ``ABSENT`` from an overlapping sweep is written over it, because an answer
+    beats a non-answer (#463, ``statements._answerable``). No other stamp is
+    ever replaced.
     """
 
     FOUND = "FOUND"

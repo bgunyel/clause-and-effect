@@ -383,18 +383,45 @@ def test_a_stamp_writes_the_outcome_value_not_its_name():
     assert compiled.params["enrichment_outcome"] == "UNREACHABLE"
 
 
-def test_a_stamp_never_overwrites_an_earlier_stamp():
+def test_an_unreachable_stamp_never_overwrites_an_earlier_stamp():
     """
-    Two sweeps finishing together select overlapping pending rows. The guard in
-    the WHERE makes the second stamp a no-op, so a row's outcome and its count
-    are the first pass's, and a re-run changes nothing (#436).
+    Two overlapping sweeps select the same pending rows. The guard in the WHERE
+    makes a second ``UNREACHABLE`` a no-op whatever the row holds, so it can
+    never replace an answer another sweep committed first (#436, #463).
     """
-    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.ABSENT))
+    compiled = sql(statements.enrich_attempt(ATTEMPT_ID, outcome=EnrichmentOutcome.UNREACHABLE))
 
     assert compiled.endswith(
         "WHERE llm_attempt.attempt_id = %(attempt_id_1)s::UUID "
         "AND llm_attempt.enriched_at IS NULL"
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"outcome": EnrichmentOutcome.FOUND, "generation_record": {"data": {}}},
+        {"outcome": EnrichmentOutcome.ABSENT},
+    ],
+    ids=["found", "absent"],
+)
+def test_an_answer_stamp_overwrites_only_an_unreachable_one(kwargs):
+    """
+    #463: the first committed stamp won whatever it said, so a one-off
+    ``UNREACHABLE`` from one sweep beat the record an overlapping sweep fetched
+    for the same row, and the record was lost for good. An answer — a record,
+    or the endpoint's own 404 — replaces a non-answer; it still replaces no
+    other answer, and nothing replaces it.
+    """
+    statement = statements.enrich_attempt(ATTEMPT_ID, **kwargs)
+    compiled = statement.compile(dialect=postgresql.dialect())
+
+    assert str(compiled).endswith(
+        "WHERE llm_attempt.attempt_id = %(attempt_id_1)s::UUID "
+        "AND (llm_attempt.enriched_at IS NULL "
+        "OR llm_attempt.enrichment_outcome = %(enrichment_outcome_1)s::VARCHAR)"
+    )
+    assert compiled.params["enrichment_outcome_1"] == "UNREACHABLE"
 
 
 def test_a_found_record_is_bound_whole_with_its_chain_and_latency():

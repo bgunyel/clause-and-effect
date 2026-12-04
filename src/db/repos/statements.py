@@ -292,15 +292,62 @@ def _looked_at() -> dict[str, Any]:
 
 def _unstamped(attempt_id: uuid.UUID):
     """
-    The row, and only while no pass has stamped it.
+    The row, and only while no pass has stamped it: the guard of a deferral and
+    of an ``UNREACHABLE`` stamp.
 
-    Two sweeps finishing together select overlapping pending rows — the working
-    set is global and every entry point sweeps at exit. With this guard the
-    second write to a row a first pass stamped matches nothing, so the row keeps
-    the first pass's outcome and count, and a re-run changes nothing.
+    Two sweeps can select the same pending rows: the working set is global,
+    every entry point sweeps at exit, and a pass writes its looks only after
+    all its fetches, so the 60 s floor bounds sequential re-fetching and not
+    two separate processes sweeping at once (#463). With this guard a deferral
+    or an ``UNREACHABLE`` written to a row another pass stamped matches
+    nothing, so it can never replace what that pass found, and a re-run
+    changes nothing. An answer is guarded by :func:`_answerable` instead.
     """
     attempt = LlmAttempt.__table__.c
     return and_(attempt.attempt_id == attempt_id, attempt.enriched_at.is_(None))
+
+
+def _answerable(attempt_id: uuid.UUID):
+    """
+    The row, while no pass has stamped it or the only stamp is
+    ``UNREACHABLE``: the guard of an answer, ``FOUND`` or ``ABSENT`` (#463).
+
+    Under :func:`_unstamped` alone the first committed stamp won whatever it
+    said. Past the give-up bound a row is stamped ``UNREACHABLE`` from one
+    failed fetch when the endpoint answers the next one (``src.db.sweep``, the
+    transient-blip trade). So of two overlapping sweeps, one could get a 502 on
+    the row and commit ``UNREACHABLE`` first, and the record the other fetched
+    then matched no row and was lost for good, though the endpoint had served
+    it. Found by reading in #436's review and never measured.
+
+    **An answer replaces a non-answer, and nothing else.** ``UNREACHABLE`` says
+    the endpoint did not answer about the row. A record or the endpoint's own
+    404 is the answer it lacked, so it is written over it, and the count goes
+    up by the look that found it. ``FOUND`` and ``ABSENT`` still never replace
+    each other: the first committed answer stands. And an ``UNREACHABLE`` is
+    guarded by :func:`_unstamped`, so it never replaces an answer in either
+    commit order. **The trade:** a row is no longer stamped exactly once. An
+    ``UNREACHABLE`` row can be re-stamped by an answer, and ``enriched_at``
+    then moves to the answer's commit. It can happen only while two sweeps
+    overlap, because a stamped row leaves the working set, so no later sweep
+    fetches it again.
+
+    **Duplicate fetches are not closed here, and are accepted** (Bertan's
+    decision on #463). Claiming rows before fetching would take a second
+    transaction per pass, against #23's one. It would also hold for only 60 s:
+    the claim would be written to the column the floor reads, so the rows of a
+    pass that runs longer would become visible to other sweeps again. How many
+    duplicates there are is unmeasured. Overlap needs two separate processes,
+    since one panel run is one process with one exit sweep.
+    """
+    attempt = LlmAttempt.__table__.c
+    return and_(
+        attempt.attempt_id == attempt_id,
+        or_(
+            attempt.enriched_at.is_(None),
+            attempt.enrichment_outcome == EnrichmentOutcome.UNREACHABLE.value,
+        ),
+    )
 
 
 def enrich_attempt(
@@ -347,7 +394,10 @@ def enrich_attempt(
     ``routing_chain`` and ``generation_record`` and is never written over it,
     nor used to cross-check ``served_provider`` (#436).
 
-    Guarded by :func:`_unstamped`, so a second stamp of one row is a no-op.
+    **Guarded by what the stamp is** (#463). An ``UNREACHABLE`` is guarded by
+    :func:`_unstamped`, so it is a no-op on any stamped row. An answer,
+    ``FOUND`` or ``ABSENT``, is guarded by :func:`_answerable`, so it also
+    replaces an ``UNREACHABLE`` that an overlapping sweep committed first.
     """
     if not isinstance(outcome, EnrichmentOutcome):
         raise TypeError(f"outcome must be an EnrichmentOutcome, not {outcome!r}")
@@ -358,9 +408,10 @@ def enrich_attempt(
         routing_chain is not None or latency is not None or generation_record is not None
     ):
         raise ValueError(f"an {outcome.value} stamp carries no finding")
+    guard = _unstamped if outcome is EnrichmentOutcome.UNREACHABLE else _answerable
     return (
         update(LlmAttempt.__table__)
-        .where(_unstamped(attempt_id))
+        .where(guard(attempt_id))
         .values(
             enriched_at=func.now(),
             enrichment_outcome=outcome.value,
