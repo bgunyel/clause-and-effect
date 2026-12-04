@@ -315,15 +315,20 @@ def redact(message: object) -> str:
       ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
       ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
       the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
-      asyncpg error is cut like psycopg's. Every shape but one was captured
+      asyncpg error is cut like psycopg's. Every shape but two was captured
       from the drivers, not written from memory; the tests carry them as
-      literals with their provenance, and mark the one that is synthetic.
+      literals with their provenance, and mark the two that are synthetic.
       ``QUERY:`` is listed though no capture has it first — libpq wrote it
       after ``LINE n:``, whose cut takes it — because a label left out can
       only leak, and one listed can only withhold more; a fixture marked
       synthetic is what tells the label from its removal. ``LINE n:`` is a
       number, not ``LINE 1:``: libpq points at the line the error is on, and
       a value-built internal query refused on its second line is captured.
+      **The labels are libpq's English ones.** libpq translates them on the
+      client, through gettext; the libpq psycopg bundles, which loads here,
+      imports no gettext function and always writes English, but a system
+      libpq built with NLS, under a non-English ``LC_MESSAGES``, writes
+      ``DÉTAIL :`` and the like, and then nothing is cut (#509).
 
     What stays is the main error line, the ``[SQL: …]`` statement and
     SQLAlchemy's background link.
@@ -338,7 +343,7 @@ def redact(message: object) -> str:
     statement, the exception's type and its main line remain (#464). **Also
     accepted: a quoted value that spells one of SQLAlchemy's own lines** can
     pass for it, in three captured shapes :func:`_withhold_bound_values`
-    names, until #508.
+    names, until #508; **and so is a translated field label**, until #509.
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be

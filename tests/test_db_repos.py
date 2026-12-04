@@ -918,9 +918,10 @@ def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
 def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
     """
     Not counted, and not silent either — and by its type only (#436's review
-    round 4, C10): a driver's message may quote a bound value — since #464
-    only in its main line — a sweep write's binds the whole generation record,
-    and this line is logged every pass.
+    round 4, C10): a driver's message may quote a bound value even after
+    ``redact`` — in its main line, or where #508 and #509 say — a sweep
+    write's binds the whole generation record, and this line is logged every
+    pass.
     """
     transaction(enabled_log, monkeypatch, fail_at={2})
 
@@ -1062,9 +1063,10 @@ def test_repeated_failures_of_one_kind_are_logged_once(caplog):
 def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
     """
     #436's review round 6, C10: a sweep write binds a whole generation record,
-    and the driver's message may quote a bound value — since #464 in its main
-    line only, which ``redact`` keeps. The kind is still counted and said; the
-    message is not, and the reason it gives is that one.
+    and the driver's message may quote a bound value even after ``redact`` —
+    in its main line, which it keeps, or where #508 and #509 say. The kind is
+    still counted and said; the message is not, and the reason it gives is
+    that one.
     """
     ledger = WriteLedger()
     leak = ValueError("[parameters: {'generation_record': {'workspace_id': 'ws-1'}}]")

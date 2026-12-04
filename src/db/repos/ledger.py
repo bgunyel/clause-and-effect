@@ -90,8 +90,10 @@ class WriteLedger:
         included (#436's review round 6, C10). Every other write's message
         goes through :func:`~src.db.engine.redact`, which since #464 withholds
         the bound parameters and the server's detail fields but keeps the main
-        error line, and a value quoted there with it — so a message may still
-        quote a bound value, and that is the reason withholding gives.
+        error line, and a value quoted there with it, and lets through a value
+        that spells SQLAlchemy's own lines (#508) and a field whose label a
+        non-English libpq translated (#509) — so a message may still quote a
+        bound value, and that is the reason withholding gives.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -120,7 +122,9 @@ class WriteLedger:
         ids, generation ids, candidate sets — and a driver's message can quote
         them. #464 answered that for the reads with the writes: the engines
         hide parameters and :func:`~src.db.engine.redact` cuts the server's
-        detail fields, leaving only a value the main error line quotes.
+        detail fields, leaving a value the main error line quotes, a value
+        that spells SQLAlchemy's own lines (#508), and a field whose label a
+        non-English libpq translated (#509).
         """
         kind = type(exc).__name__
         with self._lock:

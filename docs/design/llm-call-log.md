@@ -1477,10 +1477,12 @@ in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
-statement's parameters and Postgres's detail fields; the main error line is
-kept, with any value it quotes, a value that spells SQLAlchemy's own lines can
-pass for them (*Known gaps*), and which row failed is no longer said
-([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). Settings that cannot be read give a
+statement's parameters and Postgres's detail fields
+([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
+error line is kept, and any value it quotes with it. Three things still pass,
+each under *Known gaps*: that value, a value that spells SQLAlchemy's own
+lines, and a field whose label a non-English libpq translated. Which row
+failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
@@ -2795,6 +2797,15 @@ match, and no number was spent.
   names them and a test pins each; telling them apart needs the exception
   rather than its text, which is
   [#508](https://github.com/bgunyel/clause-and-effect/issues/508).
+- **A translated field label is not cut.** `redact` matches libpq's English
+  labels. libpq translates them on the client, through gettext, so a libpq
+  built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
+  `CONTEXTE :` and the like, and nothing is withheld. The libpq psycopg
+  bundles, which is what loads here (`psycopg.pq.__impl__` is `binary`),
+  imports no gettext function, so it always writes English. The system libpq
+  does, and is reached under `PSYCOPG_IMPL=python` or `c`. A test pins the
+  gap with the labels from libpq's own French catalog; it is
+  [#509](https://github.com/bgunyel/clause-and-effect/issues/509).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.

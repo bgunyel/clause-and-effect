@@ -115,9 +115,10 @@ def _sweep_failed(exc: Exception) -> None:
     """
     A write of a sweep pass that did not land, counted and, first of its kind,
     said — by its type only, as :func:`_first_try_failed` is: a sweep write
-    binds the whole generation record, and the driver's message quotes it
-    (#436's review round 6, C10). It is said once per process, so at every
-    entry point's exit while a set-aside row is pending.
+    binds the whole generation record (#436's review round 6, C10), and the
+    message :func:`~src.db.engine.redact` leaves can still quote a bound
+    value, for the reasons that function gives. It is said once per process,
+    so at every entry point's exit while a set-aside row is pending.
     """
     LEDGER.record_failed(
         exc, what="enrichment sweep", where=engine_module.safe_target(),
@@ -139,7 +140,9 @@ def _first_try_failed(exc: Exception) -> None:
     ``workspace_id``. This line is logged on every failed pass, not once per
     kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would
     withhold the parameters and the server's ``CONTEXT:`` here too, but not a
-    value the main error line quotes, so the type alone stays.
+    value the main error line quotes, one that spells SQLAlchemy's own lines
+    (#508), or a field whose label a non-English libpq translated (#509), so
+    the type alone stays.
     """
     logger.warning(
         "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "

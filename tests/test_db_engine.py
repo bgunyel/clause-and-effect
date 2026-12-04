@@ -232,7 +232,7 @@ def testredact_leaves_an_unrelated_message_alone(db_url):
 # Bound values — #464
 #
 # The fixtures are driver output, captured and pasted, never written from
-# memory, but for one marked SYNTHETIC that says why. Captured 2026-12-04
+# memory, but for two marked SYNTHETIC that say why. Captured 2026-12-04
 # against a throwaway PostgreSQL 17.4 (Ubuntu 17.4-1.pgdg22.04+2) on localhost, through SQLAlchemy 2.1.4 with psycopg
 # 3.3.6 and asyncpg 0.32.0, `hide_parameters=False` so the `[parameters: …]`
 # line is in the text; the probe asserted `data_directory` was its own
@@ -869,6 +869,32 @@ def testredact_cuts_a_parameters_line_inside_a_forged_trailer(db_url, captured, 
     """
     db_url()
     assert engine_module.redact(captured) == expected
+
+
+def test_accepted_gap_a_translated_field_label_is_not_cut(db_url):
+    """
+    **SYNTHETIC — not captured** (#464's review round 2; the fix is #509).
+    The labels are libpq's French translations, read from the catalog this
+    machine has installed for the system libpq,
+    `/usr/share/locale/fr/LC_MESSAGES/libpq5-18.mo`: `DETAIL:  %s` is
+    `DÉTAIL : %s`, `HINT:  %s` is `ASTUCE : %s`, `CONTEXT:  %s` is
+    `CONTEXTE : %s`. The rest is PSYCOPG_RAISE. Not captured, because the
+    libpq psycopg loads here is the one it bundles, built without NLS, and no
+    French locale is installed. Pinned as it is, so the gap is a decision:
+    nothing is cut, and this goes red when #509 changes that.
+    """
+    db_url()
+    captured = (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "DÉTAIL : detail quotes MARKER-fr\n"
+        "ASTUCE : hint quotes MARKER-fr\n"
+        "CONTEXTE : PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "[SQL: SELECT raise464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+    assert engine_module.redact(captured) == captured
+    assert "MARKER-fr" in engine_module.redact(captured)
 
 
 # --------------------------------------------------------------------------
