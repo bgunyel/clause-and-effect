@@ -244,8 +244,9 @@ def testredact_leaves_an_unrelated_message_alone(db_url):
 # PL/pgSQL function running `RAISE EXCEPTION 'raised for a reason' USING
 # DETAIL = 'detail quotes ' || x, HINT = 'hint quotes ' || x`. The second
 # CONTEXT line is Postgres quoting the bound value whole: a server whose
-# `log_parameter_max_length_on_error` is non-zero does that for any refused
-# statement, which is why a field's continuation lines go with it.
+# `log_parameter_max_length_on_error` is -1 does that for any refused
+# statement (at its default of 0 the line is there with the value elided, as
+# in PSYCOPG_JSONB), which is why a field's continuation lines go with it.
 PSYCOPG_RAISE = (
     "(psycopg.errors.RaiseException) raised for a reason\n"
     "DETAIL:  detail quotes MARKER-x\n"
@@ -437,9 +438,11 @@ def testredact_withholds_bound_values_with_no_url_configured(db_url):
 
 
 # The `raise464` statement of PSYCOPG_RAISE, portal setting included, through
-# asyncpg. **asyncpg's text carries no DETAIL, HINT or CONTEXT at all**: they
-# are attributes of its exception (`exc.detail`, `exc.hint`), and `str()` is
-# the main line alone. So for this driver it is the parameters that leak, and
+# asyncpg. **SQLAlchemy's wrapping of it carries no DETAIL, HINT or CONTEXT
+# at all**: asyncpg's own `str()` has DETAIL and HINT, but SQLAlchemy 2.1.4's
+# adapter builds its message from `exc.args[0]`, the main line alone. The
+# unwrapped text is pinned separately below. So through the engine it is the
+# parameters that leak, and
 # `hide_parameters` that closes it; the field strip has nothing to do here,
 # which the expected output below pins rather than assumes.
 ASYNCPG_RAISE = (
@@ -522,22 +525,94 @@ def test_accepted_residual_a_value_quoted_in_the_main_error_line_survives(
     assert "MARKER-abc" in engine_module.redact(captured)
 
 
-def testredact_withholds_the_fields_of_a_driver_error_sqlalchemy_did_not_wrap(db_url):
+# Errors SQLAlchemy did not wrap: each driver's own `str(exc)`, as a caller
+# that catches below SQLAlchemy would log it. Captured with the driver alone,
+# no engine, on the same server with `log_parameter_max_length_on_error = -1`.
+@pytest.mark.parametrize(
+    "captured",
+    [
+        # psycopg, `SELECT raise464(%s)` with `'MARKER-x'`.
+        "raised for a reason\n"
+        "DETAIL:  detail quotes MARKER-x\n"
+        "HINT:  hint quotes MARKER-x\n"
+        "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'MARKER-x'",
+        # asyncpg, `SELECT raise464($1)` with `'MARKER-x'`. Its own `str()`
+        # carries DETAIL and HINT, though not CONTEXT (that is `exc.context`);
+        # SQLAlchemy's wrapper drops both because it takes `exc.args[0]`.
+        "raised for a reason\n"
+        "DETAIL:  detail quotes MARKER-x\n"
+        "HINT:  hint quotes MARKER-x",
+        # psycopg, `SELECT ctx464(%s)` with `'x\n[SQL: MARKER-x'`: the value
+        # spells a statement line, and no SQLAlchemy line follows it, so it
+        # is not taken for one.
+        "raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'x\n"
+        "[SQL: MARKER-x'",
+    ],
+    ids=["psycopg", "asyncpg", "psycopg-value-spells-a-statement"],
+)
+def testredact_withholds_the_fields_of_a_driver_error_sqlalchemy_did_not_wrap(
+    db_url, captured
+):
+    """With no trailer of SQLAlchemy's to stop at, everything after the main line goes."""
+    db_url()
+    assert engine_module.redact(captured) == (
+        "raised for a reason\n"
+        "[server message fields withheld (#464)]"
+    )
+
+
+def testredact_keeps_the_trailer_of_a_statement_that_binds_nothing(db_url):
     """
-    With no ``[SQL: …]`` line to stop at, everything after the main line goes:
-    psycopg's own ``str(exc)``, as a caller that catches below SQLAlchemy
-    would log it.
+    A statement with no parameters gets no parameters line, so the background
+    link alone marks the trailer as SQLAlchemy's. Captured from
+    `SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')`, `hide_parameters=True`.
     """
     db_url()
     assert engine_module.redact(
-        "unsupported Unicode escape sequence\n"
-        "DETAIL:  \\u0000 cannot be converted to text.\n"
-        'CONTEXT:  JSON data, line 1: {"note": "nul\\u0000...\n'
-        "unnamed portal parameter $1 = '...'"
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "[SQL: SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
     ) == (
-        "unsupported Unicode escape sequence\n"
-        "[server message fields withheld (#464)]"
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
     )
+
+
+def testredact_withholds_the_parameters_of_an_error_with_no_background_link(db_url):
+    """
+    A ``StatementError`` has no error code, so SQLAlchemy writes no background
+    link and the parameters line ends the text. Captured from `SELECT
+    :v` through a `TypeDecorator` whose `process_bind_param` raises
+    `ValueError("refused")`, `v='MARKER-v'`, `hide_parameters=False` — the
+    second line of defence, for a parameters line the engine setting missed.
+    """
+    db_url()
+    assert engine_module.redact(
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[parameters: [{'v': 'MARKER-v'}]]"
+    ) == (
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[parameters withheld (#464)]"
+    )
+
+
+def testredact_keeps_a_statement_error_whose_parameters_are_hidden(db_url):
+    """The same statement with `hide_parameters=True`, as the engines build."""
+    db_url()
+    captured = (
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[SQL parameters hidden due to hide_parameters=True]"
+    )
+    assert engine_module.redact(captured) == captured
 
 
 # --------------------------------------------------------------------------

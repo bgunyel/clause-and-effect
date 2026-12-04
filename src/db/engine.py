@@ -301,16 +301,23 @@ def redact(message: object) -> str:
       psycopg renders libpq's ``DETAIL:``, ``HINT:``, ``QUERY:`` and
       ``CONTEXT:`` after the main line, and the ``LINE n:`` pointer in front
       of them, and any of them can quote a value: ``CONTEXT:`` quotes the JSON
-      around a refused character, and on a server whose
-      ``log_parameter_max_length_on_error`` is non-zero it gains a
-      continuation line quoting the bound parameter *whole*. Continuation
-      lines are unlabelled, so the cut runs from the first field's label to
-      the last ``[SQL: …]`` line rather than line by line — the last, because
-      that same continuation line quotes a value raw, newlines included, and
-      can spell a ``[SQL:`` of its own. asyncpg renders none of these fields:
-      they are attributes of its exception, and its text is the main line
-      alone. Both shapes were captured from the drivers, not written from
-      memory; the tests carry them as literals with their provenance.
+      around a refused character, and it gains a continuation line naming
+      each bound parameter: with ``log_parameter_max_length_on_error`` at its
+      default of 0 the value is elided as ``'...'``, at -1 it is quoted
+      whole (both captured), and a positive setting quotes a prefix of that
+      many bytes (Postgres's documentation; not captured). Continuation lines
+      are unlabelled, so the cut runs from the first field's label to the
+      start of SQLAlchemy's trailer rather than line by line, and that start
+      is read from the end of the text, because the same continuation line
+      quotes a value raw, newlines included, and can spell a ``[SQL:`` of its
+      own (:func:`_withhold_bound_values`). **asyncpg's wrapped text has none
+      of these fields**, but not because asyncpg leaves them out: its own
+      ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
+      ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
+      the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
+      asyncpg error is cut like psycopg's. Every shape was captured from the
+      drivers, not written from memory; the tests carry them as literals
+      with their provenance.
       ``QUERY:`` is listed though no capture has it first — libpq wrote it
       after ``LINE n:``, whose cut takes it — because a label left out can
       only leak, and one listed can only withhold more.
@@ -350,12 +357,20 @@ def redact(message: object) -> str:
     return text_out
 
 
-# Where SQLAlchemy's trailer starts. The *last* one, because the text in front
-# of it is the server's and may quote a value, while nothing after it is: the
-# trailer is appended last, and a value in it is a repr, newlines escaped.
+# SQLAlchemy's trailer, which it appends after the driver's text: the
+# statement, then the parameters or the line saying they are hidden, then the
+# background link of an error that has a code. A value in the parameters line
+# is a repr, newlines escaped; the statement is ours. So once the trailer is
+# found, nothing after its start is the server's.
 _SQL_TRAILER = "\n[SQL: "
 _PARAMETERS = "\n[parameters: "
 _BACKGROUND = "\n(Background on this error at: "
+_BACKGROUND_LINE = re.compile(r"\n\(Background on this error at: [^\n]*\)\Z")
+# Without a background link, only a parameters line marks the trailer as
+# SQLAlchemy's: that is a ``StatementError``, which has no error code. Its
+# hidden-parameters line is not looked for, because a ``StatementError`` is
+# raised before the driver is reached and carries no server fields to cut.
+_PARAMETERS_LINE = re.compile(r"\n\[parameters: ")
 # The fields libpq writes after the main line at its default verbosity, as
 # psycopg passes them through: each one's continuation lines are unlabelled,
 # so a field is cut from its label to the trailer rather than line by line.
@@ -368,22 +383,34 @@ def _withhold_bound_values(text_in: str) -> str:
     """
     Cut the server's detail fields and SQLAlchemy's parameters out of an
     exception's text. :func:`redact` says why; this says how.
+
+    **Where the server's text ends is read from the end of the message**,
+    because a value the server quotes is quoted raw — a ``CONTEXT:`` line can
+    spell ``[SQL:`` of its own. The last ``[SQL: …]`` line is SQLAlchemy's only
+    when SQLAlchemy's own lines follow it, a background link closing the text
+    or a parameters line after it; otherwise the text is a driver's own, and
+    everything from its first field on is cut. What this cannot tell apart is
+    a value that spells the whole trailer, statement and parameters line both;
+    that is accepted, as a forgery no driver error has been seen to make.
     """
-    trailer = text_in.rfind(_SQL_TRAILER)
-    head, tail = (
-        (text_in[:trailer], text_in[trailer:]) if trailer >= 0 else (text_in, "")
-    )
-    field = _SERVER_FIELD.search(head)
+    background = _BACKGROUND_LINE.search(text_in)
+    end = background.start() if background else len(text_in)
+    split = text_in.rfind(_SQL_TRAILER, 0, end)
+    if split >= 0 and not background and not _PARAMETERS_LINE.search(text_in, split):
+        split = -1  # an `[SQL:` that a quoted value spelled, not SQLAlchemy's
+    if split < 0:
+        split = end
+    body, trailer = text_in[:split], text_in[split:]
+    field = _SERVER_FIELD.search(body)
     if field:
-        head = head[: field.start()] + _FIELDS_WITHHELD
-    # Parameters are looked for after the statement when there is one, so a
-    # statement can never be mistaken for them; without one, anywhere.
-    rest = tail if trailer >= 0 else head
-    start = rest.find(_PARAMETERS)
+        body = body[: field.start()] + _FIELDS_WITHHELD
+    start = trailer.find(_PARAMETERS)
     if start >= 0:
-        end = rest.rfind(_BACKGROUND)
-        rest = rest[:start] + _PARAMETERS_WITHHELD + (rest[end:] if end > start else "")
-    return head + rest if trailer >= 0 else rest
+        stop = trailer.rfind(_BACKGROUND)
+        trailer = (
+            trailer[:start] + _PARAMETERS_WITHHELD + (trailer[stop:] if stop > start else "")
+        )
+    return body + trailer
 
 
 def get_async_engine() -> AsyncEngine:

@@ -1476,9 +1476,10 @@ wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
-counted and appear in the report. Redacted means without the DSN and without
-the statement's bound values: the parameters and Postgres's detail fields are
-withheld, the main error line is kept, and which row failed is no longer said
+counted and appear in the report. Redacted means without the DSN, the
+statement's parameters and Postgres's detail fields; the main error line is
+kept, with any value it quotes (*Known gaps*), and which row failed is no longer
+said
 ([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
