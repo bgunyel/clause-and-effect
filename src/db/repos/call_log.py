@@ -134,7 +134,7 @@ def _first_try_failed(exc: Exception) -> None:
     report and failed the standalone command, with nothing lost.
 
     **The exception's type only, never its text** (#436's review round 4,
-    C10): a driver's message carries the statement's bound parameters, and a
+    C10): a driver's message carried the statement's bound parameters, and a
     sweep write's include the whole generation record and its
     ``workspace_id``. This line is logged on every failed pass, not once per
     kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would

@@ -315,12 +315,15 @@ def redact(message: object) -> str:
       ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
       ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
       the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
-      asyncpg error is cut like psycopg's. Every shape was captured from the
-      drivers, not written from memory; the tests carry them as literals
-      with their provenance.
+      asyncpg error is cut like psycopg's. Every shape but one was captured
+      from the drivers, not written from memory; the tests carry them as
+      literals with their provenance, and mark the one that is synthetic.
       ``QUERY:`` is listed though no capture has it first — libpq wrote it
       after ``LINE n:``, whose cut takes it — because a label left out can
-      only leak, and one listed can only withhold more.
+      only leak, and one listed can only withhold more; a fixture marked
+      synthetic is what tells the label from its removal. ``LINE n:`` is a
+      number, not ``LINE 1:``: libpq points at the line the error is on, and
+      a value-built internal query refused on its second line is captured.
 
     What stays is the main error line, the ``[SQL: …]`` statement and
     SQLAlchemy's background link.
@@ -332,7 +335,10 @@ def redact(message: object) -> str:
     stripping it removes what the failure report exists to say. A test pins
     that it survives, so a change that strips it is taken on purpose. **The
     accepted cost: a failure no longer shows which row it was** — the
-    statement, the exception's type and its main line remain (#464).
+    statement, the exception's type and its main line remain (#464). **Also
+    accepted: a quoted value that spells one of SQLAlchemy's own lines** can
+    pass for it, in three captured shapes :func:`_withhold_bound_values`
+    names, until #508.
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
@@ -389,9 +395,28 @@ def _withhold_bound_values(text_in: str) -> str:
     spell ``[SQL:`` of its own. The last ``[SQL: …]`` line is SQLAlchemy's only
     when SQLAlchemy's own lines follow it, a background link closing the text
     or a parameters line after it; otherwise the text is a driver's own, and
-    everything from its first field on is cut. What this cannot tell apart is
-    a value that spells the whole trailer, statement and parameters line both;
-    that is accepted, as a forgery no driver error has been seen to make.
+    everything from its first field on is cut. A background link counts only
+    as the text's last line, so one a value spells mid-text is not taken for
+    SQLAlchemy's.
+
+    **Three forgeries pass, each accepted and each captured** (#464's review
+    round 1; the fix is #508). Reading text cannot tell a quoted value from
+    the lines SQLAlchemy writes, and what the forged line carries survives:
+
+    - a wrapped error with **no statement** — one raised at connect, COMMIT or
+      rollback — whose field spells ``[SQL:``: the real link closes the text,
+      so that line is taken for the statement, and it and the rest of its
+      field are kept. A deferred constraint refused at COMMIT quotes its key
+      in ``DETAIL:`` this way; the schema has none today;
+    - a driver's own text, unwrapped, whose **last field ends in a value that
+      spells the background link**: the forged link is kept. asyncpg writes
+      no ``CONTEXT:``, so a ``HINT:`` that quotes a value ends its text;
+    - a driver's own text, unwrapped, whose value spells **a statement line
+      and then a parameters line**: what lies between them is kept.
+
+    What would tell them apart is the exception rather than its text —
+    whether it is SQLAlchemy's, and whether it has a statement — and that is
+    #508's. The test ``test_accepted_forgery_…`` pins each.
     """
     background = _BACKGROUND_LINE.search(text_in)
     end = background.start() if background else len(text_in)

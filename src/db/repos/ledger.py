@@ -85,14 +85,13 @@ class WriteLedger:
         :func:`~src.db.engine.safe_target` and never the URL.
 
         ``withhold_message`` says the type and not the message, for a caller
-        whose statement binds what must not reach a log: a driver's message
-        quotes the bound parameters, and Postgres's ``CONTEXT:`` the JSON
-        around a refused character. The enrichment sweep's writes bind a whole
-        generation record, ``workspace_id`` included (#436's review round 6,
-        C10). Every other write's message goes through
-        :func:`~src.db.engine.redact`, which since #464 withholds the bound
-        parameters and the server's detail fields but keeps the main error
-        line, and a value quoted there with it.
+        whose statement binds what must not reach a log. The enrichment
+        sweep's writes bind a whole generation record, ``workspace_id``
+        included (#436's review round 6, C10). Every other write's message
+        goes through :func:`~src.db.engine.redact`, which since #464 withholds
+        the bound parameters and the server's detail fields but keeps the main
+        error line, and a value quoted there with it — so a message may still
+        quote a bound value, and that is the reason withholding gives.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -238,7 +237,7 @@ def _say_failed(
 
     if first_of_kind:
         message = (
-            "message withheld: it carries the statement's bound parameters"
+            "message withheld: it may quote a bound value"
             if withhold_message else redact(exc)
         )
         logger.warning(

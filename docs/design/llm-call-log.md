@@ -1478,8 +1478,8 @@ produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
 statement's parameters and Postgres's detail fields; the main error line is
-kept, with any value it quotes (*Known gaps*), and which row failed is no longer
-said
+kept, with any value it quotes, a value that spells SQLAlchemy's own lines can
+pass for them (*Known gaps*), and which row failed is no longer said
 ([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
@@ -2777,13 +2777,24 @@ match, and no number was spent.
   and unmeasured.
 - **A value the main error line quotes reaches the log.** `redact` withholds
   a statement's bound parameters and Postgres's `DETAIL:`, `HINT:`, `QUERY:`
-  and `CONTEXT:` fields, and both engines hide parameters (#464), but it keeps
+  and `CONTEXT:` fields and `LINE n:` pointer, and both engines hide
+  parameters (#464), but it keeps
   the exception's main line, because that line is the error. Postgres's
   `invalid input syntax for type integer: "abc"` quotes the value it refused
   there, and so does asyncpg's client-side `invalid input for query argument
   $1: 'abc'`. A test pins that it survives, so this is a recorded trade and
   not a silent gap. The enrichment sweep logs its write failures by type
   only, so its `workspace_id` is not exposed to it.
+- **A value that spells SQLAlchemy's own lines can pass for them.** `redact`
+  finds where the server's text ends by reading the text, and Postgres quotes
+  a value raw, newlines included. Three shapes were captured in which a
+  value's forged `[SQL:` line or background link is kept, and what it
+  carries with it: a wrapped error with no statement (one at connect, COMMIT
+  or rollback, such as a deferred constraint, of which the schema has none),
+  and two driver errors SQLAlchemy did not wrap. `_withhold_bound_values`
+  names them and a test pins each; telling them apart needs the exception
+  rather than its text, which is
+  [#508](https://github.com/bgunyel/clause-and-effect/issues/508).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
