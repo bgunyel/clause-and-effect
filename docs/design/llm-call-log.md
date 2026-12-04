@@ -2800,11 +2800,12 @@ match, and no number was spent.
 - **A translated field label is not cut.** `redact` matches libpq's English
   labels. libpq translates them on the client, through gettext, so a libpq
   built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
-  `CONTEXTE :` and the like, and nothing is withheld. The libpq psycopg
-  bundles, which is what loads here (`psycopg.pq.__impl__` is `binary`),
-  imports no gettext function, so it always writes English. The system libpq
-  does, and is reached under `PSYCOPG_IMPL=python` or `c`. A test pins the
-  gap with the labels from libpq's own French catalog; it is
+  `CONTEXTE :` and the like, and none of the server's fields is withheld.
+  The libpq psycopg bundles, which is what loads here
+  (`psycopg.pq.__impl__` is `binary`), imports no gettext function, so it
+  always writes English. The system libpq does, and is reached under
+  `PSYCOPG_IMPL=python` or `c`. A test pins the gap with the labels from
+  libpq's own French catalog; it is
   [#509](https://github.com/bgunyel/clause-and-effect/issues/509).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what

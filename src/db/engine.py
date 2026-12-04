@@ -291,8 +291,9 @@ def redact(message: object) -> str:
     log line must not carry: the generation record's ``workspace_id``, which
     identifies the OpenRouter account, and a provider's ``error_message``,
     whose 400 body has been seen to carry a ``user_id``. A log line is one
-    paste from a public document. Two things in an exception's text quote
-    them, and both are cut:
+    paste from a public document. Two of the things in an exception's text
+    that quote them are cut here; what else does, and is kept, is the
+    accepted residual below:
 
     - SQLAlchemy's ``[parameters: …]`` line. Both engines are built with
       ``hide_parameters=True``, so it should never arrive; it is cut here as
@@ -328,7 +329,7 @@ def redact(message: object) -> str:
       client, through gettext; the libpq psycopg bundles, which loads here,
       imports no gettext function and always writes English, but a system
       libpq built with NLS, under a non-English ``LC_MESSAGES``, writes
-      ``DÉTAIL :`` and the like, and then nothing is cut (#509).
+      ``DÉTAIL :`` and the like, and then no field is cut (#509).
 
     What stays is the main error line, the ``[SQL: …]`` statement and
     SQLAlchemy's background link.
@@ -371,8 +372,10 @@ def redact(message: object) -> str:
 # SQLAlchemy's trailer, which it appends after the driver's text: the
 # statement, then the parameters or the line saying they are hidden, then the
 # background link of an error that has a code. A value in the parameters line
-# is a repr, newlines escaped; the statement is ours. So once the trailer is
-# found, nothing after its start is the server's.
+# is a repr, newlines escaped; the statement is ours. So once SQLAlchemy's
+# trailer is found, nothing after its start is the server's; where a value
+# spelled what was found instead, it is (the three forgeries
+# `_withhold_bound_values` names, #508).
 _SQL_TRAILER = "\n[SQL: "
 _PARAMETERS = "\n[parameters: "
 _BACKGROUND = "\n(Background on this error at: "
@@ -467,7 +470,7 @@ def get_async_engine() -> AsyncEngine:
                 pool_pre_ping=True,
                 pool_recycle=POOL_RECYCLE_SECONDS,
                 pool_timeout=POOL_TIMEOUT_SECONDS,
-                # #464: no bound value in an error's text. See redact().
+                # #464: no [parameters: …] line in an error's text. See redact().
                 hide_parameters=True,
                 connect_args={
                     # asyncpg spells the connect timeout `timeout`. It is
@@ -495,7 +498,7 @@ def get_sync_engine() -> Engine:
                 pool_pre_ping=True,
                 pool_recycle=POOL_RECYCLE_SECONDS,
                 pool_timeout=POOL_TIMEOUT_SECONDS,
-                # #464: no bound value in an error's text. See redact().
+                # #464: no [parameters: …] line in an error's text. See redact().
                 hide_parameters=True,
                 connect_args={
                     # A libpq keyword, handled client-side. The GUCs that would

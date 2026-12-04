@@ -233,10 +233,12 @@ def testredact_leaves_an_unrelated_message_alone(db_url):
 #
 # The fixtures are driver output, captured and pasted, never written from
 # memory, but for two marked SYNTHETIC that say why. Captured 2026-12-04
-# against a throwaway PostgreSQL 17.4 (Ubuntu 17.4-1.pgdg22.04+2) on localhost, through SQLAlchemy 2.1.4 with psycopg
-# 3.3.6 and asyncpg 0.32.0, `hide_parameters=False` so the `[parameters: …]`
-# line is in the text; the probe asserted `data_directory` was its own
-# before it wrote. The statements that produced them are named beside each.
+# against a throwaway PostgreSQL 17.4 (Ubuntu 17.4-1.pgdg22.04+2) on
+# localhost, through SQLAlchemy 2.1.4 with psycopg 3.3.6 and asyncpg 0.32.0,
+# `hide_parameters=False` so the `[parameters: …]` line is in the text unless
+# a fixture says otherwise beside it, or was taken from a driver with no
+# engine; the probe asserted `data_directory` was its own before it wrote.
+# The statements that produced them are named beside each.
 # --------------------------------------------------------------------------
 
 # `SELECT raise464(:x)` with `x='MARKER-x'`, after
@@ -878,10 +880,14 @@ def test_accepted_gap_a_translated_field_label_is_not_cut(db_url):
     machine has installed for the system libpq,
     `/usr/share/locale/fr/LC_MESSAGES/libpq5-18.mo`: `DETAIL:  %s` is
     `DÉTAIL : %s`, `HINT:  %s` is `ASTUCE : %s`, `CONTEXT:  %s` is
-    `CONTEXTE : %s`. The rest is PSYCOPG_RAISE. Not captured, because the
-    libpq psycopg loads here is the one it bundles, built without NLS, and no
-    French locale is installed. Pinned as it is, so the gap is a decision:
-    nothing is cut, and this goes red when #509 changes that.
+    `CONTEXTE : %s`. The rest is PSYCOPG_RAISE with `x='MARKER-fr'`, and
+    with the hidden-parameters line the engines write in place of its
+    `[parameters: …]` line. The portal line stays English: Postgres writes it
+    and the server's `lc_messages` translates it, not libpq. Not captured,
+    because the libpq psycopg loads here is the one it bundles, built without
+    NLS, and no French locale is installed. Pinned as it is, so the gap is a
+    decision: no field is cut, the portal line's whole value included, and
+    this goes red when #509 changes that.
     """
     db_url()
     captured = (
@@ -889,12 +895,13 @@ def test_accepted_gap_a_translated_field_label_is_not_cut(db_url):
         "DÉTAIL : detail quotes MARKER-fr\n"
         "ASTUCE : hint quotes MARKER-fr\n"
         "CONTEXTE : PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'MARKER-fr'\n"
         "[SQL: SELECT raise464(%(x)s)]\n"
         "[SQL parameters hidden due to hide_parameters=True]\n"
         "(Background on this error at: https://sqlalche.me/e/21/f405)"
     )
     assert engine_module.redact(captured) == captured
-    assert "MARKER-fr" in engine_module.redact(captured)
+    assert "$1 = 'MARKER-fr'" in engine_module.redact(captured)
 
 
 # --------------------------------------------------------------------------
