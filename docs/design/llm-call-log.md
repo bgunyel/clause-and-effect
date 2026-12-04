@@ -1363,7 +1363,8 @@ three round trips delivering it — 141 ms against 48 ms. The one place a
 transaction earns its extra round trips is the enrichment sweep, which writes
 many rows and wants all or none of them: a sweep that half-lands leaves rows
 stamped `enriched_at` whose findings were rolled back, and trap 4 makes that
-permanent, since a stamped row is never swept again.
+permanent, since a stamped row is never swept again. The one exception is an
+`UNREACHABLE` that an overlapping sweep's answer replaces (#463).
 
 **There is no method that writes a call together with its attempts**, though the
 latency argument would favour one. It is not possible under this design and is
@@ -1978,9 +1979,11 @@ A pass either **stamps** or **defers**, and they are different statements
 (#23). `enrich_attempt` stamps: `enriched_at` and `enrichment_outcome`
 together, always. `defer_enrichment` is the second builder, not a relaxed
 first one, because the first's stamp is trap 4's guarantee. Both increment
-`enrich_attempts` in the database, set `last_enrich_attempt_at`, and match
-only a row no pass has stamped, so the second of two concurrent stamps is a
-no-op. What each answer becomes:
+`enrich_attempts` in the database and set `last_enrich_attempt_at`. A deferral
+and an `UNREACHABLE` match only a row no pass has stamped. An answer, `FOUND` or
+`ABSENT`, also matches a row stamped `UNREACHABLE` (#463, §*The enrichment
+sweep*). So of two concurrent stamps the second is a no-op, unless it is an
+answer landing on an `UNREACHABLE`. What each answer becomes:
 
 | answer | inside the bound | past it | the pass |
 |---|---|---|---|
@@ -2068,7 +2071,8 @@ no-op. What each answer becomes:
 
 **One transaction per pass, all or nothing** — the one place the repositories
 leave `AUTOCOMMIT`. A pass that half-landed would leave rows stamped whose
-siblings' findings were lost, and trap 4 makes a stamp permanent. **A failed
+siblings' findings were lost, and trap 4 makes a stamp permanent (except an
+`UNREACHABLE`, which an overlapping sweep's answer may replace: #463). **A failed
 pass is tried once more, each write in a savepoint** (review round 2, F4): a
 write refused there is rolled back to its savepoint and **set aside** — its
 row is written a deferral instead, the look and no stamp — and the rest of the
@@ -2131,18 +2135,25 @@ the answer, and two answers never replace each other. **The trade:** a row is
 no longer stamped exactly once. An `UNREACHABLE` row can be re-stamped, and its
 `enriched_at` moves to the answer's commit. This happens only while sweeps
 overlap, because a stamped row leaves the working set. The lost-record case
-was found by reading and never measured.
+was found by reading and never measured. One way the record can still be lost
+is left open. If the database refuses the answer's write, `enrich_attempts`
+sets it aside as a deferral, and a deferral matches nothing once an
+overlapping `UNREACHABLE` has committed.
 
 **Duplicate fetches are accepted, not closed** (Bertan's decision on #463). What
-they cost is a second fetch, and a look counted twice in `enrich_attempts`; both
-looks did happen. Nobody has measured it. A measurement would have to overlap
+they cost is a second fetch. Nobody has measured it. A look is counted only when
+its write matches the row. A deferral of a row still pending counts, so overlap
+counts it twice. An `UNREACHABLE` after an answer, a second answer, or a
+deferral after any stamp matches nothing and adds no look. So `enrich_attempts`
+can fall short of the fetches made. A measurement would have to overlap
 two processes, since one panel run cannot show it. Claiming rows at selection
 is not built. `FOR UPDATE SKIP LOCKED` would hold a transaction open across up
 to a hundred HTTP fetches, so it was rejected. Writing the look before the
-fetch costs a second transaction per pass, which departs from #23's one, and it
-would not hold either. The claim would be written to `last_enrich_attempt_at`,
-the column the floor reads, so after 60 s the rows a pass had not yet fetched
-would be visible to another sweep again.
+fetch costs a second transaction per pass, which departs from #23's one. Written
+to `last_enrich_attempt_at`, the column the floor reads, the claim would also
+lapse after 60 s, and the rows a longer pass had not yet fetched would be
+visible to another sweep again. That follows from reading the code. How long a
+pass runs is unmeasured (#468).
 **Both sides of the floor are the database's clock**: the stamps are `now()` in the
 SQL, never a bound Python `datetime`, because a sweep host two minutes behind
 the database would otherwise re-fetch on every pass (#436, from #437's
@@ -2745,10 +2756,12 @@ match, and no number was spent.
   is #467's.
 - **Concurrent sweeps fetch the same rows.** The floor bounds sequential
   re-fetching only (§*The enrichment sweep*). Overlap needs two processes; one
-  panel run is one process and cannot show it. Since #463 the stamps cannot lose
-  an answer: `FOUND` or `ABSENT` replaces an overlapping sweep's `UNREACHABLE`.
-  The cost, duplicate fetches at exit and a look counted twice, is accepted and
-  unmeasured.
+  panel run is one process and cannot show it. Since #463, `FOUND` or `ABSENT`
+  replaces an overlapping sweep's `UNREACHABLE`, so the race loses no answer.
+  The exception is an answer whose write the database refuses: it is set aside
+  as a deferral, and that deferral matches nothing. The cost is duplicate
+  fetches at exit, with a pending row's deferral counted twice. It is accepted
+  and unmeasured.
 - **A write failure's warning carries its bound parameters.** The ledger's
   first-of-kind line prints the driver's exception, and for a sweep write that
   holds the whole generation record, `workspace_id` included, which `redact`

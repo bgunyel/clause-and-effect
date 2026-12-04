@@ -332,12 +332,21 @@ def _answerable(attempt_id: uuid.UUID):
     overlap, because a stamped row leaves the working set, so no later sweep
     fetches it again.
 
+    **One way the record can still be lost:** the database refuses the answer's
+    write. ``enrich_attempts`` then sets the write aside as a deferral, which
+    :func:`_unstamped` guards. If an overlapping ``UNREACHABLE`` committed
+    first, the deferral matches nothing. That needs a refused write (a record
+    holding ``\\u0000`` is the one known shape) and an overlap at once. It is
+    left open.
+
     **Duplicate fetches are not closed here, and are accepted** (Bertan's
     decision on #463). Claiming rows before fetching would take a second
-    transaction per pass, against #23's one. It would also hold for only 60 s:
-    the claim would be written to the column the floor reads, so the rows of a
-    pass that runs longer would become visible to other sweeps again. How many
-    duplicates there are is unmeasured. Overlap needs two separate processes,
+    transaction per pass, against #23's one. And if it were written to
+    ``last_enrich_attempt_at``, the column the floor reads, the floor would
+    show the rows of any pass that runs longer than 60 s to other sweeps
+    again. That follows from reading the code. How long a pass runs is
+    unmeasured (``FETCH_TIMEOUT``, #468), and so is how many duplicates
+    there are. Overlap needs two separate processes,
     since one panel run is one process with one exit sweep.
     """
     attempt = LlmAttempt.__table__.c

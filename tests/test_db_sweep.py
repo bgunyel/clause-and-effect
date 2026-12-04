@@ -18,8 +18,10 @@ import uuid
 
 import httpx
 import pytest
+from sqlalchemy.sql import elements, operators
 
 from src.db import sweep
+from src.db.repos import statements
 from src.db.models import EnrichmentOutcome
 from src.db.repos.ledger import LEDGER
 from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
@@ -30,6 +32,7 @@ YOUNG_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000002")
 OLD_404 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000003")
 ROW_4 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000004")
 ROW_5 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000005")
+OLD_OVERLAPPED = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000006")
 
 CHAIN = [
     {"provider_name": "Parasail", "status": 429, "latency": 120},
@@ -1215,8 +1218,6 @@ def where_holds(clause, row: dict) -> bool:
     else raises, so a guard rewritten into another shape fails loudly and
     never passes by being misread.
     """
-    from sqlalchemy.sql import elements, operators
-
     if isinstance(clause, elements.Grouping):
         return where_holds(clause.element, row)
     if isinstance(clause, elements.BooleanClauseList):
@@ -1243,6 +1244,13 @@ class SharedStore:
     A write is applied only where the real statement's WHERE holds of the row
     (:func:`where_holds`). The SET is read off the write, because the guard
     is what decides here.
+
+    **Unlike** :class:`Store` **and** :class:`ClockedStore`, **it evaluates the
+    real statement rather than restating it.** Those fakes apply one guard,
+    and a restatement of it is enough. Here, which write lands depends on
+    which guard the statement chose for its outcome, and that choice is the
+    fix. A fake restating it would pass with the fix removed, so the triage's
+    mutation would leave this test green.
     """
 
     def __init__(self, rows):
@@ -1272,8 +1280,6 @@ class SharedStore:
         return View(), held
 
     def commit(self, writes):
-        from src.db.repos import statements
-
         self.clock += 1
         for write in writes:
             row = self.rows[write.attempt_id]
@@ -1303,7 +1309,7 @@ def overlapping_sweeps(store, *endpoints):
 # A past-bound row that one sweep sees fail once, while the endpoint answers
 # that sweep's next fetch, and a young row behind it that both see inside the
 # lag. The record served for gen-old is RECORD with its id: the literal below.
-OVERLAP = [(OLD_FOUND, "gen-old", True), (YOUNG_404, "gen-young", False)]
+OVERLAP = [(OLD_OVERLAPPED, "gen-old", True), (YOUNG_404, "gen-young", False)]
 OLD_RECORD = {"data": {**RECORD["data"], "id": "gen-old"}}
 
 
@@ -1336,7 +1342,7 @@ def test_overlapping_sweeps_never_leave_unreachable_over_an_answer(
     answered = Endpoint({"gen-old": answer, "gen-young": NOT_FOUND})
 
     a_writes, b_writes = overlapping_sweeps(store, blip, answered)
-    assert a_writes[0] == EnrichmentWrite(OLD_FOUND, EnrichmentOutcome.UNREACHABLE)
+    assert a_writes[0] == EnrichmentWrite(OLD_OVERLAPPED, EnrichmentOutcome.UNREACHABLE)
     for writes in ([a_writes, b_writes] if unreachable_commits == "first"
                    else [b_writes, a_writes]):
         store.commit(writes)
@@ -1344,7 +1350,7 @@ def test_overlapping_sweeps_never_leave_unreachable_over_an_answer(
     outcome, record = expected
     looks = 2 if unreachable_commits == "first" else 1
     assert store.state() == {
-        OLD_FOUND: (outcome, looks, record),
+        OLD_OVERLAPPED: (outcome, looks, record),
         YOUNG_404: (None, 2, None),
     }
 
@@ -1365,7 +1371,7 @@ def test_of_two_overlapping_answers_the_first_committed_stands(first):
     for writes in (held if first == "found" else held[::-1]):
         store.commit(writes)
 
-    assert store.state()[OLD_FOUND] == (
+    assert store.state()[OLD_OVERLAPPED] == (
         ("FOUND", 1, OLD_RECORD) if first == "found" else ("ABSENT", 1, None)
     )
 

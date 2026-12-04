@@ -23,8 +23,13 @@ after all of its fetches, so the 60 s floor stops a sweep that starts after
 another pass has committed, and not one that selects while that pass is still
 fetching. That needs two separate processes: two entry points exiting
 together, or the standalone command beside an exit. A panel run is one
-process and has one exit sweep. What overlap costs is a duplicate fetch and a
-look counted twice. Bertan accepted that, and it is unmeasured. What it could
+process and has one exit sweep. What overlap costs is a duplicate fetch.
+Bertan accepted that, and it is unmeasured. A look is counted in
+``enrich_attempts`` only when its write matches the row. A deferral of a row
+still pending counts, so overlap counts it twice. A write that matches nothing
+adds no look, so ``enrich_attempts`` can fall short of the fetches made. That
+happens to an ``UNREACHABLE`` after an answer, to a second answer, and to a
+deferral after any stamp. What it could
 lose is guarded by the statements. A deferral or an ``UNREACHABLE`` never
 replaces another sweep's stamp. An answer, ``FOUND`` or ``ABSENT``, replaces an
 ``UNREACHABLE``. So a transient failure one sweep stamped past the bound

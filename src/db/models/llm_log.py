@@ -552,7 +552,9 @@ class LlmAttempt(Base):
     # generations forever. *Not yet swept* and *swept, nothing there* must stay
     # distinguishable, which is why this is a timestamp and not a boolean
     # derived from `routing_chain IS NULL`. The terminal marker, and what the
-    # partial index is built on.
+    # partial index is built on. Terminal except in one case: an overlapping
+    # sweep's answer may re-stamp an `UNREACHABLE` row, which moves this time
+    # (#463, `statements._answerable`).
     enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # `EnrichmentOutcome.value` — never `sqlalchemy.Enum` (decision 12). Null
     # exactly when `enriched_at` is null, kept by the statements (see the enum).
