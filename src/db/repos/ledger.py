@@ -85,11 +85,15 @@ class WriteLedger:
         :func:`~src.db.engine.safe_target` and never the URL.
 
         ``withhold_message`` says the type and not the message, for a caller
-        whose statement binds what must not reach a log: a driver's message
-        quotes the bound parameters, and Postgres's ``CONTEXT:`` the JSON
-        around a refused character. The enrichment sweep's writes bind a whole
-        generation record, ``workspace_id`` included (#436's review round 6,
-        C10). Every other write's message is #464's.
+        whose statement binds what must not reach a log. The enrichment
+        sweep's writes bind a whole generation record, ``workspace_id``
+        included (#436's review round 6, C10). Every other write's message
+        goes through :func:`~src.db.engine.redact`, which since #464 withholds
+        the bound parameters and the server's detail fields but keeps the main
+        error line, and a value quoted there with it, and lets through a value
+        that spells SQLAlchemy's own lines (#508) and a field whose label a
+        non-English libpq translated (#509) — so a message may still quote a
+        bound value, and that is the reason withholding gives.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -116,9 +120,11 @@ class WriteLedger:
         sweep withholds because its writes bind a generation record, and with
         it ``workspace_id``; no read binds one. A read does bind values — run
         ids, generation ids, candidate sets — and a driver's message can quote
-        them. Whether any of those may reach a log is the question #464 asks of
-        every write but the sweep's, and its likely fix, ``hide_parameters`` on
-        the engine, would answer it for the reads as well.
+        them. #464 answered that for the reads with the writes: the engines
+        hide parameters and :func:`~src.db.engine.redact` cuts the server's
+        detail fields, leaving a value the main error line quotes, a value
+        that spells SQLAlchemy's own lines (#508), and a field whose label a
+        non-English libpq translated (#509).
         """
         kind = type(exc).__name__
         with self._lock:
@@ -235,7 +241,7 @@ def _say_failed(
 
     if first_of_kind:
         message = (
-            "message withheld: it carries the statement's bound parameters"
+            "message withheld: it may quote a bound value"
             if withhold_message else redact(exc)
         )
         logger.warning(

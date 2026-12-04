@@ -100,11 +100,14 @@ the strict standard, in exchange for a share of 6.5 seconds.
 Trap 6: **``DB_URL`` is a secret and contains a password.** It is never logged.
 Every message here names :func:`safe_target` — host, port and database — and
 every exception is passed through :func:`redact` before it reaches a log line,
-because connection errors are fond of quoting the DSN they failed on.
+because connection errors are fond of quoting the DSN they failed on. The
+same function keeps a statement's bound values out of the line (#464), with
+both engines built with ``hide_parameters=True`` as its first half.
 """
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import threading
 import time
@@ -274,7 +277,8 @@ def safe_target() -> str:
 
 def redact(message: object) -> str:
     """
-    Strip the password, and the URL carrying it, out of ``message``.
+    Strip the password, the URL carrying it, and the statement's bound values
+    out of ``message``.
 
     Trap 6. Driver-level connection errors quote the DSN they failed on, and a
     ``SecretStr`` protects the value in *our* code without protecting it in a
@@ -283,12 +287,71 @@ def redact(message: object) -> str:
     the same driver — a second implementation there would be a second thing to
     get right, and this one is the tested one.
 
+    **Bound values are withheld too** (#464). A call-log write binds what a
+    log line must not carry: the generation record's ``workspace_id``, which
+    identifies the OpenRouter account, and a provider's ``error_message``,
+    whose 400 body has been seen to carry a ``user_id``. A log line is one
+    paste from a public document. Two of the things in an exception's text
+    that quote them are cut here; what else does, and is kept, is the
+    accepted residual below:
+
+    - SQLAlchemy's ``[parameters: …]`` line. Both engines are built with
+      ``hide_parameters=True``, so it should never arrive; it is cut here as
+      well, as a second line of defence, and replaced by a line that says so.
+    - **The server's own fields, which ``hide_parameters`` does not touch.**
+      psycopg renders libpq's ``DETAIL:``, ``HINT:``, ``QUERY:`` and
+      ``CONTEXT:`` after the main line, and the ``LINE n:`` pointer in front
+      of them, and any of them can quote a value: ``CONTEXT:`` quotes the JSON
+      around a refused character, and it gains a continuation line naming
+      each bound parameter: with ``log_parameter_max_length_on_error`` at its
+      default of 0 the value is elided as ``'...'``, at -1 it is quoted
+      whole (both captured), and a positive setting quotes a prefix of that
+      many bytes (Postgres's documentation; not captured). Continuation lines
+      are unlabelled, so the cut runs from the first field's label to the
+      start of SQLAlchemy's trailer rather than line by line, and that start
+      is read from the end of the text, because the same continuation line
+      quotes a value raw, newlines included, and can spell a ``[SQL:`` of its
+      own (:func:`_withhold_bound_values`). **asyncpg's wrapped text has none
+      of these fields**, but not because asyncpg leaves them out: its own
+      ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
+      ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
+      the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
+      asyncpg error is cut like psycopg's. Every shape but two was captured
+      from the drivers, not written from memory; the tests carry them as
+      literals with their provenance, and mark the two that are synthetic.
+      ``QUERY:`` is listed though no capture has it first — libpq wrote it
+      after ``LINE n:``, whose cut takes it — because a label left out can
+      only leak, and one listed can only withhold more; a fixture marked
+      synthetic is what tells the label from its removal. ``LINE n:`` is a
+      number, not ``LINE 1:``: libpq points at the line the error is on, and
+      a value-built internal query refused on its second line is captured.
+      **The labels are libpq's English ones.** libpq translates them on the
+      client, through gettext; the libpq psycopg bundles, which loads here,
+      imports no gettext function and always writes English, but a system
+      libpq built with NLS, under a non-English ``LC_MESSAGES``, writes
+      ``DÉTAIL :`` and the like, and then no field is cut (#509).
+
+    What stays is the main error line, the ``[SQL: …]`` statement and
+    SQLAlchemy's background link.
+
+    **The accepted residual: a value quoted in the main line survives.**
+    Postgres's ``invalid input syntax for type integer: "abc"`` quotes the
+    value it refused, and asyncpg's client-side ``invalid input for query
+    argument $1: 'abc'`` does the same; the main line is the error, and
+    stripping it removes what the failure report exists to say. A test pins
+    that it survives, so a change that strips it is taken on purpose. **The
+    accepted cost: a failure no longer shows which row it was** — the
+    statement, the exception's type and its main line remain (#464). **Also
+    accepted: a quoted value that spells one of SQLAlchemy's own lines** can
+    pass for it, in three captured shapes :func:`_withhold_bound_values`
+    names, until #508; **and so is a translated field label**, until #509.
+
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
     let through on the hope that it does not. Never raises, for
     :func:`safe_target`'s reason — it runs inside exception handlers.
     """
-    text_out = str(message)
+    text_out = _withhold_bound_values(str(message))
     try:
         raw = raw_url()
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
@@ -304,6 +367,83 @@ def redact(message: object) -> str:
     if password:
         text_out = text_out.replace(password, "***")
     return text_out
+
+
+# SQLAlchemy's trailer, which it appends after the driver's text: the
+# statement, then the parameters or the line saying they are hidden, then the
+# background link of an error that has a code. A value in the parameters line
+# is a repr, newlines escaped; the statement is ours. So once SQLAlchemy's
+# trailer is found, nothing after its start is the server's; where a value
+# spelled what was found instead, it is (the three forgeries
+# `_withhold_bound_values` names, #508).
+_SQL_TRAILER = "\n[SQL: "
+_PARAMETERS = "\n[parameters: "
+_BACKGROUND = "\n(Background on this error at: "
+_BACKGROUND_LINE = re.compile(r"\n\(Background on this error at: [^\n]*\)\Z")
+# Without a background link, only a parameters line marks the trailer as
+# SQLAlchemy's: that is a ``StatementError``, which has no error code. Its
+# hidden-parameters line is not looked for, because a ``StatementError`` is
+# raised before the driver is reached and carries no server fields to cut.
+_PARAMETERS_LINE = re.compile(r"\n\[parameters: ")
+# The fields libpq writes after the main line at its default verbosity, as
+# psycopg passes them through: each one's continuation lines are unlabelled,
+# so a field is cut from its label to the trailer rather than line by line.
+_SERVER_FIELD = re.compile(r"\n(?:DETAIL|HINT|QUERY|CONTEXT|LINE \d+):")
+_FIELDS_WITHHELD = "\n[server message fields withheld (#464)]"
+_PARAMETERS_WITHHELD = "\n[parameters withheld (#464)]"
+
+
+def _withhold_bound_values(text_in: str) -> str:
+    """
+    Cut the server's detail fields and SQLAlchemy's parameters out of an
+    exception's text. :func:`redact` says why; this says how.
+
+    **Where the server's text ends is read from the end of the message**,
+    because a value the server quotes is quoted raw — a ``CONTEXT:`` line can
+    spell ``[SQL:`` of its own. The last ``[SQL: …]`` line is SQLAlchemy's only
+    when SQLAlchemy's own lines follow it, a background link closing the text
+    or a parameters line after it; otherwise the text is a driver's own, and
+    everything from its first field on is cut. A background link counts only
+    as the text's last line, so one a value spells mid-text is not taken for
+    SQLAlchemy's.
+
+    **Three forgeries pass, each accepted and each captured** (#464's review
+    round 1; the fix is #508). Reading text cannot tell a quoted value from
+    the lines SQLAlchemy writes, and what the forged line carries survives:
+
+    - a wrapped error with **no statement** — one raised at connect, COMMIT or
+      rollback — whose field spells ``[SQL:``: the real link closes the text,
+      so that line is taken for the statement, and it and the rest of its
+      field are kept. A deferred constraint refused at COMMIT quotes its key
+      in ``DETAIL:`` this way; the schema has none today;
+    - a driver's own text, unwrapped, whose **last field ends in a value that
+      spells the background link**: the forged link is kept. asyncpg writes
+      no ``CONTEXT:``, so a ``HINT:`` that quotes a value ends its text;
+    - a driver's own text, unwrapped, whose value spells **a statement line
+      and then a parameters line**: what lies between them is kept.
+
+    What would tell them apart is the exception rather than its text —
+    whether it is SQLAlchemy's, and whether it has a statement — and that is
+    #508's. The test ``test_accepted_forgery_…`` pins each.
+    """
+    background = _BACKGROUND_LINE.search(text_in)
+    end = background.start() if background else len(text_in)
+    split = text_in.rfind(_SQL_TRAILER, 0, end)
+    if split >= 0 and not background and not _PARAMETERS_LINE.search(text_in, split):
+        split = -1  # an `[SQL:` that a quoted value spelled, not SQLAlchemy's
+    if split < 0:
+        split = end
+    body, trailer = text_in[:split], text_in[split:]
+    field = _SERVER_FIELD.search(body)
+    if field:
+        body = body[: field.start()] + _FIELDS_WITHHELD
+    start = trailer.find(_PARAMETERS)
+    if start >= 0:
+        stop = trailer.rfind(_BACKGROUND)
+        trailer = (
+            trailer[:start] + _PARAMETERS_WITHHELD + (trailer[stop:] if stop > start else "")
+        )
+    return body + trailer
 
 
 def get_async_engine() -> AsyncEngine:
@@ -330,6 +470,8 @@ def get_async_engine() -> AsyncEngine:
                 pool_pre_ping=True,
                 pool_recycle=POOL_RECYCLE_SECONDS,
                 pool_timeout=POOL_TIMEOUT_SECONDS,
+                # #464: no [parameters: …] line in an error's text. See redact().
+                hide_parameters=True,
                 connect_args={
                     # asyncpg spells the connect timeout `timeout`. It is
                     # client-side, so unlike the GUCs it survives the pooler.
@@ -356,6 +498,8 @@ def get_sync_engine() -> Engine:
                 pool_pre_ping=True,
                 pool_recycle=POOL_RECYCLE_SECONDS,
                 pool_timeout=POOL_TIMEOUT_SECONDS,
+                # #464: no [parameters: …] line in an error's text. See redact().
+                hide_parameters=True,
                 connect_args={
                     # A libpq keyword, handled client-side. The GUCs that would
                     # travel here as `options="-c ..."` are set after connect
