@@ -1365,7 +1365,8 @@ many rows and wants all or none of them: a sweep that half-lands leaves rows
 stamped `enriched_at` whose findings were rolled back, and trap 4 makes that
 permanent, since a stamped row is never swept again. That permanence has one
 exception, though no stamped row is swept again: an `UNREACHABLE` stamp that an
-overlapping sweep's answer, fetched before the stamp committed, replaces (#463).
+answer replaces, from an overlapping sweep that selected the row before the
+stamp committed (#463).
 
 **There is no method that writes a call together with its attempts**, though the
 latency argument would favour one. It is not possible under this design and is

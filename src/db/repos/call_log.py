@@ -258,8 +258,8 @@ class AsyncCallLog:
         stamped ``enriched_at`` whose siblings' findings were rolled back —
         which trap 4 makes permanent, since a stamped row is never swept again.
         That permanence has one exception, though no stamped row is swept
-        again: an ``UNREACHABLE`` stamp that an overlapping sweep's answer,
-        fetched before the stamp committed, replaces
+        again: an ``UNREACHABLE`` stamp that an answer replaces, from an
+        overlapping sweep that selected the row before the stamp committed
         (``statements._answerable``, #463).
 
         Each write is a stamp or a deferral
