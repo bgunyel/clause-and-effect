@@ -89,7 +89,10 @@ class WriteLedger:
         quotes the bound parameters, and Postgres's ``CONTEXT:`` the JSON
         around a refused character. The enrichment sweep's writes bind a whole
         generation record, ``workspace_id`` included (#436's review round 6,
-        C10). Every other write's message is #464's.
+        C10). Every other write's message goes through
+        :func:`~src.db.engine.redact`, which since #464 withholds the bound
+        parameters and the server's detail fields but keeps the main error
+        line, and a value quoted there with it.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -116,9 +119,9 @@ class WriteLedger:
         sweep withholds because its writes bind a generation record, and with
         it ``workspace_id``; no read binds one. A read does bind values — run
         ids, generation ids, candidate sets — and a driver's message can quote
-        them. Whether any of those may reach a log is the question #464 asks of
-        every write but the sweep's, and its likely fix, ``hide_parameters`` on
-        the engine, would answer it for the reads as well.
+        them. #464 answered that for the reads with the writes: the engines
+        hide parameters and :func:`~src.db.engine.redact` cuts the server's
+        detail fields, leaving only a value the main error line quotes.
         """
         kind = type(exc).__name__
         with self._lock:

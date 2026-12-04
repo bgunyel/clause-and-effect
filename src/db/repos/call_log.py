@@ -137,7 +137,9 @@ def _first_try_failed(exc: Exception) -> None:
     C10): a driver's message carries the statement's bound parameters, and a
     sweep write's include the whole generation record and its
     ``workspace_id``. This line is logged on every failed pass, not once per
-    kind like the ledger's, whose own copy of the text is #464's.
+    kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would
+    withhold the parameters and the server's ``CONTEXT:`` here too, but not a
+    value the main error line quotes, so the type alone stays.
     """
     logger.warning(
         "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "
