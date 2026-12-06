@@ -1476,7 +1476,13 @@ wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
-counted and appear in the report. Settings that cannot be read give a
+counted and appear in the report. Redacted means without the DSN, the
+statement's parameters and Postgres's detail fields
+([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
+error line is kept, and any value it quotes with it. Three things still pass,
+each under *Known gaps*: that value, a value that spells SQLAlchemy's own
+lines, and a field whose label a non-English libpq translated. Which row
+failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
@@ -2771,10 +2777,36 @@ match, and no number was spent.
   as a deferral, and the row ends `UNREACHABLE` in either commit order. The cost is duplicate
   fetches at exit, with a pending row's deferral counted twice. It is accepted
   and unmeasured.
-- **A write failure's warning carries its bound parameters.** The ledger's
-  first-of-kind line prints the driver's exception, and for a sweep write that
-  holds the whole generation record, `workspace_id` included, which `redact`
-  does not remove (#464).
+- **A value the main error line quotes reaches the log.** `redact` withholds
+  a statement's bound parameters and Postgres's `DETAIL:`, `HINT:`, `QUERY:`
+  and `CONTEXT:` fields and `LINE n:` pointer, and both engines hide
+  parameters (#464), but it keeps
+  the exception's main line, because that line is the error. Postgres's
+  `invalid input syntax for type integer: "abc"` quotes the value it refused
+  there, and so does asyncpg's client-side `invalid input for query argument
+  $1: 'abc'`. A test pins that it survives, so this is a recorded trade and
+  not a silent gap. The enrichment sweep logs its write failures by type
+  only, so its `workspace_id` is not exposed to it.
+- **A value that spells SQLAlchemy's own lines can pass for them.** `redact`
+  finds where the server's text ends by reading the text, and Postgres quotes
+  a value raw, newlines included. Three shapes were captured in which a
+  value's forged `[SQL:` line or background link is kept, and what it
+  carries with it: a wrapped error with no statement (one at connect, COMMIT
+  or rollback, such as a deferred constraint, of which the schema has none),
+  and two driver errors SQLAlchemy did not wrap. `_withhold_bound_values`
+  names them and a test pins each; telling them apart needs the exception
+  rather than its text, which is
+  [#508](https://github.com/bgunyel/clause-and-effect/issues/508).
+- **A translated field label is not cut.** `redact` matches libpq's English
+  labels. libpq translates them on the client, through gettext, so a libpq
+  built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
+  `CONTEXTE :` and the like, and none of the server's fields is withheld.
+  The libpq psycopg bundles, which is what loads here
+  (`psycopg.pq.__impl__` is `binary`), imports no gettext function, so it
+  always writes English. The system libpq does, and is reached under
+  `PSYCOPG_IMPL=python` or `c`. A test pins the gap with the labels from
+  libpq's own French catalog; it is
+  [#509](https://github.com/bgunyel/clause-and-effect/issues/509).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -2928,7 +2960,13 @@ failed (1× DataError)` on a line of its own. Review round 6 withheld the
 message of a sweep write's failure from the ledger's warning: 5 mutations,
 each caught, and on the same Postgres a set-aside record holding a
 `workspace_id` left neither it nor Postgres's `CONTEXT:` in any log line, on
-psycopg or asyncpg. The record's contents and the
+psycopg or asyncpg. #464 repeated that for a write that is not the sweep's,
+on a throwaway Postgres 17.4 with `log_parameter_max_length_on_error = -1`:
+an `llm_run` whose `git_dirty_paths` held a NUL was refused, and the ledger's
+warning carried neither its `hostname` nor its paths, nor `CONTEXT:`, on
+either driver; on the commit before, both drivers' lines carried both values,
+and psycopg's carried `CONTEXT:` and a line quoting the parameter whole.
+The record's contents and the
 endpoint's URL form were read live once (§*The enrichment sweep*); the sweep
 has never swept a live row (*Known gaps*). That nothing computes a cost with
 `calculate_token_cost` (§*Cost is read, never computed*) was checked by
