@@ -8,7 +8,7 @@
 > | | |
 > |---|---|
 > | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and three revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
-> | **Applied** | two revisions of three, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance; the third, `9e4a467c0d21` (#467, the pending index's header arm), is **not applied** — until it is, the sweep's widened query is correct on the live table but its `WHERE` no longer implies the live index's predicate, so the planner cannot use that index: three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Applied** | two revisions of three, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance; the third, `9e4a467c0d21` (#467, the pending index's header arm), is **not applied**. Until it is, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate, so the planner should not be able to use that index — reasoned from Postgres's partial-index rule, not observed. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -2714,7 +2714,8 @@ argued in `src/db/models/llm_log.py`.
    decision 12 already makes for the enumerations. `llm_server` is on the
    attempt because the sweep's own filter needs it (`WHERE enriched_at IS NULL
    AND generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
-   floor on `last_enrich_attempt_at`) and it cannot come from a join: the rows
+   floor on `last_enrich_attempt_at`, and since #467 a header-only arm —
+   §*The enrichment sweep*) and it cannot come from a join: the rows
    that most need filtering are exactly the ones with a null `call_id`.
 
 4. **Every table carries `created_at` and `updated_at`** — Bertan, 2026-08-26.
@@ -3057,7 +3058,16 @@ the same command returns this sentence.
 **The header arm of the working set (#467) was checked on 2026-12-07** against a
 throwaway local Postgres 17.4 whose `data_directory` was read back as the
 session's own before anything was written. `upgrade 6c0e1d2a9b47:9e4a467c0d21
---sql` printed a `DROP INDEX` and the `CREATE INDEX` with the new predicate.
+--sql` printed, between its `BEGIN;` and `COMMIT;`:
+
+```
+DROP INDEX ix_llm_attempt_pending_enrichment;
+
+CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt (llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL OR (generation_id IS NULL AND generation_id_header IS NOT NULL AND http_status IS NULL));
+
+UPDATE alembic_version SET version_num='9e4a467c0d21' WHERE alembic_version.version_num = '6c0e1d2a9b47';
+```
+
 At `6c0e1d2a9b47`, with the model's predicate already changed, autogenerate's
 `compare_metadata` returned `[]`, which is why the revision is written by
 hand. At head, `pg_indexes` read the new predicate back, `alembic check`

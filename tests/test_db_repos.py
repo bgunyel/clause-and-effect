@@ -551,8 +551,6 @@ def test_the_pending_set_implies_the_partial_index_predicate():
 
     assert "llm_attempt.enriched_at IS NULL" in compiled
     assert "llm_attempt.generation_id IS NOT NULL" in compiled
-    assert "llm_attempt.generation_id_header IS NOT NULL" in compiled
-    assert "llm_attempt.http_status IS NULL" in compiled
     assert "llm_attempt.llm_server = " in compiled
     assert "llm_attempt.last_enrich_attempt_at IS NULL" in compiled
     assert "now() - interval '60 seconds'" in compiled

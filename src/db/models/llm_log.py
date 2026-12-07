@@ -429,8 +429,8 @@ class LlmAttempt(Base):
     # enrichment query filters on it (`WHERE enriched_at IS NULL AND
     # generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
     # floor on `last_enrich_attempt_at`, and since #467 a header-only arm) and
-    # it cannot come from a join: the
-    # rows that most need filtering are exactly the ones with a null `call_id`.
+    # it cannot come from a join: the rows that most need filtering are
+    # exactly the ones with a null `call_id`.
     # The socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
     # DEPARTURE 2, again. Attempts within one call are ordered by `seq`; this is
@@ -601,8 +601,10 @@ class LlmAttempt(Base):
         #
         # **The id disjunction is the query's, word for word** (#467): a body
         # id, or a header id on a row with no response. Spelled identically so
-        # that the query's `WHERE` implies it by equality and not through the
-        # planner's proof of one OR from another. Changed by revision
+        # that implication needs no reasoning about how two different ORs
+        # relate; no differently spelled predicate was tried. `EXPLAIN` on a
+        # throwaway Postgres 17.4 read this index chosen, the disjunction
+        # gone from `Filter` (design doc footer, 2026-12-07). Changed by revision
         # `9e4a467c0d21`, whose downgrade restores the body-id-only predicate.
         Index(
             "ix_llm_attempt_pending_enrichment",
