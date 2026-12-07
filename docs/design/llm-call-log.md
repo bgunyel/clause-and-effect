@@ -2080,16 +2080,32 @@ answer landing on an `UNREACHABLE`. What each answer becomes:
 **One transaction per pass, all or nothing** — the one place the repositories
 leave `AUTOCOMMIT`. A pass that half-landed would leave rows stamped whose
 siblings' findings were lost, and trap 4 makes a stamp permanent (except an
-`UNREACHABLE`, which an overlapping sweep's answer may replace: #463). **A failed
-pass is tried once more, each write in a savepoint** (review round 2, F4): a
-write refused there is rolled back to its savepoint and **set aside** — its
-row is written a deferral instead, the look and no stamp — and the rest of the
-pass commits, still in one transaction, all or none. Before, one row the
-database could not take rolled back every pass it was in, for good. A deferral
-binds only the row's id, so a refused deferral is the database's fault, not
-the row's, and loses the pass; a pass that did not land ends the sweep, since
-the next would fail alike. The savepoints cost two round trips a write, paid
-only after a failure.
+`UNREACHABLE`, which an overlapping sweep's answer may replace: #463). **A pass
+that failed before its commit is tried once more, each write in a savepoint**
+(review round 2, F4): a write refused there is rolled back to its savepoint
+and **set aside** — its row is written a deferral instead, the look and no
+stamp — and the rest of the pass commits, still in one transaction, all or
+none. Before, one row the database could not take rolled back every pass it
+was in, for good. A deferral binds only the row's id, so a refused deferral is
+the database's fault, not the row's, and loses the pass; a pass that did not
+land ends the sweep, since the next would fail alike. So does one whose commit
+was not confirmed, below, though its next pass may well land: both report
+`written` 0, and the sweep cannot tell them apart (#511). The savepoints cost
+two round trips a write, paid only after a failure.
+
+**A pass whose commit fails is not tried again** (#465). The retry above starts
+only on a failure before every write has executed — a write's execute, or its
+builder refusing — never on one at the `COMMIT`. A commit can fail at the client
+after the server applied it, its acknowledgement lost on the wire, and a retry
+then ran every write a second time: the stamps matched nothing, but each
+deferral incremented `enrich_attempts` again, a look that never happened, in a
+record that cannot be rebuilt (#23). F4 loses nothing by it, since a JSONB
+refusal fails at the execute. Such a pass is counted as **one failure** with
+nothing written and ends the sweep, **whether or not it landed**: when the
+commit did apply, the ledger reports a failure for a pass that landed, on
+purpose, because an outcome nobody can confirm must not read clean. When it
+truly failed, nothing was stamped, and its rows are left pending for a later
+sweep — unless an overlapping sweep stamped them first (#463).
 
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives

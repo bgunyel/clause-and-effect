@@ -21,14 +21,18 @@ hit ``--passes`` it is one pass more of the same work. After one that
 not land — it most likely starts straight back into the same condition, on
 rows the floor has not held back, and stops the same way: after one refused
 fetch, or three failed ones, writing nothing wrongly,
-since a stop defers and never stamps. Its line is the exit's last sweep line,
-so read the command's own line above it for why the command stopped.
+since a stop defers and never stamps. The exception is a pass whose commit
+was not confirmed (#465), which the sweep reports as one that did not land
+(#511): a lost acknowledgement need not recur, so the exit's pass may well
+run normally. Its line is the exit's last sweep line, so read the command's
+own line above it for why the command stopped.
 
 Exit code 0 when the sweep ran to the end of its working set or its passes,
 1 when the call log is not connected, when the sweep stopped early — no key, an
-endpoint that refused or failed its control, or a pass that did not land —
-which the sweep's line names, or when the call log counted a failure during
-the sweep that the sweep does not account for. That last is the one a report
+endpoint that refused or failed its control, or a pass that did not land or
+whose commit was not confirmed — which the sweep's line names, or when the
+call log counted a failure during the sweep that the sweep does not account
+for. That last is the one a report
 cannot show: the repository answers a working set it could not read with
 ``[]``, the same answer as *nothing pending*, so a sweep over an unreadable log
 ends with nothing stopped. The ledger counted it — as a failed read since

@@ -148,13 +148,22 @@ set aside and lose the finding, while the whole record is archived either way
 and wins any dispute with a promoted column (#18).
 
 **One transaction per pass, all or nothing** (``enrich_attempts``). A pass
-whose writes did not land ends the sweep: with every refusal of one row's
+the repository reports as landing nothing ends the sweep, and there are two
+such passes. One whose writes did not land: with every refusal of one row's
 write set aside, what is left is the database itself, and the next pass would
-fail alike. Interrupted — a Ctrl-C at exit — the open transaction is never
-committed, and the sweep degrades to *run it again*, never to a biased sample:
-the sweep is exhaustive, and a row it did not finish is one it did not touch.
-The report's counts are of what was committed, so a pass that rolled back
-counts no outcome.
+fail alike. And one whose commit was not confirmed (#465): its acknowledgement
+was lost, which need not recur, so the next pass may well land; it stops the
+sweep all the same, because both report ``written`` 0 and the sweep cannot
+tell them apart (#511). Interrupted — a Ctrl-C at exit — the open transaction
+is never committed, and the sweep degrades to *run it again*, never to a
+biased sample: the sweep is exhaustive, and a row it did not finish is one it
+did not touch. The report's counts are of what was committed, so a pass that
+rolled back counts no outcome. Nor does one whose commit failed (#465), though
+a commit whose acknowledgement was lost may have landed: the repository does
+not retry it, counts it as a failure, and reports it lost, so for such a pass
+the report falls short of what the database holds. That is no bound the other
+way: the counts are of statements committed, not of rows they changed, and a
+stamp that an overlapping sweep's stamp made a no-op still counts (#463).
 
 **The phase-2 provider reading** — the successful entry's ``provider_name``
 inside the chain — is archived in ``routing_chain`` and ``generation_record``
@@ -548,7 +557,7 @@ def _after_pass(rows: list, done: _Pass, landed: EnrichmentLanded, report: Sweep
     report.passes += 1
     report.written += landed.written
     if done.writes and landed.written == 0:
-        report.stopped = "a pass's writes did not land and were rolled back"
+        report.stopped = "a pass's writes did not land, or their commit was not confirmed"
         return False
     _tally(done.writes, landed.set_aside, report)
     if done.stop is not None:

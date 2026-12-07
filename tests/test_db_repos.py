@@ -800,12 +800,17 @@ class _FakeTransaction:
     if the block exits cleanly, rolled back otherwise — SQLAlchemy's contract,
     recorded rather than performed. ``fail_at`` holds the executes, counted
     from 1 across every transaction the test opens, that raise.
+    ``commit_fails_at`` holds the transactions, counted from 1 by ``begin``,
+    whose commit raises **after it applied** — an acknowledgement lost on the
+    wire (#465), recorded as ``"commit"`` then ``"commit raised"``.
     """
 
-    def __init__(self, calls: list, fail_at: set[int]):
+    def __init__(self, calls: list, fail_at: set[int], commit_fails_at: set[int] | frozenset[int] = frozenset()):
         self.calls = calls
         self.fail_at = fail_at
+        self.commit_fails_at = commit_fails_at
         self.executed = 0
+        self.begun = 0
 
     def begin_nested(self):
         return _FakeSavepoint(self.calls)
@@ -819,11 +824,15 @@ class _FakeTransaction:
         return SimpleNamespace(all=list)
 
     def __enter__(self):
+        self.begun += 1
         self.calls.append("begin")
         return self
 
     def __exit__(self, exc_type, *rest):
         self.calls.append("commit" if exc_type is None else "rollback")
+        if exc_type is None and self.begun in self.commit_fails_at:
+            self.calls.append("commit raised")
+            raise OSError("server closed the connection unexpectedly")
         return False
 
 
@@ -838,10 +847,12 @@ class _FakeAsyncTransaction(_FakeTransaction):
         return self.__exit__(*exc_info)
 
 
-def transaction(enabled_log, monkeypatch, *, fail_at=()) -> list:
+def transaction(enabled_log, monkeypatch, *, fail_at=(), commit_fails_at=()) -> list:
     calls: list = []
     is_async = isinstance(enabled_log, AsyncCallLog)
-    tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(calls, set(fail_at))
+    tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(
+        calls, set(fail_at), set(commit_fails_at)
+    )
     engine = SimpleNamespace(begin=lambda: tx)
     monkeypatch.setattr(
         engine_module, "get_async_engine" if is_async else "get_sync_engine", lambda: engine
@@ -887,25 +898,40 @@ def test_a_sweep_pass_is_one_transaction_committed_whole(enabled_log, monkeypatc
     assert LEDGER.written == 3
 
 
+@pytest.mark.parametrize(
+    ("fail_at", "first_transaction"),
+    [
+        ({2}, ["begin", STAMP, "execute raised", "rollback"]),
+        ({3}, ["begin", STAMP, DEFER, "execute raised", "rollback"]),
+    ],
+    ids=["a-middle-write", "the-last-write"],
+)
 def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
-    enabled_log, monkeypatch
+    enabled_log, monkeypatch, fail_at, first_transaction
 ):
     """
     A pass that half-lands leaves rows stamped whose siblings' findings were
-    lost, and trap 4 makes a stamp permanent. So a failure at the second write
-    rolls back the first. The pass is then tried once more, each write in a
-    savepoint, and here the failure does not recur: the whole pass commits,
+    lost, and trap 4 makes a stamp permanent. So a failure at a write rolls
+    back the writes before it. The pass is then tried once more, each write in
+    a savepoint, and here the failure does not recur: the whole pass commits,
     nothing set aside. **Nothing was lost, so the ledger counts no failure**
     (#436's review round 3, C9): the first transaction's failure is a warning.
     Counted, a pass the retry committed whole read *failed* in the exit report
     and failed the standalone command.
+
+    **The last write's execute is a failure before the commit** (#465's
+    review round 1, G2), so it is retried like any other. #465 retries nothing
+    once every write has executed, and the one write whose failure sits
+    beside that line is the last: a flag set between its build and its
+    execute stayed green until this case, while it would call a ``\\u0000``
+    row that sorts last a commit failure and lose its pass on every run.
     """
-    calls = transaction(enabled_log, monkeypatch, fail_at={2})
+    calls = transaction(enabled_log, monkeypatch, fail_at=fail_at)
 
     assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
 
     assert calls == [
-        "begin", STAMP, "execute raised", "rollback",
+        *first_transaction,
         "begin",
         "savepoint", STAMP, "release",
         "savepoint", DEFER, "release",
@@ -913,6 +939,69 @@ def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
         "commit",
     ]
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (3, 3, 0)
+
+
+def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
+    enabled_log, monkeypatch
+):
+    """
+    #465: a commit can fail at the client after the server applied it — the
+    acknowledgement lost on the wire. Retried, the pass ran every write again:
+    a stamp matches nothing (``statements._unstamped``), but a deferral
+    increments ``enrich_attempts`` a second time, so a row looked at once read
+    2, a record that cannot be rebuilt (#23). So a failure **after every write
+    executed** is not retried: one ``begin``, the deferral run once, and the
+    pass reported lost — ``EnrichmentLanded(0)``, which the sweep reads as
+    *stop*.
+
+    **The trade, taken on purpose.** The commit here applied, so the pass did
+    land, and the ledger still says one failure and nothing written. Nobody can
+    confirm a commit whose acknowledgement never arrived, and nothing in the
+    call log may read clean on an outcome it does not know; had the commit
+    truly failed, nothing was stamped, and its rows are left pending for a
+    later sweep, unless an overlapping one stamped them first (#463).
+    """
+    calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
+
+    assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(0)
+
+    assert calls == ["begin", STAMP, DEFER, STAMP, "commit", "commit raised"]
+    assert calls.count(DEFER) == 1
+    assert calls.count("begin") == 1
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert LEDGER.failures == {"OSError": 1}
+
+
+def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
+    enabled_log, monkeypatch, caplog
+):
+    """
+    #465: the retry's warning promises a second transaction, and a failed
+    commit gets none, so that line is not said. Its own line is, because the
+    ledger's cannot tell a reader the pass may have landed; both by the
+    exception's type only (#436's review round 4, C10). The ledger's line is
+    pinned whole, its target included: ``enabled_log`` fixes ``DB_URL`` to
+    ``FAKE_URL``, so the target is a literal too, and a line that quoted the
+    URL's password between a pinned prefix and suffix would pass (#465's
+    review round 1, G1).
+    """
+    transaction(enabled_log, monkeypatch, commit_fails_at={1})
+
+    with caplog.at_level(logging.WARNING):
+        resolve(enabled_log.enrich_attempts(PASS))
+
+    said = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.call_log"]
+    assert said == [
+        "Enrichment sweep: a pass's commit failed (OSError); it may have landed, "
+        "and it is counted as failed and not tried again."
+    ]
+    counted = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
+    assert counted == [
+        "Call log write failed (enrichment sweep) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
+        " — OSError: message withheld: it may quote a bound value. "
+        "Further failures of this kind are counted, not logged."
+    ]
 
 
 def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
