@@ -81,8 +81,11 @@ rounds (42). Round means, a client's first fetch included: 0.43, 0.33, 0.72,
 
 ## The budget
 
-An exit pass asks up to `PASS_LIMIT` = 100 distinct rows on one client, so every
-row fetch is a first lookup. A record is the slower of the two answers.
+An exit pass fetches up to `PASS_LIMIT` = 100 rows on one client, each once, and
+they are costed as first lookups. An id asked a second time in the pass — by a
+control, or by a row a control asked first — costs less if it is a record. A row
+an earlier sweep asked minutes before may be cached, which makes it cheaper, not
+dearer. A record is the slower of the two answers.
 
 A client's first cold fetch was slower than the rest: 0.52 s to 2.13 s,
 median 0.61 s, against a median of 0.32 s after it, and the slowest of its
@@ -98,12 +101,15 @@ first fetch, 0.3915 s:
 The mean of all 49 cold fetches, 0.4531 s, gives 45.3 s for 100. That mean
 counts seven first fetches in 49, where a pass makes one in 100.
 
-**Controls are knowingly left out of the budget.** A control is asked only
-after two failures in a row, so a healthy pass asks none. A pass with failures
-asks one per pair, up to 50, and each is a first lookup like a row. It is
-either the newest pending row or a later row, not yet asked in the pass, or the
-last id the pass answered, which can be a 404, and the 404s show no cache. Such
-a pass is cut sooner, and its remaining rows stay pending with nothing stamped.
+**Controls are knowingly left out of the budget.** A control is asked only while
+a failure waits for one: mid-pass after two failures in a row, one per such
+pair, and at the end of a pass for a lone last failure that is past the bound,
+when an id has been answered. So a healthy pass asks none, and a pass asks at
+most 50. A control is either a row not yet asked in the pass, the newest pending
+row or a later one, which is a first ask like any row's; or the last id the pass
+answered, asked again, which the cache serves if it was a record and not if it
+was a 404, since the 404s show no cache. Such a pass is cut sooner, and its
+remaining rows stay pending with nothing stamped.
 
 A pass at the mean cold rate is not cut. One at the slowest round's rate
 (0.74 s a fetch) is cut at about 60 rows, and its remaining rows are left for

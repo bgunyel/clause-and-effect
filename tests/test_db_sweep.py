@@ -2284,8 +2284,9 @@ def test_a_budget_spent_after_the_loops_check_makes_no_request_and_counts_none(f
     """
     The loop checks the budget, then the fetch reads it again; if it ran out
     in between, the sync path's ``httpx`` would be handed a negative timeout
-    (review of #468), and the async path's ``asyncio.timeout`` would begin a
-    request only to cancel it. Here the clock moves on its second read of the
+    (review of #468), and the async path's ``asyncio.timeout`` would begin the
+    request, and against this mock transport make it and take its answer. Here
+    the clock moves on its second read of the
     row: the fetch is a cut, with no request made and none counted (review
     round 1 of #516, G3), and the row gets no write.
     """

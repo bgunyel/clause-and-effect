@@ -269,29 +269,35 @@ FETCH_TIMEOUT = 10.0
 # The exit sweep's wall-clock budget, in seconds, from the sweep's start on a
 # monotonic clock (#468). Derived from the timing in
 # docs/eval-reports/2026-12-07-generation-fetch-timing, 2026-12-07: an exit
-# pass asks up to 100 distinct rows on one client, so every row fetch is a
-# first lookup — a record asked again is cached (about 0.04 s) and is not what
-# an exit pays. A client's first cold fetch was slower than the rest: 0.52 s to
-# 2.13 s, median 0.61 s (n=7) against 0.32 s after it, and the slowest of its
-# seven in five of the seven runs and rounds. Not for the connect: runs 2 and 3
-# each opened a new client and their first fetches, of cached records, took
-# 0.08 s and 0.14 s, connect included; why the first cold fetch is slower was
-# not found. The 42 cold record fetches after the first averaged 0.3915 s, the
-# slower of the two answers (the 404 averaged 0.26 s, n=150). So a pass of 100
-# cold records is one first fetch at the slowest seen and 99 at the mean after
-# it, 2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. (100 at the mean of
-# all 49 cold fetches is 45.3 s, but that counts seven first fetches in 49
-# where a pass has one in 100.) **Controls are knowingly left out.** One is
-# asked only after two failures, so a healthy pass asks none; a pass with
-# failures asks one per pair, and each is a first lookup like a row — the
-# newest pending row or a later one, not yet asked in the pass, or the last id
-# answered, which can be a 404, and a 404 is not cached. So a pass with
-# failures is cut sooner, which leaves rows pending and stamps none (review
-# round 1 of #516, G2). A healthy pass at the mean rate is not cut; one at the
-# slowest round's rate (0.74 s a fetch) is cut at about 60 rows, and its rest
-# is left to the standalone command. One machine, one afternoon, seven archived
-# ids asked in rounds: a record seconds old and an endpoint under load were not
-# timed.
+# pass fetches up to 100 rows on one client, each once, and they are costed as
+# first lookups; a record asked again is cached (about 0.04 s). An id asked a
+# second time in the pass — by a control, or by a row a control asked first —
+# costs less if it is a record. (A row an earlier sweep asked minutes before
+# may be cached, which makes it cheaper, not dearer.) A client's first cold
+# fetch was slower than the rest: 0.52 s to 2.13 s, median 0.61 s (n=7) against
+# 0.32 s after it, and the slowest of its seven in five of the seven runs and
+# rounds. Not for the connect: runs 2 and 3 each opened a new client and their
+# first fetches, of cached records, took 0.08 s and 0.14 s, connect included;
+# why the first cold fetch is slower was not found. The 42 cold record fetches
+# after the first averaged 0.3915 s, the slower of the two answers (the 404
+# averaged 0.26 s, n=150). So a pass of 100 cold records is one first fetch at
+# the slowest seen and 99 at the mean after it,
+# 2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. (100 at the mean of all
+# 49 cold fetches is 45.3 s, but that counts seven first fetches in 49 where a
+# pass has one in 100.) **Controls are knowingly left out.** A control is asked
+# only while a failure waits for one: mid-pass after two failures in a row, one
+# per such pair, and at the end of a pass for a lone last failure that is past
+# the bound, when an id has been answered. So a healthy pass asks none, and a
+# pass asks at most 50. A control is either a row not yet asked in the pass,
+# the newest pending row or a later one, which is a first ask like any row's;
+# or the last id the pass answered, asked again, which the cache serves if it
+# was a record and not if it was a 404, since the 404s show no cache. So a pass
+# with failures is cut sooner, which leaves rows pending and stamps none
+# (review rounds 1 and 2 of #516, G2 and G5). A healthy pass at the mean rate
+# is not cut; one at the slowest round's rate (0.74 s a fetch) is cut at about
+# 60 rows, and its rest is left to the standalone command. One machine, one
+# afternoon, seven archived ids asked in rounds: a record seconds old and an
+# endpoint under load were not timed.
 EXIT_BUDGET = 45.0
 # The statuses that are about the requester by definition — no key, no
 # credit, too fast — and never about the generation asked for. Every other
@@ -686,8 +692,10 @@ def _fetch_sync(
     ``FETCH_TIMEOUT`` for the client the sweep builds — and a timeout the
     budget shrank is :data:`CUT`, not the row's failure; one at the full
     ``FETCH_TIMEOUT`` is the row's, as before. A budget already spent is
-    :data:`CUT` with no request made and none counted: this is the one check
-    in front of every fetch, row or control (review round 1 of #516, G3).
+    :data:`CUT` with no request made and none counted. This is the only check
+    in front of a control's request; in front of a row's, the loop checks
+    first, and this one catches a budget spent between the two reads (review
+    round 1 of #516, G3).
     """
     remaining = allowance.remaining()
     if remaining is None:
@@ -721,8 +729,11 @@ async def _fetch_async(
     :data:`CUT`; any other cancellation — a Ctrl-C at exit — propagates, since
     ``asyncio.timeout`` converts only its own. A budget already spent is
     :data:`CUT` with no request begun and none counted, as on the sync path:
-    ``asyncio.timeout`` of a spent deadline would still start one, and cancel
-    it at its first wait.
+    ``asyncio.timeout`` of a spent deadline cancels only at the fetch's first
+    suspension, so the request is begun, and against a transport that does
+    not suspend before answering it is made and answered (measured against
+    ``httpx.MockTransport`` with a deadline of 0 s and of −1 s, review round 2
+    of #516).
     """
     remaining = allowance.remaining()
     if remaining is not None and remaining <= 0:

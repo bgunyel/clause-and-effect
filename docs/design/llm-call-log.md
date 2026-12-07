@@ -2045,31 +2045,38 @@ limit could hold any entry point's exit, the product CLI's and
 `index_documents`'s included, for minutes after its work was done. The seam now
 passes `sweep.EXIT_BUDGET`, 45 s on a monotonic clock from the sweep's start,
 derived from a timing (`docs/eval-reports/2026-12-07-generation-fetch-timing`).
-An exit pass asks up to 100 distinct rows, so it pays first lookups: a record
-asked again is cached at about 0.04 s, and is not what an exit pays. A client's
-first cold fetch was slower than the rest, 0.52 s to 2.13 s, median 0.61 s
-(n=7) against 0.32 s after it, and not for the connect: two runs' first
-fetches, of cached records on a new client, took 0.08 s and 0.14 s, connect
-included. The 42 cold record fetches after the first averaged 0.3915 s, the
-slower of the two answers (the 404s averaged 0.26 s, n=150). A pass of 100 cold
-records, one first fetch at the slowest seen and 99 at that mean, comes to 2.13
-s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. **Controls are knowingly left
-out of it**: one is asked only after two failures, and it is a first lookup
-like a row — the newest pending row or a later one, or the last id answered,
-which can be a 404, and 404s are not cached — so a pass with failures is cut
-sooner, which leaves rows pending and stamps none. The budget is checked in
-each fetch before its request, which is the only request counted as fetched,
-and bounds the one in flight — `asyncio.timeout` on the async path, each
-phase's timeout shrunk to what is left on the sync one — and **a fetch it cuts
-is neither an answer nor a failure**: its row is written nothing, and a failure
-waiting for it as a control stays deferred, so the budget never stamps a row
-`UNREACHABLE`. The pass commits what it had, no pass follows, and the exit's
-*Enrichment sweep* line says *Stopped: the sweep's budget of 45 s was spent*.
-Only the budget's own expiry is a cut; a Ctrl-C still propagates. **The trade,
-taken knowingly:** the sync path caps each phase, not how many reads a fetch
-takes, because `httpx`'s sync client has no total deadline, so a server that
-trickles bytes holds a sync exit past the budget. The judge's entry points are
-async and do not have that gap.
+An exit pass fetches up to 100 rows, each once, and they are costed as first
+lookups: a record asked again is cached at about 0.04 s. An id asked a second
+time in the pass — by a control, or by a row a control asked first — costs less
+if it is a record. A row an earlier sweep asked minutes before may be cached,
+which makes it cheaper, not dearer. A client's first cold fetch was slower than
+the rest, 0.52 s to 2.13 s, median 0.61 s (n=7) against 0.32 s after it, and
+not for the connect: two runs' first fetches, of cached records on a new
+client, took 0.08 s and 0.14 s, connect included. The 42 cold record fetches
+after the first averaged 0.3915 s, the slower of the two answers (the 404s
+averaged 0.26 s, n=150). A pass of 100 cold records, one first fetch at the
+slowest seen and 99 at that mean, comes to 2.13 s + 99 × 0.3915 s = 40.89 s,
+rounded up to 45 s. **Controls are knowingly left out of it.** A control is
+asked only while a failure waits for one: mid-pass after two failures in a row,
+one per such pair, and at the end of a pass for a lone last failure that is
+past the bound, when an id has been answered. So a healthy pass asks none, and
+a pass asks at most 50. A control is either a row not yet asked in the pass,
+the newest pending row or a later one, which is a first ask like any row's; or
+the last id the pass answered, asked again, which the cache serves if it was a
+record and not if it was a 404, since the 404s show no cache. So a pass with
+failures is cut sooner, which leaves rows pending and stamps none. The budget
+is checked in each fetch before its request, only a request made is counted as
+fetched, and the budget bounds the one in flight — `asyncio.timeout` on the
+async path, each phase's timeout shrunk to what is left on the sync one — and
+**a fetch it cuts is neither an answer nor a failure**: its row is written
+nothing, and a failure waiting for it as a control stays deferred, so the
+budget never stamps a row `UNREACHABLE`. The pass commits what it had, no pass
+follows, and the exit's *Enrichment sweep* line says *Stopped: the sweep's
+budget of 45 s was spent*. Only the budget's own expiry is a cut; a Ctrl-C
+still propagates. **The trade, taken knowingly:** the sync path caps each
+phase, not how many reads a fetch takes, because `httpx`'s sync client has no
+total deadline, so a server that trickles bytes holds a sync exit past the
+budget. The judge's entry points are async and do not have that gap.
 
 **Its fetches log no `httpx` line below WARNING** (#466). `httpx` logs one
 `HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
