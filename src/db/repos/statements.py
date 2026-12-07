@@ -486,9 +486,11 @@ def _fetchable_id():
     generation id, not asked*), is deferred, and past the bound is stamped
     ``UNREACHABLE`` once the endpoint answers a later fetch. It fails loud —
     deferred and counted, nothing false stamped. #469 fixed capture rather
-    than the working set: excluding ``''`` here would change the index
-    predicate and need a migration, for rows no new write produces (review
-    round 3 of #514, N1).
+    than the working set (review round 3 of #514, N1): excluding ``''`` here
+    would change the index predicate and need a migration, for rows no new
+    write produces. A one-off backfill (``SET ... = NULL WHERE ... = ''``)
+    would change neither, and #469's brief puts it out of scope: there is
+    no backfill and no migration, and ``_askable`` handles those rows.
     """
     attempt = LlmAttempt.__table__.c
     return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(

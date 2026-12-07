@@ -191,8 +191,10 @@ def as_generation_id(value: Any) -> str | None:
     at write time is irreversible and the endpoint is asked by the id as
     stored.
 
-    Used by the three generation-id readers only. ``provider``, ``model`` and
-    the other strings keep :func:`_str`, so ``""`` there is still ``""``.
+    Called by the three generation-id readers and by ``sweep._askable``, and
+    by nothing else, so a change to this rule moves the sweep's backstop with
+    capture. ``provider``, ``model`` and the other strings keep :func:`_str`,
+    so ``""`` there is still ``""``.
     Unmeasured: no live body, header or message with a blank id has been seen.
     """
     return value if isinstance(value, str) and value.strip() else None

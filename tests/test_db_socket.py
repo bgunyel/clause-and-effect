@@ -400,7 +400,6 @@ def test_an_empty_body_id_is_stored_as_absent(rows):
     assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
 
 
-
 # --------------------------------------------------------------------------
 # The header condition (#34)
 # --------------------------------------------------------------------------
