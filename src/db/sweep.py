@@ -429,10 +429,12 @@ def _names_the_generation(response: httpx.Response, generation_id: str) -> bool:
 
 def _askable(generation_id: str | None) -> bool:
     """
-    Whether an id can be asked at all. An empty one cannot: the socket stores
-    any string a body carries, ``""`` included, and asking ``?id=`` is a
-    request about no generation (#436's review round 5, C2). Reading such an
-    id as absent at capture is #469.
+    Whether an id can be asked at all. An empty or blank one cannot: asking
+    ``?id=`` is a request about no generation (#436's review round 5, C2).
+    Since #469 capture reads such an id as absent, by this same definition
+    (``response._id``), so no new row carries one; this guard stays for the
+    rows the socket wrote before that, which stored any string a body or an
+    ``x-generation-id`` header carried, ``""`` included.
     """
     return isinstance(generation_id, str) and bool(generation_id.strip())
 

@@ -67,8 +67,12 @@ def generation_id_of(raw: Any) -> str | None:
     argument: ``/generation`` fetches a generation **by id**, no endpoint
     enumerates ids over a date range, so **an id not captured at call time is
     unreachable by API, permanently**.
+
+    **An id with no content is no id** (#469): one that is missing, not a
+    string, empty or whitespace-only reads as ``None``, by :func:`_id`, the
+    rule all three generation-id readers share.
     """
-    return response_metadata(raw).get("id")
+    return _id(response_metadata(raw).get("id"))
 
 
 def cost_of(raw: Any) -> float | None:
@@ -167,6 +171,31 @@ def _str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _id(value: Any) -> str | None:
+    """
+    A generation id, or ``None`` when it has no content (#469).
+
+    Not :func:`_str`, which takes any string, ``""`` included, and stored
+    ``generation_id = ''`` for an empty body ``id``: a row that entered the
+    sweep's working set (``generation_id IS NOT NULL``) for an id naming no
+    generation, and was stamped ``UNREACHABLE`` past the bound. *Null means
+    the provider did not report it*, and an id with no content reports
+    nothing.
+
+    **Blank is the sweep's definition**, ``not value.strip()``, so capture and
+    ``sweep._askable`` cannot disagree about which ids exist. ``strip`` decides
+    *whether* the id is blank and never *what* is stored: an id with content is
+    returned byte-for-byte, surrounding whitespace included, because trimming
+    at write time is irreversible and the endpoint is asked by the id as
+    stored.
+
+    Used by the three generation-id readers only. ``provider``, ``model`` and
+    the other strings keep :func:`_str`, so ``""`` there is still ``""``.
+    Unmeasured: no live body, header or message with a blank id has been seen.
+    """
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _int(value: Any) -> int | None:
     # `bool` is an `int` subclass; a JSON `true` is not a count.
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -185,12 +214,14 @@ def generation_id_from_headers(headers: dict[str, str]) -> str | None:
     **Written always, not only when the body has none** (#23): a 400 carries it
     and no body id, a 401 carries neither. Matched case-insensitively, because
     a header name is, and the caller may not have normalised the mapping.
+    An empty or blank value reads as ``None`` (:func:`_id`, #469): since #467
+    the sweep takes a header-only row, and ``''`` here would make it pending.
     """
     if not isinstance(headers, dict):
         return None
     for name, value in headers.items():
         if isinstance(name, str) and name.lower() == "x-generation-id":
-            return _str(value)
+            return _id(value)
     return None
 
 
@@ -209,8 +240,11 @@ def _usage(body: Any) -> dict:
 
 
 def generation_id_of_body(body: Any) -> str | None:
-    """The body's ``id`` — the one that resolves at ``/api/v1/generation``."""
-    return _str(_dict(body).get("id"))
+    """
+    The body's ``id`` — the one that resolves at ``/api/v1/generation``.
+    ``None`` when it is empty or blank (:func:`_id`, #469).
+    """
+    return _id(_dict(body).get("id"))
 
 
 def provider_of_body(body: Any) -> str | None:

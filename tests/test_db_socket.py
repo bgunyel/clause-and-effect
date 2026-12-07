@@ -377,6 +377,45 @@ def test_a_401_carries_neither_id(rows):
     assert row.generation_id_header is None
 
 
+def test_an_empty_body_id_is_stored_as_absent(rows):
+    """
+    `hdr-1`'s 200 with its body `id` emptied (#469). Stored as `''`, the row
+    would enter the sweep's working set as `generation_id IS NOT NULL` for an
+    id that names no generation. The header id is untouched and still written.
+    """
+    wire = observed("hdr-1")
+    body = {**wire["response_body"], "id": ""}
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    row = rows[0]
+    assert row.http_status == 200
+    assert row.generation_id is None
+    assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+
+
+def test_an_empty_header_id_is_stored_as_absent(rows):
+    """
+    A 400 whose `x-generation-id` is empty (#469, and #467's second path): the
+    header column is the only id such a row has, so `''` there would make it
+    pending under `generation_id_header IS NOT NULL`.
+    """
+    error = errors("bad-model+hdr")
+    transport = Transport(lambda r: httpx.Response(
+        error["status"],
+        headers={"content-type": "application/json", "x-generation-id": ""},
+        content=json.dumps(error["body"]).encode(),
+    ))
+
+    asyncio.run(post_async(transport))
+
+    row = rows[0]
+    assert row.http_status == 400
+    assert row.generation_id is None
+    assert row.generation_id_header is None
+
+
 # --------------------------------------------------------------------------
 # The header condition (#34)
 # --------------------------------------------------------------------------
