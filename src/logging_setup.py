@@ -86,6 +86,7 @@ def setup_logging(level: int = logging.INFO, stream: Optional[TextIO] = None) ->
     root.addHandler(handler)
     root.setLevel(level)
 
+
 @contextmanager
 def quiet_httpx() -> Iterator[None]:
     """
@@ -93,9 +94,9 @@ def quiet_httpx() -> Iterator[None]:
     the level it had, whether the block returns or raises (#466).
 
     For the enrichment sweep's fetches. ``httpx`` logs one ``HTTP Request:``
-    line at INFO per request, and the sweep makes one request per pending row —
-    up to ``PASS_LIMIT`` (100) a pass, plus a control fetch per pair of
-    failures, so up to half as many again. Under :func:`setup_logging` a pass
+    line at INFO per request, and the sweep makes one per fetch — how many a
+    pass may make is :mod:`src.db.sweep`'s to say, and its module docstring
+    says it. Under :func:`setup_logging` a pass
     over 100 pending rows printed **101 lines**, measured at triage with a fake
     log and a ``MockTransport``: 100 request lines and the sweep's own report.
     At an entry point's exit those land between the entry point's output and

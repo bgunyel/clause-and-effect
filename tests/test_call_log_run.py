@@ -1584,7 +1584,8 @@ def swept_for_real(enabled, monkeypatch):
     rows the generation endpoint answers with its own 404, and the real
     ``setup_logging`` on a stream the test reads. Every client the sweep or the
     body builds is answered by ``endpoint`` at its default transport; the key
-    is a literal. ``httpx`` starts at NOTSET, the level nothing configured gives it.
+    is a literal. ``httpx`` starts at NOTSET, the level nothing configured gives
+    it, unless a test sets another.
     """
     def endpoint(request: httpx.Request) -> httpx.Response:
         if request.url.host == "openrouter.ai":
@@ -1654,16 +1655,20 @@ def messages(stream: io.StringIO) -> list[str]:
     return [line[17:] for line in stream.getvalue().splitlines()]
 
 
+@pytest.mark.parametrize("before", [0, 20])
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_the_exit_sweep_prints_no_request_line_and_the_body_still_does(
-    swept_for_real, flavour
+    swept_for_real, flavour, before
 ):
     """
     #466: three fetches at exit printed three ``HTTP Request:`` lines between
     the entry point's output and the exit report. Now the body's own request
     line is there, the sweep's are not, and the sweep's report and the seam's
-    report are as they were. ``httpx`` is back at NOTSET afterwards.
+    report are as they were. ``httpx`` is back afterwards at the level it
+    started at: NOTSET (0), or INFO (20) as somebody set it.
     """
+    logging.getLogger("httpx").setLevel(before)
+
     def body():
         with httpx.Client() as client:
             client.get("https://example.test/body")
@@ -1680,7 +1685,7 @@ def test_the_exit_sweep_prints_no_request_line_and_the_body_still_does(
         "Call log: no judge call was made, so no case was checked.",
         "Call log: no judge call was made, so no outer deadline was checked.",
     ]
-    assert logging.getLogger("httpx").level == 0
+    assert logging.getLogger("httpx").level == before
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])

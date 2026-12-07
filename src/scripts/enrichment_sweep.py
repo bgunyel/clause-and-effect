@@ -110,8 +110,9 @@ def main(args: argparse.Namespace, *, connected: bool = True) -> int:
     # failure answers ``[]`` — the same as nothing pending — so the ledger's
     # read count is the only place it shows.
     failed_before = LEDGER.failed + LEDGER.reads_failed
-    # One `httpx` line per fetch, up to 20 passes of them, is noise around the
-    # command's own report (#466); the sweep is this command's whole body.
+    # One `httpx` line per fetch, over as many passes as `--passes` allows, is
+    # noise around the command's own report (#466); the sweep is this
+    # command's whole body.
     with quiet_httpx():
         report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
     unaccounted = LEDGER.failed + LEDGER.reads_failed - failed_before - report.set_aside

@@ -490,9 +490,9 @@ async def _sweep_async() -> None:
     loads neither ``httpx`` nor SQLAlchemy.
 
     Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
-    fetch would land between the entry point's output and the exit report, up
-    to one per pending row. The body has finished by here, so its own request
-    lines are not touched.
+    fetch would land between the entry point's output and the exit report,
+    one for each row the pass asks about and one for each control fetch. The
+    body has finished by here, so its own request lines are not touched.
     """
     from src.db import sweep
     from src.db.repos import AsyncCallLog

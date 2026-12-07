@@ -1629,12 +1629,13 @@ def test_a_failed_newest_read_is_read_again_at_the_next_need(flavour):
     assert log.newest_asked == 2
 
 
-def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch):
+@pytest.mark.parametrize("before", [0, 20])
+def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, before):
     """
     #466: the command's passes printed one ``HTTP Request:`` line per fetch.
     Run for real, over a fake log and the endpoint at the default transport,
     under the real ``setup_logging``: its report is there and no request line
-    is, and ``httpx`` is back at NOTSET.
+    is, and ``httpx`` is back at the level it started at, NOTSET (0) or INFO (20).
     """
     import io
 
@@ -1654,14 +1655,14 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch):
     handlers, level, httpx_level = list(root.handlers), root.level, httpx_logger.level
     stream = io.StringIO()
     try:
-        httpx_logger.setLevel(0)
+        httpx_logger.setLevel(before)
         root.handlers.clear()
         logging_setup.setup_logging(stream=stream)
         LEDGER.reset()
 
         code = enrichment_sweep.main(enrichment_sweep.parse_args([]))
 
-        assert httpx_logger.level == 0
+        assert httpx_logger.level == before
     finally:
         root.handlers.clear()
         root.handlers.extend(handlers)
