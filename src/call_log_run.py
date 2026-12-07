@@ -52,7 +52,8 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
-  working set, so any process's pending rows and not only this run's. It runs
+  working set, so any process's pending rows and not only this run's, under
+  ``sweep.EXIT_BUDGET`` seconds of wall clock for its fetches (#468). It runs
   whatever warm-up said, for the reason the patch goes on whatever it said: an
   exit can come hours after a warm-up that failed once, and the database may be
   back by then. When it is not, the sweep's first read costs a connect timeout
@@ -486,8 +487,10 @@ def _mark_sweep() -> None:
 async def _sweep_async() -> None:
     """
     The exit sweep (#436): ``EXIT_PASSES`` passes of :mod:`src.db.sweep`
-    through the judge path's repository. Imported here, so importing the seam
-    loads neither ``httpx`` nor SQLAlchemy.
+    through the judge path's repository, under ``EXIT_BUDGET`` seconds of
+    wall clock (#468), so a slow generation endpoint cannot hold the exit;
+    what it does not reach is the standalone command's. Imported here, so
+    importing the seam loads neither ``httpx`` nor SQLAlchemy.
 
     Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
     fetch would land between the entry point's output and the exit report,
@@ -501,7 +504,9 @@ async def _sweep_async() -> None:
     from src.logging_setup import quiet_httpx
 
     with quiet_httpx():
-        await sweep.sweep_async(AsyncCallLog(), passes=sweep.EXIT_PASSES)
+        await sweep.sweep_async(
+            AsyncCallLog(), passes=sweep.EXIT_PASSES, budget=sweep.EXIT_BUDGET
+        )
 
 
 def _sweep_sync() -> None:
@@ -511,7 +516,7 @@ def _sweep_sync() -> None:
     from src.logging_setup import quiet_httpx
 
     with quiet_httpx():
-        sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES)
+        sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES, budget=sweep.EXIT_BUDGET)
 
 
 @asynccontextmanager

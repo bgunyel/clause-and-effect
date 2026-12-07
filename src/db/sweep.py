@@ -71,9 +71,11 @@ A **deferral** writes no stamp: it counts the look and sets the time the 60 s
 floor reads, and the row stays pending (``defer_enrichment``). The give-up
 bound is the attempt's **age** and is **unmeasured**
 (``statements.GIVE_UP_AGE`` says why); the database judges it, as
-``past_bound`` beside each row, so this module reads no clock. A row the pass
-did not fetch is written nothing — never ``ABSENT``, which would assert the
-endpoint answered.
+``past_bound`` beside each row, so this module reads no clock for it. The one
+clock it reads is a monotonic one, for the exit's budget (#468, below), which
+says when to stop fetching and never what a row is. A row the pass did not
+fetch is written nothing — never ``ABSENT``, which would assert the endpoint
+answered.
 
 **A refusal is about the key, never the row.** 401, 402 and 429 say so by
 definition — no key, no credit, too fast — so no outcome may be stamped from
@@ -114,7 +116,8 @@ so every exit during an outage stamped one more.
 knowingly.** An outage costs three fetches before the sweep stops — two rows
 and a control — where it once cost one; at an exit whose fetches time out,
 that is three timeouts, each of them :data:`FETCH_TIMEOUT` per phase and not a
-deadline on the fetch, so a server that trickles bytes holds an exit longer.
+deadline on the fetch. The exit's budget below bounds them on the async path,
+and on the sync path caps each phase, which leaves a trickle unbounded.
 A failure that nothing in reach can judge — a lone failure at the end of a
 pass with no answered id, or a pair that is the pass's tail and holds the
 newest pending row — is never stamped in that pass, and is fetched again at
@@ -183,24 +186,62 @@ shared body would hide which path a reader is on. Everything that decides is
 shared — :func:`_read`, :class:`_Pass`, :func:`_after_pass` — so what is
 duplicated is the iteration and the fetch, and nothing else.
 
-**What it costs is unmeasured.** Fetches are sequential, one round trip each,
-``PASS_LIMIT`` rows to a pass and a control fetch per pair of failures, so at
-most half as many again; the exit sweep runs ``EXIT_PASSES`` passes, so it adds
-up to that many round trips to an entry point's exit (#468 has no bound on
-them yet). The fetches go through ``httpx``, so the socket patch sees them and
+**What it costs, and the exit's budget** (#468). Fetches are sequential, one
+round trip each, ``PASS_LIMIT`` rows to a pass and a control fetch per pair of
+failures or for a lone last failure, so at most half as many again. Timed on
+2026-12-07 (``docs/eval-reports/2026-12-07-generation-fetch-timing``): a record
+asked for the first time took 0.21 s to 2.13 s, mean 0.45 s (n=49); the
+endpoint's 404, 0.20 s to 0.55 s, mean 0.26 s (n=150); a record asked again is
+cached, about 0.04 s. A pass's 100 row fetches, each asked once, come to about
+41 s (:data:`EXIT_BUDGET` says how, and what it leaves untimed). Until #468
+nothing bounded a pass's wall clock, and :data:`FETCH_TIMEOUT` bounds each
+phase of a fetch, not the fetch, so an endpoint answering each phase just
+inside it could hold an entry point's exit for 100 fetches of nearly that each.
+So the exit sweep runs under :data:`EXIT_BUDGET` seconds from its start, on a
+monotonic clock, and the standalone command under none. The budget is checked
+before each fetch, row or control, and before the read of the newest pending
+row that a control may need, and it bounds the fetch in flight: async under
+``asyncio.timeout`` with what is left, sync with each phase's timeout
+``min(FETCH_TIMEOUT, remaining)``. **A fetch the budget cut is not an answer
+and not a failure** (:data:`CUT`): its row is written nothing, it judges
+nothing, and failures waiting for the control it was stay deferred. Read as a
+failure, a shrunk sync timeout past the bound would have gone to a control and
+been stamped ``UNREACHABLE`` for the budget's sake, not the endpoint's. The
+pass then closes as one that ends early does, commits what it had, and no pass
+follows; ``stopped`` names the budget, and the rows left are the standalone
+command's. Only the budget's own expiry is a cut: an outer cancellation — a
+Ctrl-C at exit — propagates as before, and so does a ``TimeoutError`` that
+``asyncio.timeout`` did not raise; a sync timeout the budget did not shrink is
+the row's failure, as before. The database's reads and the commit are not
+bounded, though they run on the budget's clock and count against it.
+
+**The trade, taken knowingly: a sync fetch that trickles is still
+unbounded.** ``httpx``'s sync client has no total deadline, and the sync path
+no clean way to cancel a request, so the budget caps each phase of a fetch and
+not how many reads it takes. A server that sends a byte inside each read's
+timeout holds the fetch past the budget for as long as it keeps sending. A
+fetch that runs past the budget and then answers is taken, and the pass stops
+after it (``test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_taken``).
+The async path has no such gap, and the judge, whose runs leave the most rows,
+exits through it.
+
+The fetches go through ``httpx``, so the socket patch sees them and
 passes them through; the exit report states them apart from the run's own, and
 ``llm_run.seam_unmatched``, stamped before the sweep, does not count them.
-``fetched`` counts every request, the controls included, and no row with an
-empty id, which is never asked.
+``fetched`` counts every request, the controls included, where the request
+is made, and no row with an empty id, which is never asked, nor a fetch the
+budget refused before making it.
 
 Import cost: ``httpx`` and the statements' module (SQLAlchemy). The seam
 imports this inside its exit hook only.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 
@@ -222,9 +263,47 @@ EXIT_PASSES = 1
 # Per phase of one fetch, in seconds — connect, write, pool, and each read —
 # which is what httpx's single-number timeout means: it is **not** a deadline
 # on the whole fetch, so a server that trickles bytes inside it holds a fetch
-# longer (#436's review round 4). Unmeasured: no round trip to this endpoint
-# has been timed.
+# longer (#436's review round 4). Not derived from a timing: the slowest of the
+# 342 fetches timed on 2026-12-07 took 2.13 s, about a fifth of it. At an
+# exit the budget left caps it too (`EXIT_BUDGET`, #468).
 FETCH_TIMEOUT = 10.0
+# The exit sweep's wall-clock budget, in seconds, from the sweep's start on a
+# monotonic clock (#468). Derived from the timing in
+# docs/eval-reports/2026-12-07-generation-fetch-timing, 2026-12-07: an exit
+# pass fetches up to 100 rows on one client, each once, and they are costed as
+# first lookups; a record asked again is cached (about 0.04 s). An id asked a
+# second time in the pass — by a control, or by a row a control asked first —
+# costs less if it is a record. (A row an earlier sweep asked minutes before
+# may be cached, which makes it cheaper, not dearer.) A client's first cold
+# fetch was slower than the rest: 0.52 s to 2.13 s, median 0.61 s (n=7) against
+# 0.32 s after it, and the slowest of its seven in five of the seven runs and
+# rounds. Not for the connect: runs 2 and 3 each opened a new client and their
+# first fetches, of cached records, took 0.08 s and 0.14 s, connect included;
+# why the first cold fetch is slower was not found. The 42 cold record fetches
+# after the first averaged 0.3915 s, the slower of the two answers (the 404
+# averaged 0.26 s, n=150). So a pass of 100 cold records is one first fetch at
+# the slowest seen and 99 at the mean after it,
+# 2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. (100 at the mean of all
+# 49 cold fetches is 45.3 s, but that counts seven first fetches in 49 where a
+# pass has one in 100.) **Controls are knowingly left out.** A control is asked
+# only while a failure waits for one: mid-pass after two failures in a row, one
+# per such pair, and at the end of a pass for a lone last failure that is past
+# the bound, when an id has been answered. So a healthy pass asks none, and a
+# pass asks at most 50. A control is either a row not yet asked in the pass,
+# the newest pending row or a later one, which is a first ask like any row's;
+# or the last id the pass answered, asked again, which the cache serves if it
+# was a record and not if it was a 404, since the 404s show no cache. So a pass
+# with failures is cut sooner, which leaves rows pending and stamps none
+# (review rounds 1 and 2 of #516, G2 and G5). A healthy pass's fetches at the
+# mean rate leave about 4.1 s. The clock starts at the sweep's start, so
+# resolving the key, building the client, the read of the pending rows and,
+# when a control needs it, the read of the newest pending row run on it too;
+# none of them was timed (review round 3 of #516, G6). So that such a pass is
+# not cut is expected, not measured. One at the slowest round's rate (0.74 s a
+# fetch) is cut at about 60 rows, and its rest is left to the standalone
+# command. One machine, one afternoon, seven archived ids asked in rounds: a
+# record seconds old and an endpoint under load were not timed.
+EXIT_BUDGET = 45.0
 # The statuses that are about the requester by definition — no key, no
 # credit, too fast — and never about the generation asked for. Every other
 # status but 200 and 404 is a failure the next fetch judges (module docstring).
@@ -238,7 +317,8 @@ NEWEST = "<the newest pending row>"
 class SweepReport:
     """
     What one sweep did, for its log line and for a caller that asks. The
-    outcome counts are of writes committed; ``fetched`` counts every request.
+    outcome counts are of writes committed; ``fetched`` counts every request
+    made.
     """
 
     passes: int = 0
@@ -272,7 +352,7 @@ class SweepReport:
 class _Answer:
     """One fetch, read: the kind of answer, and the record when there is one."""
 
-    kind: str  # "record" | "absent" | "refused" | "failed"
+    kind: str  # "record" | "absent" | "refused" | "failed" | "cut"
     record: dict | None = None
     detail: str = ""
 
@@ -358,6 +438,40 @@ def _askable(generation_id: str | None) -> bool:
 
 
 NO_ID = _Answer("failed", detail="an empty generation id, not asked")
+# A fetch the budget cut (#468): not an answer, and not a failure either, so it
+# never reaches `_Pass.take` or `_Pass.judge_control` — its row is left as if
+# it had not been fetched.
+CUT = _Answer("cut", detail="cut by the budget")
+
+
+class _Budget:
+    """
+    The sweep's wall-clock budget (#468): ``seconds`` from construction on
+    ``clock``, or none at all. With none, the clock is never read, and every
+    fetch is made exactly as before the budget existed.
+    """
+
+    def __init__(self, seconds: float | None, clock: Callable[[], float]) -> None:
+        self.seconds = seconds
+        self._clock = clock
+        self._start = None if seconds is None else clock()
+
+    def remaining(self) -> float | None:
+        """Seconds left, ``None`` when there is no budget; at or below 0 when spent."""
+        if self.seconds is None:
+            return None
+        return self.seconds - (self._clock() - self._start)
+
+    def spent(self) -> bool:
+        remaining = self.remaining()
+        return remaining is not None and remaining <= 0
+
+    @property
+    def reason(self) -> str:
+        return (
+            f"the sweep's budget of {self.seconds:g} s was spent; the rows it did not "
+            f"reach are left for python -m src.scripts.enrichment_sweep"
+        )
 
 
 def _number(value: Any) -> int | float | None:
@@ -572,21 +686,77 @@ def _resolve_key(api_key: str | None) -> str | None:
     return key or None
 
 
-def _fetch_sync(client: httpx.Client, key: str, generation_id: str) -> _Answer:
+def _fetch_sync(
+    client: httpx.Client, key: str, generation_id: str, allowance: _Budget,
+    report: SweepReport,
+) -> _Answer:
+    """
+    One fetch, counted in ``report.fetched`` when, and only when, its request
+    is made. Under a budget, each phase's timeout is ``min(FETCH_TIMEOUT,
+    remaining)`` — which replaces the client's own timeout, the same
+    ``FETCH_TIMEOUT`` for the client the sweep builds — and a timeout the
+    budget shrank is :data:`CUT`, not the row's failure; one at the full
+    ``FETCH_TIMEOUT`` is the row's, as before. A budget already spent is
+    :data:`CUT` with no request made and none counted. This is the only check
+    in front of a control's request; in front of a row's, the loop checks
+    first, and this one catches a budget spent between the two reads (review
+    round 1 of #516, G3).
+    """
+    remaining = allowance.remaining()
+    if remaining is None:
+        kwargs: dict[str, Any] = {}
+        shrunk = False
+    elif remaining <= 0:
+        # No request: httpx would be handed a negative timeout (review of #468).
+        return CUT
+    else:
+        kwargs = {"timeout": min(FETCH_TIMEOUT, remaining)}
+        shrunk = remaining < FETCH_TIMEOUT
+    report.fetched += 1
     try:
-        response = client.get(GENERATION_URL, params={"id": generation_id}, headers=_headers(key))
+        response = client.get(
+            GENERATION_URL, params={"id": generation_id}, headers=_headers(key), **kwargs
+        )
+    except httpx.TimeoutException as exc:
+        return CUT if shrunk else _read(generation_id, None, exc)
     except httpx.RequestError as exc:
         return _read(generation_id, None, exc)
     return _read(generation_id, response, None)
 
 
-async def _fetch_async(client: httpx.AsyncClient, key: str, generation_id: str) -> _Answer:
+async def _fetch_async(
+    client: httpx.AsyncClient, key: str, generation_id: str, allowance: _Budget,
+    report: SweepReport,
+) -> _Answer:
+    """
+    One fetch, counted in ``report.fetched`` when its request is begun. Under a
+    budget, under ``asyncio.timeout(remaining)``, whose own expiry is
+    :data:`CUT`; any other cancellation — a Ctrl-C at exit — propagates, since
+    ``asyncio.timeout`` converts only its own. A budget already spent is
+    :data:`CUT` with no request begun and none counted, as on the sync path:
+    ``asyncio.timeout`` of a spent deadline cancels only at the fetch's first
+    suspension, so the request is begun, and against a transport that does
+    not suspend before answering it is made and answered (measured against
+    ``httpx.MockTransport`` with a deadline of 0 s and of −1 s, review round 2
+    of #516).
+    """
+    remaining = allowance.remaining()
+    if remaining is not None and remaining <= 0:
+        return CUT
+    report.fetched += 1
+    # With no budget, ``asyncio.timeout(None)``: a deadline that never expires.
+    cutoff = asyncio.timeout(remaining)
     try:
-        response = await client.get(
-            GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
-        )
+        async with cutoff:
+            response = await client.get(
+                GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
+            )
     except httpx.RequestError as exc:
         return _read(generation_id, None, exc)
+    except TimeoutError:
+        if cutoff.expired():
+            return CUT
+        raise
     return _read(generation_id, response, None)
 
 
@@ -596,12 +766,18 @@ def sweep_sync(
     passes: int,
     client: httpx.Client | None = None,
     api_key: str | None = None,
+    budget: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> SweepReport:
     """
     Up to ``passes`` passes through ``log``'s working set, on a sync client.
     ``client`` and ``api_key`` default to a fresh client and the configured
-    key; tests pass both. Raises nothing the repository or ``httpx`` does not.
+    key; tests pass both. ``budget`` is seconds of ``clock`` from the sweep's
+    start, or none (#468): the seam's exit sweep passes :data:`EXIT_BUDGET`,
+    the standalone command nothing. Raises nothing the repository or
+    ``httpx`` does not.
     """
+    allowance = _Budget(budget, clock)
     report = SweepReport()
     key = _resolve_key(api_key)
     if key is None:
@@ -616,31 +792,50 @@ def sweep_sync(
     newest: str | None = NEWEST
     try:
         for _ in range(passes):
+            if allowance.spent():
+                report.stopped = allowance.reason
+                break
             rows = log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
+                if allowance.spent():
+                    this.stop = allowance.reason
+                    break
                 answer = NO_ID
                 if _askable(generation_id):
-                    report.fetched += 1
-                    answer = _fetch_sync(client, key, generation_id)
+                    answer = _fetch_sync(client, key, generation_id, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                        break
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()
                 if control is NEWEST:
                     if newest is NEWEST or newest is None:
+                        # A read for a control a spent budget would cut
+                        # (review round 3 of #516, R3-4).
+                        if allowance.spent():
+                            this.stop = allowance.reason
+                            break
                         newest = log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:
-                    report.fetched += 1
-                    if not this.judge_control(control, _fetch_sync(client, key, control)):
+                    answer = _fetch_sync(client, key, control, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                        break
+                    if not this.judge_control(control, answer):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
-                    report.fetched += 1
-                    this.judge_control(control, _fetch_sync(client, key, control))
+                    answer = _fetch_sync(client, key, control, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                    else:
+                        this.judge_control(control, answer)
             this.close()
             landed = log.enrich_attempts(this.writes)
             if not _after_pass(rows, this, landed, report):
@@ -657,8 +852,11 @@ async def sweep_async(
     passes: int,
     client: httpx.AsyncClient | None = None,
     api_key: str | None = None,
+    budget: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> SweepReport:
     """:func:`sweep_sync`, on an async client and an async repository."""
+    allowance = _Budget(budget, clock)
     report = SweepReport()
     key = _resolve_key(api_key)
     if key is None:
@@ -673,31 +871,50 @@ async def sweep_async(
     newest: str | None = NEWEST
     try:
         for _ in range(passes):
+            if allowance.spent():
+                report.stopped = allowance.reason
+                break
             rows = await log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
+                if allowance.spent():
+                    this.stop = allowance.reason
+                    break
                 answer = NO_ID
                 if _askable(generation_id):
-                    report.fetched += 1
-                    answer = await _fetch_async(client, key, generation_id)
+                    answer = await _fetch_async(client, key, generation_id, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                        break
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
                 control = this.control()
                 if control is NEWEST:
                     if newest is NEWEST or newest is None:
+                        # A read for a control a spent budget would cut
+                        # (review round 3 of #516, R3-4).
+                        if allowance.spent():
+                            this.stop = allowance.reason
+                            break
                         newest = await log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:
-                    report.fetched += 1
-                    if not this.judge_control(control, await _fetch_async(client, key, control)):
+                    answer = await _fetch_async(client, key, control, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                        break
+                    if not this.judge_control(control, answer):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
-                    report.fetched += 1
-                    this.judge_control(control, await _fetch_async(client, key, control))
+                    answer = await _fetch_async(client, key, control, allowance, report)
+                    if answer is CUT:
+                        this.stop = allowance.reason
+                    else:
+                        this.judge_control(control, answer)
             this.close()
             landed = await log.enrich_attempts(this.writes)
             if not _after_pass(rows, this, landed, report):

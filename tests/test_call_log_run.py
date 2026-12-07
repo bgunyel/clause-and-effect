@@ -1340,16 +1340,18 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
     awaited sweep, the sync one through ``SyncCallLog``. One pass at exit,
     because an exit is not where a backlog is cleared; the standalone command
     is. That the hook runs on a normal exit only is the lifecycle tests' above.
+    Under the exit budget of 45 s (#468), so a slow generation endpoint cannot
+    hold the exit.
     """
     from src.db import sweep
 
     calls = []
 
-    async def sweep_async(log, *, passes):
-        calls.append((type(log).__name__, passes))
+    async def sweep_async(log, *, passes, budget):
+        calls.append((type(log).__name__, passes, budget))
 
-    def sweep_sync(log, *, passes):
-        calls.append((type(log).__name__, passes))
+    def sweep_sync(log, *, passes, budget):
+        calls.append((type(log).__name__, passes, budget))
 
     monkeypatch.setattr(sweep, "sweep_async", sweep_async)
     monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
@@ -1359,7 +1361,7 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
     else:
         seam._sweep_sync()
 
-    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1)]
+    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1, 45.0)]
 
 
 # --------------------------------------------------------------------------
@@ -1701,12 +1703,12 @@ def test_an_exit_sweep_that_raises_is_logged_as_before_and_httpx_comes_back(
 
     seen = []
 
-    def raises(log, *, passes):
+    def raises(log, *, passes, budget):
         seen.append(logging.getLogger("httpx").level)
         raise RuntimeError("the sweep raised")
 
-    async def raises_async(log, *, passes):
-        raises(log, passes=passes)
+    async def raises_async(log, *, passes, budget):
+        raises(log, passes=passes, budget=budget)
 
     monkeypatch.setattr(sweep, "sweep_sync", raises)
     monkeypatch.setattr(sweep, "sweep_async", raises_async)

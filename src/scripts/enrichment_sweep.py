@@ -3,7 +3,9 @@ Complete pending ``llm_attempt`` rows from OpenRouter's generation endpoint.
 
 The standalone half of decision 18 (#436): every entry point sweeps one pass at
 exit, and this mops up what those left — rows still inside the endpoint's lag
-when their process exited, or a backlog one pass did not reach. Re-runnable at
+when their process exited, or a backlog one pass did not reach, or one an
+exit's budget cut short (#468). It sweeps with no budget, since clearing a
+backlog is its job; the exit pass it runs afterwards has one. Re-runnable at
 any time and as often as wanted: the working set is global, stamped rows leave
 it, and a row looked at in the last 60 s is held back by the floor, so a second
 run started after the first has finished fetches nothing it already asked. Two
