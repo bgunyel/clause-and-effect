@@ -2011,8 +2011,11 @@ cost trade 1 avoids for a 400 that got its body. None has been seen live.
 The query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather
 than equalling it: the floor is query-only, because `now() - interval` is not
 immutable and Postgres refuses it in an index predicate, so the index keeps the
-predicate it was created with. The id disjunction is in both, spelled the
-same way, since revision `9e4a467c0d21` (#467). Both constants are spelled inline, so a
+predicate it was created with. The id disjunction is in both since revision
+`9e4a467c0d21` (#467), equivalent rather than spelled alike: the compiled query
+renders the `OR` without inner parentheses, and the index text wraps the `AND`
+arm in them. That implication holds once the revision is applied; until then,
+the *Applied* row says what the live index does. Both constants are spelled inline, so a
 compiled-SQL test reads them and a 60 s → 60 h or 24 h → 24 s mutation goes
 red.
 
@@ -2812,7 +2815,8 @@ match, and no number was spent.
 - **The sweep's index is proven eligible, not chosen at scale.** The live
   `EXPLAIN` of `pending_enrichment` (2026-11-30, #431) ran on an empty
   `llm_attempt`. It shows that the query's `WHERE` implies the partial index's
-  predicate. It does not show what the planner picks once the table holds rows
+  predicate — the body-id query of that date. The widened query of #467 does
+  not imply the live index until `9e4a467c0d21` is applied (*Applied* row). It does not show what the planner picks once the table holds rows
   and statistics. Nor does it bound the `Sort`: the index is keyed on
   `llm_server` alone, so every pending row for that server is read and sorted
   — on `last_enrich_attempt_at NULLS FIRST, started_at` since #436's review

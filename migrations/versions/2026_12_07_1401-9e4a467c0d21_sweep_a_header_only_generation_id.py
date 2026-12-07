@@ -10,7 +10,9 @@ no response (``generation_id IS NULL AND generation_id_header IS NOT NULL AND
 http_status IS NULL``): the status line and headers arrived and the body read
 raised. ``ix_llm_attempt_pending_enrichment``'s predicate was the body-id arm
 alone, which the widened ``WHERE`` no longer implies, so this revision drops
-the index and creates it with the query's disjunction, spelled the same way.
+the index and creates it with the query's disjunction. Equivalent, not spelled
+alike: the compiled query's ``OR`` has no inner parentheses and this text wraps
+the ``AND`` arm in them, which parses to the same expression.
 Nothing else changes: the 60 s floor stays out of the index, because ``now()``
 is not immutable, and the key is still ``llm_server``.
 

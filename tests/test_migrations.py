@@ -661,6 +661,24 @@ def test_the_predicate_standing_after_the_chain_carries_the_header_arm():
     assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == HEADER_PREDICATE
 
 
+def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
+    """
+    What the chain up to the map revision builds, which is what the live
+    instance holds and what the header revision's downgrade must restore.
+    Before #467 the fold of the whole chain was pinned to this literal; once
+    the header revision joined the chain, that fold became the header
+    predicate, and nothing held what ``f5c1763874f3`` created: an upgrade to
+    ``6c0e1d2a9b47`` could build a different index with every test green
+    (review round 2 of #514, G1, measured). The header revision's
+    ``drop_index`` literal does not stand in for this: ``DROP INDEX`` never
+    reads it.
+    """
+    chain = _chain()
+    upto_map = chain[: chain.index(_revision_file(MAP_REVISION)) + 1]
+    standing = _fold([_op_calls(_module(path), "upgrade") for path in upto_map])[1]
+    assert standing["ix_llm_attempt_pending_enrichment"] == BODY_ID_PREDICATE
+
+
 def test_the_attempt_run_id_index_is_named_by_the_convention():
     assert "ix_llm_attempt_run_id" in _created_indexes()
 

@@ -603,12 +603,15 @@ class LlmAttempt(Base):
         # pending row may be re-asked. The query's `WHERE` implies this one,
         # which is all a partial index needs.
         #
-        # **The id disjunction is the query's, word for word** (#467): a body
-        # id, or a header id on a row with no response. Spelled identically so
-        # that implication needs no reasoning about how two different ORs
-        # relate; no differently spelled predicate was tried. `EXPLAIN` on a
-        # throwaway Postgres 17.4 read this index chosen, the disjunction
-        # gone from `Filter` (design doc footer, 2026-12-07). Changed by revision
+        # **The id disjunction is the query's, equivalent and not spelled
+        # alike** (#467): a body id, or a header id on a row with no response.
+        # The compiled query renders the `OR` with no inner parentheses
+        # (`test_db_repos.py`'s literal); this text wraps the `AND` arm in
+        # them. `AND` binds tighter than `OR`, so the two parse to the same
+        # expression, and `pg_indexes` reads it back in Postgres's own form.
+        # Comparing the strings for drift finds a mismatch that is none.
+        # `EXPLAIN` on a throwaway Postgres 17.4 read this index chosen, the
+        # disjunction gone from `Filter` (design doc footer, 2026-12-07). Changed by revision
         # `9e4a467c0d21`, whose downgrade restores the body-id-only predicate.
         Index(
             "ix_llm_attempt_pending_enrichment",

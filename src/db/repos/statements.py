@@ -464,9 +464,13 @@ def _fetchable_id():
     both is fetched by its body id. Labelled ``generation_id``, the name the
     sweep and the repositories have always read, so neither changed.
 
-    ``coalesce`` falls back on null only, not on an empty string: a body id
-    written as ``''`` is fetched as ``''`` and its header id is never asked.
-    That row is #469's, which is open; nothing here works around it.
+    ``coalesce`` falls back on null only, not on an empty string: a row whose
+    body id was written as ``''`` is selected with ``''``, and its header id
+    is never asked. Nor is ``''``: ``sweep._askable`` refuses it, so the row
+    takes ``NO_ID`` (*an empty generation id, not asked*), is deferred, and
+    past the bound is stamped ``UNREACHABLE`` once the endpoint answers a
+    later fetch. That row is #469's, which is open; nothing here works
+    around it.
     """
     attempt = LlmAttempt.__table__.c
     return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(
@@ -523,8 +527,10 @@ def _awaiting_enrichment(llm_server: str):
 
     ``generation_id IS NULL`` in the second arm is implied by the first arm
     failing, and is spelled so that each arm reads as one shape of row. The
-    partial index ``ix_llm_attempt_pending_enrichment`` carries the same
-    disjunction, so the query's ``WHERE`` still implies the index's.
+    partial index ``ix_llm_attempt_pending_enrichment`` carries an
+    equivalent disjunction at head, so the query's ``WHERE`` implies the
+    index's once revision ``9e4a467c0d21`` is applied; until then see the
+    design doc's *Applied* row.
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -565,7 +571,10 @@ def newest_pending(llm_server: str) -> Select:
     and header ids agreed on all 7 attempts carrying both
     (``reads.IdAgreement``), so a header id has the body id's format; and an
     unknown well-formed id, read live on 2026-12-01, answered exactly
-    *Generation <id> not found*, only a malformed one drawing a 400.
+    *Generation <id> not found*, only a malformed one drawing a 400. If
+    that newest row is a header-only one answered abnormally, it is the wedge
+    ``src.db.sweep``'s module docstring names: every sweep that meets a head
+    pair of failures stops until a newer row is written, which any run does.
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -590,7 +599,8 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     clock; minutes of skew against a 24 h bound move nothing.
 
     The predicate **implies** ``ix_llm_attempt_pending_enrichment`` rather than
-    matching it: the 60 s rate floor is in the query and deliberately not in the
+    matching it, once revision ``9e4a467c0d21`` is applied (until then see the
+    design doc's *Applied* row): the 60 s rate floor is in the query and deliberately not in the
     index. ``now() - interval`` is not immutable, so Postgres refuses it in an
     index predicate — and the index's job, keeping the working set proportional
     to pending rows, is unaffected by how often a pending row may be re-asked.
