@@ -2039,24 +2039,30 @@ again*, and a row that is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
 
 **The exit pass runs under a wall-clock budget, the command under none**
-(#468). `FETCH_TIMEOUT` (10 s) bounds each phase of a fetch, not the fetch,
-and nothing bounded a pass, so an endpoint answering each phase just inside the
+(#468). `FETCH_TIMEOUT` (10 s) bounds each phase of a fetch, not the fetch, and
+nothing bounded a pass, so an endpoint answering each phase just inside the
 limit could hold any entry point's exit, the product CLI's and
 `index_documents`'s included, for minutes after its work was done. The seam now
 passes `sweep.EXIT_BUDGET`, 45 s on a monotonic clock from the sweep's start,
 derived from a timing (`docs/eval-reports/2026-12-07-generation-fetch-timing`).
 An exit pass asks up to 100 distinct rows, so it pays first lookups: a record
-asked again is cached at about 0.04 s, and is not what an exit pays. The
-slowest first fetch of a client, which pays the connect, took 2.13 s; the 42
-cold record fetches after it averaged 0.3915 s, the slower of the two answers
-(the 404s averaged 0.26 s, n=150). A pass of 100 cold records is
-2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s; controls ask an id just
-answered, which the cache serves, and are not budgeted. The budget is checked
-before each fetch and bounds the
-one in flight — `asyncio.timeout` on the async path, each phase's timeout
-shrunk to what is left on the sync one — and **a fetch it cuts is neither an
-answer nor a failure**: its row is written nothing, and a failure waiting for
-it as a control stays deferred, so the budget never stamps a row
+asked again is cached at about 0.04 s, and is not what an exit pays. A client's
+first cold fetch was slower than the rest, 0.52 s to 2.13 s, median 0.61 s
+(n=7) against 0.32 s after it, and not for the connect: two runs' first
+fetches, of cached records on a new client, took 0.08 s and 0.14 s, connect
+included. The 42 cold record fetches after the first averaged 0.3915 s, the
+slower of the two answers (the 404s averaged 0.26 s, n=150). A pass of 100 cold
+records, one first fetch at the slowest seen and 99 at that mean, comes to 2.13
+s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. **Controls are knowingly left
+out of it**: one is asked only after two failures, and it is a first lookup
+like a row — the newest pending row or a later one, or the last id answered,
+which can be a 404, and 404s are not cached — so a pass with failures is cut
+sooner, which leaves rows pending and stamps none. The budget is checked in
+each fetch before its request, which is the only request counted as fetched,
+and bounds the one in flight — `asyncio.timeout` on the async path, each
+phase's timeout shrunk to what is left on the sync one — and **a fetch it cuts
+is neither an answer nor a failure**: its row is written nothing, and a failure
+waiting for it as a control stays deferred, so the budget never stamps a row
 `UNREACHABLE`. The pass commits what it had, no pass follows, and the exit's
 *Enrichment sweep* line says *Stopped: the sweep's budget of 45 s was spent*.
 Only the budget's own expiry is a cut; a Ctrl-C still propagates. **The trade,

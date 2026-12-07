@@ -12,7 +12,9 @@ timing.
 made one after another on it, and each answer read by the sweep's own
 ``_read``, so the answer kinds recorded are the ones the sweep would act on.
 The first fetch pays the connect and the TLS handshake, which every exit sweep
-pays once, so it is reported apart as well as in the whole.
+pays once, so it is reported apart as well as in the whole. On 2026-12-07 that
+was small: a run's first fetch of a cached record took 0.08 s and 0.14 s,
+connect included. A first *cold* fetch was slower, for a reason not found.
 
 **The ids.** The seven generation ids archived on 2026-09-05
 (``docs/eval-reports/2026-09-05-openrouter-body-observations``), whatever the
@@ -31,8 +33,10 @@ the three runs of 2026-12-07 asked the same 50 three times, and their 404s did
 not get faster (median 0.26 s, 0.23 s, 0.24 s), so no cache shows there.
 
 **Read-only and unbilled**: a generation lookup is not a generation. Run it with
-the call log off, so the exit sweep does not run against the live log and the
-socket patch is not on the wire being timed:
+the call log off, so the exit sweep does not run against the live log; with it
+on, the script refuses before it enters the seam. The seam is entered with
+``capture_attempts=False``, so no socket patch is on the wire being timed
+either way:
 
     DB_URL= uv run python -m scripts.probe_generation_fetch_timing \\
         --out-dir docs/eval-reports/2026-12-07-generation-fetch-timing
@@ -77,6 +81,15 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.n < 1:
         ap.error("--n must be at least 1")
+    # Before the seam, not inside it: the seam's normal exit sweeps the log, so
+    # a refusal from inside would still run the exit sweep against the live log
+    # it names (review round 1 of #516, G4). The patch is off either way
+    # (``capture_attempts=False``).
+    from src.db.engine import is_enabled
+
+    if is_enabled():
+        ap.error("the call log is enabled: rerun with DB_URL= so that no exit sweep "
+                 "runs against the live log")
     return args
 
 
@@ -110,13 +123,9 @@ def summary(values: List[float]) -> Dict[str, Any]:
     }
 
 
-def main(args: argparse.Namespace, *, logged: bool) -> int:
+def main(args: argparse.Namespace) -> int:
     from src.db import sweep
 
-    if logged:
-        logger.error("The call log is enabled: rerun with DB_URL= so the exit sweep does "
-                     "not run against the live log and no patch is on the timed wire.")
-        return 1
     key = sweep._resolve_key(None)
     if key is None:
         logger.error("No OPENROUTER_API_KEY.")
@@ -182,10 +191,9 @@ def main(args: argparse.Namespace, *, logged: bool) -> int:
 if __name__ == "__main__":
     import sys
 
-    # Parsed before the seam (#462); the seam sets up logging.
+    # Parsed, and the call log refused, before the seam (#462, #516's review);
+    # the seam sets up logging.
     arguments = parse_args()
     with call_log_run_sync(capture_attempts=False):
-        from src.db.engine import is_enabled
-
-        code = main(arguments, logged=is_enabled())
+        code = main(arguments)
     sys.exit(code)

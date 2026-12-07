@@ -69,29 +69,45 @@ across the three runs, which asked the same ids.
 | fetches | n | min | median | mean | max |
 |---|---|---|---|---|---|
 | cold record, all | 49 | 0.21 s | 0.33 s | 0.45 s | 2.13 s |
-| cold record, a client's first fetch (pays the connect) | 7 | 0.52 s | 0.61 s | — | 2.13 s |
+| cold record, a client's first fetch | 7 | 0.52 s | 0.61 s | — | 2.13 s |
 | cold record, after the first | 42 | — | 0.32 s | 0.3915 s | 1.84 s |
 | the endpoint's 404 | 150 | 0.20 s | 0.24 s | 0.26 s | 0.55 s |
 | cached record (repeat ask) | 143 | 0.03 s | 0.04 s | — | 0.29 s |
 
 The cold records are the first ask of each archived id in run 1 (7) and the six
 rounds (42). Round means, a client's first fetch included: 0.43, 0.33, 0.72,
-0.39, 0.37, 0.63, 0.31 s. The slowest round's fetches after its first averaged
+0.39, 0.36, 0.63, 0.31 s. The slowest round's fetches after its first averaged
 0.74 s.
 
 ## The budget
 
 An exit pass asks up to `PASS_LIMIT` = 100 distinct rows on one client, so every
-row fetch is a first lookup. A record is the slower of the two answers. One
-client's first fetch pays the connect, and the slowest such fetch took 2.13 s.
-The other 99 are timed at the cold mean after the first fetch, 0.3915 s:
+row fetch is a first lookup. A record is the slower of the two answers.
+
+A client's first cold fetch was slower than the rest: 0.52 s to 2.13 s,
+median 0.61 s, against a median of 0.32 s after it, and the slowest of its
+seven in five of the seven groups (run 1 and the six rounds). That is not the
+connect. Runs 2 and 3 each opened a new client, and their first fetches, of
+records the cache already held, took 0.0761 s and 0.1368 s, connect included.
+Why a first cold fetch is slower was not found. The budget takes one first
+fetch at the slowest seen, 2.13 s, and the other 99 at the cold mean after the
+first fetch, 0.3915 s:
 
 **2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to `EXIT_BUDGET = 45.0`.**
 
-A control fetch asks an id the pass has just answered, which the cache serves at
-about 0.04 s, so controls are not budgeted. A pass at the mean cold rate is not
-cut. One at the slowest round's rate (0.74 s a fetch) is cut at about 60 rows,
-and its remaining rows are left for the next exit or the standalone command.
+The mean of all 49 cold fetches, 0.4531 s, gives 45.3 s for 100. That mean
+counts seven first fetches in 49, where a pass makes one in 100.
+
+**Controls are knowingly left out of the budget.** A control is asked only
+after two failures in a row, so a healthy pass asks none. A pass with failures
+asks one per pair, up to 50, and each is a first lookup like a row. It is
+either the newest pending row or a later row, not yet asked in the pass, or the
+last id the pass answered, which can be a 404, and the 404s show no cache. Such
+a pass is cut sooner, and its remaining rows stay pending with nothing stamped.
+
+A pass at the mean cold rate is not cut. One at the slowest round's rate
+(0.74 s a fetch) is cut at about 60 rows, and its remaining rows are left for
+the next exit or the standalone command.
 The derivation is restated next to the constant in `src/db/sweep.py`.
 
 ## What this does not show

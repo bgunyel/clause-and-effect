@@ -2186,6 +2186,9 @@ def test_a_budget_spent_while_failures_wait_for_their_control_defers_them(flavou
     assert endpoint.asked == [row[1] for row in rows if row[1] != "gen-later"]
     assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND), *waiting]]
     assert report.stopped == BUDGET_SPENT
+    # The control not made is not counted: the requests made, and no more
+    # (review round 1 of #516, G3).
+    assert report.fetched == (3 if where == "mid-pass" else 2)
 
 
 @pytest.mark.parametrize("where", ["mid-pass", "end-of-pass"])
@@ -2218,6 +2221,8 @@ def test_a_control_fetch_the_budget_cuts_leaves_its_failures_deferred(flavour, w
     assert endpoint.asked == asked
     assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND), *waiting]]
     assert report.stopped == BUDGET_SPENT
+    # A cut control was made, so it is counted.
+    assert report.fetched == (4 if where == "mid-pass" else 3)
 
 
 def test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_taken():
@@ -2275,15 +2280,20 @@ def test_an_outer_cancellation_of_a_budgeted_async_sweep_still_propagates():
     assert log.written == []
 
 
-def test_a_sync_budget_spent_after_the_loops_check_makes_no_request():
+def test_a_budget_spent_after_the_loops_check_makes_no_request_and_counts_none(flavour):
     """
     The loop checks the budget, then the fetch reads it again; if it ran out
-    in between, ``httpx`` would be handed a negative timeout (review of #468).
-    Here the clock moves on its second read of the row: the fetch is a cut,
-    with no request made, and the row gets no write.
+    in between, the sync path's ``httpx`` would be handed a negative timeout
+    (review of #468), and the async path's ``asyncio.timeout`` would begin a
+    request only to cancel it. Here the clock moves on its second read of the
+    row: the fetch is a cut, with no request made and none counted (review
+    round 1 of #516, G3), and the row gets no write.
     """
     class Jumps(Clock):
-        """Reads 1000 until its fourth read, then 1031: the fetch's own read."""
+        """
+        Reads 1000 until its fourth read, the fetch's own, then 1030: the
+        budget spent to the exact second, the boundary of the fetch's check.
+        """
 
         def __init__(self):
             super().__init__()
@@ -2291,13 +2301,73 @@ def test_a_sync_budget_spent_after_the_loops_check_makes_no_request():
 
         def __call__(self):
             self.reads += 1
-            return 1031.0 if self.reads >= 4 else self.now
+            return 1030.0 if self.reads >= 4 else self.now
 
     endpoint = Endpoint({"gen-a": (200, RECORD)})
     log, report = run_sweep(
-        "sync", [[(OLD_FOUND, "gen-a", True)]], endpoint, budget=30.0, clock=Jumps()
+        flavour, [[(OLD_FOUND, "gen-a", True)]], endpoint, budget=30.0, clock=Jumps()
     )
 
     assert endpoint.requests == []
     assert log.written == [[]]
     assert report.stopped == BUDGET_SPENT
+    assert report.fetched == 0
+
+
+def test_a_sync_timeout_with_exactly_fetch_timeout_left_is_the_rows_failure():
+    """
+    The boundary of *shrunk*: with exactly ``FETCH_TIMEOUT`` left, the phase
+    timeout is ``FETCH_TIMEOUT`` itself, which the budget did not shrink, so a
+    timeout is the row's failure, judged by the control and stamped
+    ``UNREACHABLE`` — not a cut (review round 1 of #516, M3).
+    """
+    clock = Clock()
+    endpoint = Ticking(
+        {"gen-a": (200, RECORD), "gen-slow": httpx.ReadTimeout("read timed out")},
+        clock, {"gen-a": [20.0, 0.0]},
+    )
+    rows = [(OLD_FOUND, "gen-a", True), (OLD_404, "gen-slow", True)]
+
+    log, report = run_sweep("sync", [rows], endpoint, budget=30.0, clock=clock)
+
+    assert timeouts(endpoint)[1] == {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}
+    assert endpoint.asked == ["gen-a", "gen-slow", "gen-a"]
+    assert outcomes(log) == [[
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (OLD_404, EnrichmentOutcome.UNREACHABLE),
+    ]]
+    assert report.stopped is None
+
+
+def test_a_budget_spent_to_the_exact_second_is_spent(flavour):
+    """
+    No time left is spent, not some: a full pass whose last fetch lands the
+    clock exactly on the budget runs no second pass, whose working set is never
+    read (review round 1 of #516, M7).
+    """
+    clock = Clock()
+    rows = [(uuid.UUID(int=i), f"gen-{i}", True) for i in range(100)]
+    endpoint = Ticking({f"gen-{i}": (200, RECORD) for i in range(100)}, clock, {"gen-99": 30.0})
+
+    log, report = run_sweep(
+        flavour, [rows, rows], endpoint, passes=2, budget=30.0, clock=clock
+    )
+
+    assert log.asked == [("openrouter", 100)]
+    assert (report.passes, report.fetched, report.stopped) == (1, 100, BUDGET_SPENT)
+
+
+def test_a_row_with_no_id_after_the_budget_is_spent_is_written_nothing(flavour):
+    """
+    The row loop's own check, which the fetch's check stands behind for
+    every row that is asked: a row with an empty id is never asked, so only
+    the loop's check keeps it from being taken as a failure once the budget
+    is spent — and deferred, a look the pass did not take.
+    """
+    clock = Clock()
+    endpoint = Ticking({"gen-a": (200, RECORD)}, clock, {"gen-a": 31.0})
+    rows = [(OLD_FOUND, "gen-a", True), (ROW_4, "", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, budget=30.0, clock=clock)
+
+    assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND)]]
+    assert (report.fetched, report.deferred, report.stopped) == (1, 0, BUDGET_SPENT)
