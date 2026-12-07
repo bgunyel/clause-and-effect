@@ -1980,15 +1980,21 @@ and interruptible: an interrupted pass never commits, so it degrades to *run it
 again*, and a row that is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
 
-**Its fetches log nothing below WARNING** (#466). `httpx` logs one
+**Its fetches log no `httpx` line below WARNING** (#466). `httpx` logs one
 `HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
 over 100 pending rows printed 101 lines — measured at #466's triage, with a
 fake log and `httpx.MockTransport` — between the entry point's output and the
 exit report. Both the exit pass and the standalone command run the sweep
 inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
 `httpx` logger at WARNING or above and puts its level back afterwards, raised
-or not; `httpx` has no logger per client to configure instead. The sweep's own
-report line and warnings come from its own logger and are unchanged.
+or not; `httpx` has no logger per client to configure instead. `httpcore` is
+left alone: it is its own logger, not a child of `httpx`, and it logs at DEBUG
+only, so it is silent at the INFO every entry point runs at — but under a root
+at DEBUG, which `setup_logging(level=…)` accepts and no caller passes, a fetch
+in the block still prints its connection events, 12 for one request against a
+local server (measured in #513's review round 2, and again by its fixer). The
+sweep's own report line and warnings come from its own logger and are
+unchanged.
 Requests made outside a sweep still log their line — an entry point's body's,
 made and waited for before the exit pass — but not one made during the block
 by a task or thread the body left running, since the logger is the process's;

@@ -114,7 +114,7 @@ def test_the_level_asked_for_is_the_level_set():
 
 
 # --------------------------------------------------------------------------
-# quiet_httpx (#466): the sweep's fetches below WARNING, and nothing else
+# quiet_httpx (#466): `httpx` at WARNING or above for the block, and back after it
 # --------------------------------------------------------------------------
 
 
