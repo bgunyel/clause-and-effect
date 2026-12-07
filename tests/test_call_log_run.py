@@ -18,6 +18,7 @@ Expected values are literals: the log lines, the order of events, the values
 handed to ``finish_run``.
 """
 import asyncio
+import io
 import logging
 import sys
 import traceback
@@ -39,6 +40,7 @@ from src.db.capture.context import (
 )
 from src.db.models import LlmRun
 from src.db.repos import LEDGER, call_log, reset_ledger
+from src.db.repos.statements import EnrichmentLanded
 from src.db.repos import ledger as ledger_module
 from src.llm.call import llm_call, llm_call_sync
 
@@ -47,6 +49,10 @@ WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
 ORIGINAL_ASYNC_SEND = httpx.AsyncClient.send
 ORIGINAL_SYNC_SEND = httpx.Client.send
+# Taken before any fixture replaces them, for the tests that run the real ones.
+REAL_SETUP_LOGGING = logging_setup.setup_logging
+REAL_SWEEP_ASYNC = seam._sweep_async
+REAL_SWEEP_SYNC = seam._sweep_sync
 
 
 @pytest.fixture(autouse=True)
@@ -1564,3 +1570,146 @@ def test_a_seam_check_that_failed_once_silences_the_warning_for_good(
     assert structured_records(caplog) == [
         ("WARNING", "Could not check for the call log seam (RuntimeError: a transient defect)."),
     ]
+
+
+# --------------------------------------------------------------------------
+# The exit sweep's fetches are quiet (#466)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def swept_for_real(enabled, monkeypatch):
+    """
+    The real exit sweep in place of ``enabled``'s recorder, over three young
+    rows the generation endpoint answers with its own 404, and the real
+    ``setup_logging`` on a stream the test reads. Every client the sweep or the
+    body builds is answered by ``endpoint`` at its default transport; the key
+    is a literal. ``httpx`` starts at NOTSET, the level nothing configured gives it.
+    """
+    def endpoint(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "openrouter.ai":
+            gid = request.url.params["id"]
+            return httpx.Response(
+                404, json={"error": {"message": f"Generation {gid} not found", "code": 404}}
+            )
+        return httpx.Response(200, json={})
+
+    rows = [
+        (uuid.UUID(f"aaaaaaaa-0000-4000-8000-00000000000{n}"), f"gen-{n}", False)
+        for n in (1, 2, 3)
+    ]
+
+    class Log:
+        def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+        def newest_pending(self, llm_server):
+            return None
+
+        def enrich_attempts(self, writes):
+            return EnrichmentLanded(len(writes))
+
+    class AsyncLog(Log):
+        async def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+        async def newest_pending(self, llm_server):
+            return None
+
+        async def enrich_attempts(self, writes):
+            return EnrichmentLanded(len(writes))
+
+    async def handle_async(self, request):
+        return endpoint(request)
+
+    from src.db import repos, sweep
+
+    monkeypatch.setattr(seam, "_sweep_async", REAL_SWEEP_ASYNC)
+    monkeypatch.setattr(seam, "_sweep_sync", REAL_SWEEP_SYNC)
+    monkeypatch.setattr(repos, "SyncCallLog", Log)
+    monkeypatch.setattr(repos, "AsyncCallLog", AsyncLog)
+    monkeypatch.setattr(sweep, "_api_key", lambda: "sk-or-test-key")
+    # At the default transport, so the client classes stay the ones the
+    # socket patch installs on.
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, r: endpoint(r))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    httpx_logger = logging.getLogger("httpx")
+    httpx_level = httpx_logger.level
+    httpx_logger.setLevel(0)
+    stream = io.StringIO()
+    root.handlers.clear()
+    REAL_SETUP_LOGGING(stream=stream)
+    yield stream
+    root.handlers.clear()
+    root.handlers.extend(handlers)
+    root.setLevel(level)
+    httpx_logger.setLevel(httpx_level)
+
+
+def messages(stream: io.StringIO) -> list[str]:
+    """Each line the handler wrote, without its time and level: ``HH:MM:SS LEVEL   ``."""
+    return [line[17:] for line in stream.getvalue().splitlines()]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_the_exit_sweep_prints_no_request_line_and_the_body_still_does(
+    swept_for_real, flavour
+):
+    """
+    #466: three fetches at exit printed three ``HTTP Request:`` lines between
+    the entry point's output and the exit report. Now the body's own request
+    line is there, the sweep's are not, and the sweep's report and the seam's
+    report are as they were. ``httpx`` is back at NOTSET afterwards.
+    """
+    def body():
+        with httpx.Client() as client:
+            client.get("https://example.test/body")
+
+    run_seam(flavour, body)
+
+    assert messages(swept_for_real) == [
+        'HTTP Request: GET https://example.test/body "HTTP/1.1 200 OK"',
+        "Enrichment sweep: 3 fetched in 1 pass — 0 found, 0 absent, 0 unreachable, "
+        "3 deferred; 3 writes committed.",
+        "Call log: nothing was written (no writes were attempted).",
+        "Call log seam: 0 requests matched, 1 passed through, 0 attempt rows written. "
+        "The exit sweep's 3 fetches passed through besides.",
+        "Call log: no judge call was made, so no case was checked.",
+        "Call log: no judge call was made, so no outer deadline was checked.",
+    ]
+    assert logging.getLogger("httpx").level == 0
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exit_sweep_that_raises_is_logged_as_before_and_httpx_comes_back(
+    swept_for_real, monkeypatch, flavour
+):
+    """
+    The seam's guard still logs the sweep's failure under its own label, and
+    the ``httpx`` level the sweep ran under — WARNING, seen from inside — is
+    NOTSET again after it.
+    """
+    from src.db import sweep
+
+    seen = []
+
+    def raises(log, *, passes):
+        seen.append(logging.getLogger("httpx").level)
+        raise RuntimeError("the sweep raised")
+
+    async def raises_async(log, *, passes):
+        raises(log, passes=passes)
+
+    monkeypatch.setattr(sweep, "sweep_sync", raises)
+    monkeypatch.setattr(sweep, "sweep_async", raises_async)
+
+    run_seam(flavour)
+
+    assert seen == [30]
+    assert logging.getLogger("httpx").level == 0
+    assert messages(swept_for_real)[0] == (
+        "Call log: the enrichment sweep failed (RuntimeError: the sweep raised)."
+    )

@@ -718,7 +718,8 @@ standard library.
   process's, though: root at INFO on stdout, so on an entry point that
   configured none of its own and `print`s its report, library INFO records —
   `httpx`'s line per request — land beside that report, enabled or not
-  (`src/logging_setup.py`; open question 1 of #450).
+  (`src/logging_setup.py`; open question 1 of #450). The exit sweep's own
+  fetches are the exception (#466, §*The enrichment sweep*).
 - **Normal exit.** `finish_run` if, and only if, the run row was written. It
   stamps `finished_at` and writes `llm_run.seam_matched` and `seam_unmatched`
   from the socket's counters on `RUN` — or null for both when the patch never
@@ -1978,6 +1979,17 @@ run, so any exit sweeps any process's pending rows. The sweep is idempotent
 and interruptible: an interrupted pass never commits, so it degrades to *run it
 again*, and a row that is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
+
+**Its fetches log nothing below WARNING** (#466). `httpx` logs one
+`HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
+over 100 pending rows printed 101 lines — measured at #466's triage, with a
+fake log and `httpx.MockTransport` — between the entry point's output and the
+exit report. Both the exit pass and the standalone command run the sweep
+inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
+`httpx` logger at WARNING or above and puts its level back afterwards, raised
+or not; `httpx` has no logger per client to configure instead. The sweep's own
+report line and warnings come from its own logger and are unchanged, and an
+entry point's own requests, made before the exit pass, still log their line.
 
 The sweep is **exhaustive** — no sampling draw, because a draw makes
 `enriched_at IS NULL` mean *unswept or never drawn* and needs a third state to
