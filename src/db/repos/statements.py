@@ -455,6 +455,72 @@ def defer_enrichment(attempt_id: uuid.UUID) -> Update:
     return update(LlmAttempt.__table__).where(_unstamped(attempt_id)).values(**_looked_at())
 
 
+def _fetchable_id():
+    """
+    The id a pending row is fetched by: the body's, or the header's when the
+    body carried none (#467). *Body first, header as fallback* is the read-side
+    rule ``LlmAttempt.generation_id_header`` states, and the sweep is the read
+    side it exists for; the argument order is that rule, so a row carrying
+    both is fetched by its body id. Labelled ``generation_id``, the name the
+    sweep and the repositories have always read, so neither changed.
+    """
+    attempt = LlmAttempt.__table__.c
+    return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(
+        "generation_id"
+    )
+
+
+def _awaiting_enrichment(llm_server: str):
+    """
+    The rule a row is pending by, shared by :func:`pending_enrichment` and
+    :func:`newest_pending` so the control is drawn from rows the working set
+    can hold. Unstamped, on the sweep's server, and either
+
+    - **a body id**, ``generation_id IS NOT NULL``, as #436 specified; or
+    - **a header id and no response** (#467): ``generation_id IS NULL AND
+      generation_id_header IS NOT NULL AND http_status IS NULL``. The socket
+      writes this shape when the status line and headers arrived and the body
+      read then raised — a ``ReadTimeout`` or ``RemoteProtocolError`` mid-body
+      — and the attempt may have been billed. Until #467 it never entered the
+      working set, so it was never fetched, stamped or counted.
+
+    **Whether a header-only id resolves at ``/api/v1/generation`` is
+    unobserved**, and nothing here depends on it. If it does not, the endpoint
+    answers *Generation <id> not found*: the row is deferred inside the
+    give-up bound and stamped ``ABSENT`` past it, which is a true record where
+    there was none. That the lookup succeeds is not claimed.
+
+    **Two header-only rows stay out, on purpose, and ``http_status IS NULL``
+    is what keeps them out.** The trades, taken knowingly:
+
+    1. **A 400.** It carries a header id, but #23's paired control measured
+       that the endpoint holds nothing for a 400'd generation. Taking it would
+       re-fetch a measured negative every sweep for 24 h before ``ABSENT``.
+    2. **A future ``stream=True`` caller's 200.** The socket writes it with a
+       status and the header id and no body id, since the caller reads the
+       body itself. No caller under ``src/`` streams today, and widening the
+       working set for one is a new issue's decision, not #467's.
+
+    ``generation_id IS NULL`` in the second arm is implied by the first arm
+    failing, and is spelled so that each arm reads as one shape of row. The
+    partial index ``ix_llm_attempt_pending_enrichment`` carries the same
+    disjunction, so the query's ``WHERE`` still implies the index's.
+    """
+    attempt = LlmAttempt.__table__.c
+    return (
+        attempt.enriched_at.is_(None),
+        or_(
+            attempt.generation_id.is_not(None),
+            and_(
+                attempt.generation_id.is_(None),
+                attempt.generation_id_header.is_not(None),
+                attempt.http_status.is_(None),
+            ),
+        ),
+        attempt.llm_server == llm_server,
+    )
+
+
 def newest_pending(llm_server: str) -> Select:
     """
     The generation id of the **newest** pending attempt: the sweep's control of
@@ -466,13 +532,15 @@ def newest_pending(llm_server: str) -> Select:
     inside the endpoint's lag, whose 404 is an answer. No floor: the control is
     a fetch and writes nothing, so how recently the row was asked is no reason
     to pass it over.
+
+    The rule and the id are :func:`pending_enrichment`'s (#467), so the
+    control can be any row the working set can hold, a header-only one
+    included, asked by the id that row would be asked by.
     """
     attempt = LlmAttempt.__table__.c
     return (
-        select(attempt.generation_id)
-        .where(attempt.enriched_at.is_(None))
-        .where(attempt.generation_id.is_not(None))
-        .where(attempt.llm_server == llm_server)
+        select(_fetchable_id())
+        .where(*_awaiting_enrichment(llm_server))
         .order_by(attempt.started_at.desc())
         .limit(1)
     )
@@ -481,6 +549,9 @@ def newest_pending(llm_server: str) -> Select:
 def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
     The sweep's working set: attempts with a generation id and no stamp, each
+    by the id it is fetched by — the body's, or the header's on a row that got
+    no response (:func:`_awaiting_enrichment` says which rows, and which two
+    header-only shapes stay out and why; #467) — and each
     with ``past_bound`` — whether it is older than :data:`GIVE_UP_AGE`, the
     give-up bound, which is **unmeasured** (see the constant). Judged here, by
     the database's clock against ``started_at``, so the sweep decides from a
@@ -526,14 +597,12 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     return (
         select(
             attempt.attempt_id,
-            attempt.generation_id,
+            _fetchable_id(),
             (attempt.started_at < func.now() - text(f"interval '{GIVE_UP_AGE}'")).label(
                 "past_bound"
             ),
         )
-        .where(attempt.enriched_at.is_(None))
-        .where(attempt.generation_id.is_not(None))
-        .where(attempt.llm_server == llm_server)
+        .where(*_awaiting_enrichment(llm_server))
         .where(
             or_(
                 attempt.last_enrich_attempt_at.is_(None),

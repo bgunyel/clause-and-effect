@@ -428,7 +428,8 @@ class LlmAttempt(Base):
     # DEPARTURE 3b. Not in the design's column list, but the design's own
     # enrichment query filters on it (`WHERE enriched_at IS NULL AND
     # generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
-    # floor on `last_enrich_attempt_at`) and it cannot come from a join: the
+    # floor on `last_enrich_attempt_at`, and since #467 a header-only arm) and
+    # it cannot come from a join: the
     # rows that most need filtering are exactly the ones with a null `call_id`.
     # The socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
@@ -454,6 +455,13 @@ class LlmAttempt(Base):
     # endpoint holds nothing for a 400'd generation (#23's paired control). Body
     # first, header as fallback, is a read-side constant; the two columns make
     # provenance structural, so there is no `_source` column here. No index.
+    # The sweep applies the rule since #467: it fetches
+    # `COALESCE(generation_id, generation_id_header)`, and takes a header-only
+    # row only when `http_status` is null — a raised body read. A header-only
+    # 400 stays out (the endpoint holds nothing for it), and so does a future
+    # `stream=True` caller's header-only 200 (`statements._awaiting_enrichment`).
+    # Whether a header-only id resolves at the endpoint is unobserved; one that
+    # does not is stamped `ABSENT` past the give-up bound.
     generation_id_header: Mapped[str | None] = mapped_column(String)
     # Who ran the machine, resolved by a documented precedence (#14):
     # `endpoints.available[].selected: true`, then the top-level `provider`.
@@ -508,7 +516,10 @@ class LlmAttempt(Base):
     # may still have been billed. Null **even when the status line arrived**
     # before the body read raised: such an attempt got no response the caller
     # could use, and R-g counts it as *no response* (#385 item 4, #432). The
-    # headers that did arrive still give `generation_id_header`.
+    # headers that did arrive still give `generation_id_header`, and the sweep
+    # looks a generation up by it when the body gave none (#467). A null here
+    # is what admits a header-only row to the working set, so a header-only
+    # 400, or a streamed 200, is never fetched.
     http_status: Mapped[int | None] = mapped_column(Integer)
     # The raised exception's qualified class name, verbatim — `httpx.ReadTimeout`
     # — and null on an attempt that got a response. Never classified at write
@@ -587,9 +598,19 @@ class LlmAttempt(Base):
         # refuses it here, and the index's job is unaffected by how often a
         # pending row may be re-asked. The query's `WHERE` implies this one,
         # which is all a partial index needs.
+        #
+        # **The id disjunction is the query's, word for word** (#467): a body
+        # id, or a header id on a row with no response. Spelled identically so
+        # that the query's `WHERE` implies it by equality and not through the
+        # planner's proof of one OR from another. Changed by revision
+        # `9e4a467c0d21`, whose downgrade restores the body-id-only predicate.
         Index(
             "ix_llm_attempt_pending_enrichment",
             "llm_server",
-            postgresql_where=text("enriched_at IS NULL AND generation_id IS NOT NULL"),
+            postgresql_where=text(
+                "enriched_at IS NULL AND (generation_id IS NOT NULL "
+                "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
+                "AND http_status IS NULL))"
+            ),
         ),
     )

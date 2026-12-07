@@ -551,6 +551,8 @@ def test_the_pending_set_implies_the_partial_index_predicate():
 
     assert "llm_attempt.enriched_at IS NULL" in compiled
     assert "llm_attempt.generation_id IS NOT NULL" in compiled
+    assert "llm_attempt.generation_id_header IS NOT NULL" in compiled
+    assert "llm_attempt.http_status IS NULL" in compiled
     assert "llm_attempt.llm_server = " in compiled
     assert "llm_attempt.last_enrich_attempt_at IS NULL" in compiled
     assert "now() - interval '60 seconds'" in compiled
@@ -567,13 +569,47 @@ def test_the_newest_pending_row_is_one_generation_id_by_age_with_no_floor():
     newest attempt still pending, so that it lies past any block of failing
     rows old enough to come first. No floor, because it is fetched and never
     written. The whole statement, as a literal.
+
+    Since #467 its rule and its id are the working set's, so the control can
+    be drawn from any row the working set can hold: a header-only row with
+    no response is pending, and it is asked by its header id.
     """
     assert sql(statements.newest_pending("openrouter")) == (
-        "SELECT llm_attempt.generation_id \nFROM llm_attempt \n"
-        "WHERE llm_attempt.enriched_at IS NULL AND llm_attempt.generation_id IS NOT NULL "
+        "SELECT coalesce(llm_attempt.generation_id, llm_attempt.generation_id_header) "
+        "AS generation_id \nFROM llm_attempt \n"
+        "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
+        "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
+        "AND llm_attempt.http_status IS NULL) "
         "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR "
         "ORDER BY llm_attempt.started_at DESC \n LIMIT %(param_1)s::INTEGER"
     )
+
+
+def test_the_pending_set_takes_a_header_only_row_that_got_no_response():
+    """
+    #467. *Body first, header as fallback* is the read-side rule the model
+    states for the two id columns, and the sweep is the read side it exists
+    for. A row whose status line and headers arrived and whose body read then
+    raised carries ``generation_id_header`` alone and ``http_status IS NULL``;
+    it is now pending. The whole ``WHERE`` up to the floor, as a literal.
+
+    Two header-only rows stay out, and the ``http_status IS NULL`` term is
+    what keeps them out: **a 400**, whose generation #23's paired control
+    measured the endpoint to hold nothing for, so taking it would re-fetch a
+    measured negative every sweep for 24 h; and **a future ``stream=True``
+    caller's 200**, which the socket writes with a status and the header id
+    and no body id — no caller under ``src/`` streams, and widening the set
+    for one is a new issue's decision.
+    """
+    compiled = sql(statements.pending_enrichment("openrouter", limit=10))
+
+    assert (
+        "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
+        "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
+        "AND llm_attempt.http_status IS NULL) "
+        "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR AND "
+        "(llm_attempt.last_enrich_attempt_at IS NULL OR "
+    ) in compiled
 
 
 def test_the_pending_set_is_ordered_least_recently_looked_at_first():
@@ -599,11 +635,17 @@ def test_the_pending_set_carries_the_give_up_verdict_with_the_bound_inline():
     clock against `started_at`, and selected beside each row so the sweep
     decides from a column and never from its own clock. Spelled inline for
     the floor's reason: a 24 h → 24 s mutation must turn this red.
+
+    The id is the body's, or the header's when the body carried none (#467),
+    under the label the sweep has always read. The argument order is the
+    rule: a row carrying both is fetched by its body id.
     """
     compiled = sql(statements.pending_enrichment("openrouter", limit=10))
 
     assert compiled.startswith(
-        "SELECT llm_attempt.attempt_id, llm_attempt.generation_id, "
+        "SELECT llm_attempt.attempt_id, "
+        "coalesce(llm_attempt.generation_id, llm_attempt.generation_id_header) "
+        "AS generation_id, "
         "llm_attempt.started_at < now() - interval '24 hours' AS past_bound \n"
         "FROM llm_attempt"
     )

@@ -1242,8 +1242,16 @@ def where_holds(clause, row: dict) -> bool:
         left = row[clause.left.name]
         if clause.operator is operators.is_ and isinstance(clause.right, elements.Null):
             return left is None
+        if clause.operator is operators.is_not and isinstance(clause.right, elements.Null):
+            return left is not None
         if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
             return left == clause.right.value
+        if clause.operator is operators.lt and left is None:
+            # SQL's unknown, read as false: sound only because no shape read
+            # here negates. The working set's 60 s floor is the one `<` it
+            # meets (#467), and only on rows never looked at, since a time
+            # against `now()` is what this fake cannot evaluate.
+            return False
     raise AssertionError(f"a WHERE shape this fake does not read: {clause!r}")
 
 
@@ -1676,3 +1684,150 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, be
         "Enrichment sweep: 2 fetched in 1 pass — 0 found, 0 absent, 0 unreachable, "
         "2 deferred; 2 writes committed.",
     ]
+
+
+# --------------------------------------------------------------------------
+# The header id (#467)
+# --------------------------------------------------------------------------
+
+HEADER_ONLY = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000467")
+BOTH_IDS = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000468")
+HEADER_400 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000469")
+HEADER_STREAMED_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
+
+
+def selected(column, row: dict):
+    """
+    One selected column of a working-set statement, evaluated against ``row``:
+    a plain column, a ``coalesce`` of columns, or the ``past_bound`` verdict,
+    which is the database's clock against ``started_at`` and so is held on the
+    row as given. Anything else raises, for :func:`where_holds`'s reason.
+    """
+    if isinstance(column, elements.Label):
+        if column.name == "past_bound":
+            return row["past_bound"]
+        column = column.element
+    if getattr(column, "name", None) == "coalesce":
+        values = [row[argument.name] for argument in column.clauses]
+        return next((value for value in values if value is not None), None)
+    if isinstance(column, elements.ColumnClause):
+        return row[column.name]
+    raise AssertionError(f"a selected column this fake does not read: {column!r}")
+
+
+class AttemptTable:
+    """
+    ``llm_attempt`` as the working set reads it: rows with both id columns and
+    ``http_status``, selected by evaluating the **real** statements' ``WHERE``
+    and selected columns (:func:`where_holds`, :func:`selected`). So which
+    rows are pending, and which id each is asked by, is what
+    ``statements.pending_enrichment`` and ``statements.newest_pending`` say,
+    and not a restatement of #467's rule here: drop a term from the rule and
+    this table's working set changes with it. The order is not evaluated —
+    rows are served as given, oldest first — and neither is the floor's time,
+    because every row is one no pass has looked at; that the order and the
+    floor are what they are is ``test_db_repos.py``'s.
+    """
+
+    def __init__(self, rows):
+        self.rows = {
+            attempt_id: {
+                "attempt_id": attempt_id, "generation_id": body,
+                "generation_id_header": header, "http_status": status,
+                "llm_server": "openrouter", "enriched_at": None,
+                "last_enrich_attempt_at": None, "past_bound": old,
+                "enrichment_outcome": None,
+            }
+            for attempt_id, body, header, status, old in rows
+        }
+
+    def _select(self, statement):
+        return [
+            tuple(selected(column, row) for column in statement.selected_columns)
+            for row in self.rows.values()
+            if where_holds(statement.whereclause, row)
+        ]
+
+    def pending_enrichment(self, llm_server, *, limit):
+        return self._select(statements.pending_enrichment(llm_server, limit=limit))[:limit]
+
+    def newest_pending(self, llm_server):
+        pending = self._select(statements.newest_pending(llm_server))
+        return pending[-1][0] if pending else None
+
+    def enrich_attempts(self, writes):
+        for write in writes:
+            if write.outcome is not None:
+                self.rows[write.attempt_id].update(
+                    enriched_at="now()", enrichment_outcome=write.outcome,
+                )
+        return EnrichmentLanded(len(writes))
+
+
+def test_a_header_only_row_with_no_response_is_fetched_by_its_header_id():
+    """
+    #467: the status line and headers arrived, the body read raised, and the
+    socket wrote ``generation_id`` null, ``generation_id_header`` set and
+    ``http_status`` null. The row is pending, the endpoint is asked for the
+    header id, and the record stamps the row by its ``attempt_id``.
+    """
+    table = AttemptTable([(HEADER_ONLY, None, "gen-header", None, False)])
+    endpoint = Endpoint({"gen-header": (200, RECORD)})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(table, passes=1, client=client, api_key=KEY)
+
+    assert endpoint.asked == ["gen-header"]
+    assert table.rows[HEADER_ONLY]["enrichment_outcome"] is EnrichmentOutcome.FOUND
+
+
+def test_a_header_only_id_the_endpoint_does_not_know_is_stamped_absent_past_the_bound():
+    """
+    Whether a header-only id resolves at ``/api/v1/generation`` is
+    unobserved, and #467 claims nothing about it. If it does not, the
+    endpoint's own 404 past the give-up bound stamps the row ``ABSENT``: a
+    true record, where before #467 there was none.
+    """
+    table = AttemptTable([(HEADER_ONLY, None, "gen-header", None, True)])
+    endpoint = Endpoint({"gen-header": NOT_FOUND})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(table, passes=1, client=client, api_key=KEY)
+
+    assert endpoint.asked == ["gen-header"]
+    assert table.rows[HEADER_ONLY]["enrichment_outcome"] is EnrichmentOutcome.ABSENT
+
+
+def test_a_row_carrying_both_ids_is_fetched_by_its_body_id():
+    """*Body first, header as fallback*: the header id is never asked."""
+    table = AttemptTable([(BOTH_IDS, "gen-body", "gen-header", 200, False)])
+    endpoint = Endpoint({"gen-body": (200, RECORD)})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(table, passes=1, client=client, api_key=KEY)
+
+    assert endpoint.asked == ["gen-body"]
+    assert table.rows[BOTH_IDS]["enrichment_outcome"] is EnrichmentOutcome.FOUND
+
+
+def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
+    """
+    The two trades #467 takes knowingly, as rows the working set must not
+    return. **A 400**: #23's paired control measured that the endpoint holds
+    nothing for a 400'd generation, so fetching it would re-fetch a measured
+    negative every sweep for 24 h. **A streamed 200**: a ``stream=True``
+    caller reads the body itself, so the socket writes a status and the header
+    id and no body id; no caller under ``src/`` streams, and widening the set
+    for one is a new issue's decision. The no-response row beside them is the
+    control, so an empty working set cannot pass this vacuously.
+    """
+    table = AttemptTable([
+        (HEADER_400, None, "gen-400", 400, False),
+        (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
+        (HEADER_ONLY, None, "gen-header", None, False),
+    ])
+
+    assert table.pending_enrichment("openrouter", limit=100) == [
+        (HEADER_ONLY, "gen-header", False),
+    ]
+    assert table.newest_pending("openrouter") == "gen-header"
