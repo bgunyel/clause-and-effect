@@ -2273,3 +2273,31 @@ def test_an_outer_cancellation_of_a_budgeted_async_sweep_still_propagates():
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(go())
     assert log.written == []
+
+
+def test_a_sync_budget_spent_after_the_loops_check_makes_no_request():
+    """
+    The loop checks the budget, then the fetch reads it again; if it ran out
+    in between, ``httpx`` would be handed a negative timeout (review of #468).
+    Here the clock moves on its second read of the row: the fetch is a cut,
+    with no request made, and the row gets no write.
+    """
+    class Jumps(Clock):
+        """Reads 1000 until its fourth read, then 1031: the fetch's own read."""
+
+        def __init__(self):
+            super().__init__()
+            self.reads = 0
+
+        def __call__(self):
+            self.reads += 1
+            return 1031.0 if self.reads >= 4 else self.now
+
+    endpoint = Endpoint({"gen-a": (200, RECORD)})
+    log, report = run_sweep(
+        "sync", [[(OLD_FOUND, "gen-a", True)]], endpoint, budget=30.0, clock=Jumps()
+    )
+
+    assert endpoint.requests == []
+    assert log.written == [[]]
+    assert report.stopped == BUDGET_SPENT

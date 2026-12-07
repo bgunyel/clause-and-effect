@@ -20,12 +20,15 @@ endpoint now says about them, interleaved with ids that name no generation,
 which the endpoint answers with its *Generation <id> not found* 404. Both are
 answers the sweep takes; which each fetch got is recorded beside its time.
 
-**A record fetched again is cached.** Measured on the first run: an archived
-id took 0.33-0.79 s the first time and about 0.04 s on every repeat, and was
-slow again nine minutes later. An exit sweep asks for each row once, so a
-repeated record is not what it pays. Each unknown id is asked once, so every
-404 is a first lookup; ``--archived-only`` asks each archived id once, for
-cold records, and is meant to be run in rounds spaced past the cache.
+**A record fetched again is cached.** In the first run each archived id took
+0.24-0.79 s the first time and about 0.04 s on every repeat, and in a check
+nine minutes later two of them were slow again (0.70 s and 0.40 s). An exit
+sweep asks for each row once, so a repeated record is not what it pays, and
+the three 100-fetch runs time 7 cold records and 143 cached ones.
+``--archived-only`` asks each archived id once, for cold records, and is meant
+to be run in rounds spaced past the cache. An unknown id is asked once a run;
+the three runs of 2026-12-07 asked the same 50 three times, and their 404s did
+not get faster (median 0.26 s, 0.23 s, 0.24 s), so no cache shows there.
 
 **Read-only and unbilled**: a generation lookup is not a generation. Run it with
 the call log off, so the exit sweep does not run against the live log and the

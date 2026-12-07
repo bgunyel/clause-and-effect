@@ -116,7 +116,8 @@ so every exit during an outage stamped one more.
 knowingly.** An outage costs three fetches before the sweep stops — two rows
 and a control — where it once cost one; at an exit whose fetches time out,
 that is three timeouts, each of them :data:`FETCH_TIMEOUT` per phase and not a
-deadline on the fetch, and the exit's budget below is what bounds them.
+deadline on the fetch. The exit's budget below bounds them on the async path,
+and on the sync path caps each phase, which leaves a trickle unbounded.
 A failure that nothing in reach can judge — a lone failure at the end of a
 pass with no answered id, or a pair that is the pass's tail and holds the
 newest pending row — is never stamped in that pass, and is fetched again at
@@ -655,17 +656,22 @@ def _resolve_key(api_key: str | None) -> str | None:
 
 
 def _fetch_sync(
-    client: httpx.Client, key: str, generation_id: str, budget: _Budget
+    client: httpx.Client, key: str, generation_id: str, allowance: _Budget
 ) -> _Answer:
     """
     One fetch. Under a budget, each phase's timeout is ``min(FETCH_TIMEOUT,
     remaining)``, and a timeout the budget shrank is :data:`CUT`, not the
     row's failure; one at the full ``FETCH_TIMEOUT`` is the row's, as before.
+    A budget already spent is :data:`CUT` with no request made.
     """
-    remaining = budget.remaining()
+    remaining = allowance.remaining()
     if remaining is None:
         kwargs: dict[str, Any] = {}
         shrunk = False
+    elif remaining <= 0:
+        # Spent since the loop's check: no request, since httpx would be handed
+        # a negative timeout (review of #468). Counted as fetched by the loop.
+        return CUT
     else:
         kwargs = {"timeout": min(FETCH_TIMEOUT, remaining)}
         shrunk = remaining < FETCH_TIMEOUT
@@ -681,32 +687,24 @@ def _fetch_sync(
 
 
 async def _fetch_async(
-    client: httpx.AsyncClient, key: str, generation_id: str, budget: _Budget
+    client: httpx.AsyncClient, key: str, generation_id: str, allowance: _Budget
 ) -> _Answer:
     """
     One fetch. Under a budget, under ``asyncio.timeout(remaining)``, whose own
     expiry is :data:`CUT`; any other cancellation — a Ctrl-C at exit —
     propagates, since ``asyncio.timeout`` converts only its own.
     """
-    remaining = budget.remaining()
-    if remaining is None:
-        try:
-            response = await client.get(
-                GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
-            )
-        except httpx.RequestError as exc:
-            return _read(generation_id, None, exc)
-        return _read(generation_id, response, None)
-    deadline = asyncio.timeout(remaining)
+    # With no budget, ``asyncio.timeout(None)``: a deadline that never expires.
+    cutoff = asyncio.timeout(allowance.remaining())
     try:
-        async with deadline:
+        async with cutoff:
             response = await client.get(
                 GENERATION_URL, params={"id": generation_id}, headers=_headers(key)
             )
     except httpx.RequestError as exc:
         return _read(generation_id, None, exc)
     except TimeoutError:
-        if deadline.expired():
+        if cutoff.expired():
             return CUT
         raise
     return _read(generation_id, response, None)
@@ -729,7 +727,7 @@ def sweep_sync(
     the standalone command nothing. Raises nothing the repository or
     ``httpx`` does not.
     """
-    deadline = _Budget(budget, clock)
+    allowance = _Budget(budget, clock)
     report = SweepReport()
     key = _resolve_key(api_key)
     if key is None:
@@ -744,23 +742,23 @@ def sweep_sync(
     newest: str | None = NEWEST
     try:
         for _ in range(passes):
-            if deadline.spent():
-                report.stopped = deadline.reason
+            if allowance.spent():
+                report.stopped = allowance.reason
                 break
             rows = log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
-                if deadline.spent():
-                    this.stop = deadline.reason
+                if allowance.spent():
+                    this.stop = allowance.reason
                     break
                 answer = NO_ID
                 if _askable(generation_id):
                     report.fetched += 1
-                    answer = _fetch_sync(client, key, generation_id, deadline)
+                    answer = _fetch_sync(client, key, generation_id, allowance)
                     if answer is CUT:
-                        this.stop = deadline.reason
+                        this.stop = allowance.reason
                         break
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
@@ -770,26 +768,26 @@ def sweep_sync(
                         newest = log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:
-                    if deadline.spent():
-                        this.stop = deadline.reason
+                    if allowance.spent():
+                        this.stop = allowance.reason
                         break
                     report.fetched += 1
-                    answer = _fetch_sync(client, key, control, deadline)
+                    answer = _fetch_sync(client, key, control, allowance)
                     if answer is CUT:
-                        this.stop = deadline.reason
+                        this.stop = allowance.reason
                         break
                     if not this.judge_control(control, answer):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
-                    if deadline.spent():
-                        this.stop = deadline.reason
+                    if allowance.spent():
+                        this.stop = allowance.reason
                     else:
                         report.fetched += 1
-                        answer = _fetch_sync(client, key, control, deadline)
+                        answer = _fetch_sync(client, key, control, allowance)
                         if answer is CUT:
-                            this.stop = deadline.reason
+                            this.stop = allowance.reason
                         else:
                             this.judge_control(control, answer)
             this.close()
@@ -812,7 +810,7 @@ async def sweep_async(
     clock: Callable[[], float] = time.monotonic,
 ) -> SweepReport:
     """:func:`sweep_sync`, on an async client and an async repository."""
-    deadline = _Budget(budget, clock)
+    allowance = _Budget(budget, clock)
     report = SweepReport()
     key = _resolve_key(api_key)
     if key is None:
@@ -827,23 +825,23 @@ async def sweep_async(
     newest: str | None = NEWEST
     try:
         for _ in range(passes):
-            if deadline.spent():
-                report.stopped = deadline.reason
+            if allowance.spent():
+                report.stopped = allowance.reason
                 break
             rows = await log.pending_enrichment(LLM_SERVER, limit=PASS_LIMIT)
             if not rows:
                 break
             this = _Pass(rows)
             for attempt_id, generation_id, past_bound in rows:
-                if deadline.spent():
-                    this.stop = deadline.reason
+                if allowance.spent():
+                    this.stop = allowance.reason
                     break
                 answer = NO_ID
                 if _askable(generation_id):
                     report.fetched += 1
-                    answer = await _fetch_async(client, key, generation_id, deadline)
+                    answer = await _fetch_async(client, key, generation_id, allowance)
                     if answer is CUT:
-                        this.stop = deadline.reason
+                        this.stop = allowance.reason
                         break
                 if not this.take(attempt_id, generation_id, past_bound, answer):
                     break
@@ -853,26 +851,26 @@ async def sweep_async(
                         newest = await log.newest_pending(LLM_SERVER)
                     control = this.choose(newest)
                 if control is not None:
-                    if deadline.spent():
-                        this.stop = deadline.reason
+                    if allowance.spent():
+                        this.stop = allowance.reason
                         break
                     report.fetched += 1
-                    answer = await _fetch_async(client, key, control, deadline)
+                    answer = await _fetch_async(client, key, control, allowance)
                     if answer is CUT:
-                        this.stop = deadline.reason
+                        this.stop = allowance.reason
                         break
                     if not this.judge_control(control, answer):
                         break
             else:
                 control = this.control(last=True)
                 if control is not None:
-                    if deadline.spent():
-                        this.stop = deadline.reason
+                    if allowance.spent():
+                        this.stop = allowance.reason
                     else:
                         report.fetched += 1
-                        answer = await _fetch_async(client, key, control, deadline)
+                        answer = await _fetch_async(client, key, control, allowance)
                         if answer is CUT:
-                            this.stop = deadline.reason
+                            this.stop = allowance.reason
                         else:
                             this.judge_control(control, answer)
             this.close()

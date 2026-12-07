@@ -2218,7 +2218,7 @@ lag, 6.84 s to 13.84 s, bound nothing — and is registered as unmeasured so tha
 it is not later cited as a measured window. The database judges it, as
 `past_bound` beside each row, so the sweep reads no clock of its own for it.
 The one clock the sweep reads is a monotonic one, for the exit pass's budget
-(#468, below), which says when to stop fetching and never what a row is.
+(#468, above), which says when to stop fetching and never what a row is.
 
 `enrichment_outcome` is a plain `String` per decision 12: a Python `Enum` whose
 `.value` is written, never `sqlalchemy.Enum` — the native form creates the
