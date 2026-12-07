@@ -958,7 +958,8 @@ def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
     land, and the ledger still says one failure and nothing written. Nobody can
     confirm a commit whose acknowledgement never arrived, and nothing in the
     call log may read clean on an outcome it does not know; had the commit
-    truly failed, nothing was stamped and the next sweep finds the rows pending.
+    truly failed, nothing was stamped, and its rows are left pending for a
+    later sweep, unless an overlapping one stamped them first (#463).
     """
     calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
 

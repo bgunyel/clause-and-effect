@@ -140,11 +140,11 @@ def _first_try_failed(exc: Exception) -> None:
     sweep write's include the whole generation record and its
     ``workspace_id``. This line is logged on every pass whose first
     transaction failed before its commit, as :func:`_commit_failed`'s is on
-    every one that failed at it, not once per kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would
-    withhold the parameters and the server's ``CONTEXT:`` here too, but not a
-    value the main error line quotes, one that spells SQLAlchemy's own lines
-    (#508), or a field whose label a non-English libpq translated (#509), so
-    the type alone stays.
+    every one that failed at it, not once per kind like the ledger's. Since
+    #464 :func:`~src.db.engine.redact` would withhold the parameters and the
+    server's ``CONTEXT:`` here too, but not a value the main error line
+    quotes, one that spells SQLAlchemy's own lines (#508), or a field whose
+    label a non-English libpq translated (#509), so the type alone stays.
     """
     logger.warning(
         "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "
@@ -335,8 +335,9 @@ class AsyncCallLog:
         ``written`` 0, *stop* — **whether or not it landed**, and that is the
         trade, taken on purpose: when the commit did apply, the ledger reports
         a failure for a pass that landed, because an outcome nobody can confirm
-        must not read clean. When it truly failed nothing was stamped, and the
-        next sweep finds the rows still pending. A lost acknowledgement on the
+        must not read clean. When it truly failed nothing was stamped, and its
+        rows are left pending for a later sweep, unless an overlapping one
+        stamped them first (#463). A lost acknowledgement on the
         retry's commit is already one failure with ``written`` 0, and there is
         no third try.
         """
