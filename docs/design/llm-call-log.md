@@ -2043,17 +2043,22 @@ known at call time — which, since 2026-08-26, includes the served provider.
 and nothing bounded a pass, so an endpoint answering each phase just inside the
 limit could hold any entry point's exit, the product CLI's and
 `index_documents`'s included, for minutes after its work was done. The seam now
-passes `sweep.EXIT_BUDGET`, 30 s on a monotonic clock from the sweep's start,
-derived from a timing (`docs/eval-reports/2026-12-07-generation-fetch-timing`):
-three passes of 100 sequential fetches, n=300, every one answered, took 19.25 s
-at the slowest; with half as many fetches again for the controls a pass can
-add, 28.87 s, rounded up. The budget is checked before each fetch and bounds the
+passes `sweep.EXIT_BUDGET`, 45 s on a monotonic clock from the sweep's start,
+derived from a timing (`docs/eval-reports/2026-12-07-generation-fetch-timing`).
+An exit pass asks up to 100 distinct rows, so it pays first lookups: a record
+asked again is cached at about 0.04 s, and is not what an exit pays. The
+slowest first fetch of a client, which pays the connect, took 2.13 s; the 42
+cold record fetches after it averaged 0.3915 s, the slower of the two answers
+(the 404s averaged 0.26 s, n=150). A pass of 100 cold records is
+2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s; controls ask an id just
+answered, which the cache serves, and are not budgeted. The budget is checked
+before each fetch and bounds the
 one in flight — `asyncio.timeout` on the async path, each phase's timeout
 shrunk to what is left on the sync one — and **a fetch it cuts is neither an
 answer nor a failure**: its row is written nothing, and a failure waiting for
 it as a control stays deferred, so the budget never stamps a row
 `UNREACHABLE`. The pass commits what it had, no pass follows, and the exit's
-*Enrichment sweep* line says *Stopped: the sweep's budget of 30 s was spent*.
+*Enrichment sweep* line says *Stopped: the sweep's budget of 45 s was spent*.
 Only the budget's own expiry is a cut; a Ctrl-C still propagates. **The trade,
 taken knowingly:** the sync path caps each phase, not how many reads a fetch
 takes, because `httpx`'s sync client has no total deadline, so a server that
@@ -2288,9 +2293,9 @@ fetch costs a second transaction per pass, which departs from #23's one. Written
 to `last_enrich_attempt_at`, the column the floor reads, the claim would also
 lapse after 60 s, and the rows a longer pass had not yet fetched would be
 visible to another sweep again. That follows from reading the code. How long a
-pass runs was timed once, at 14.50 s to 19.25 s for 100 answered fetches on
-2026-12-07, and an exit pass is cut at 30 s (#468); a standalone pass against a
-slow endpoint has no bound.
+pass runs was estimated from fetches timed on 2026-12-07, at about 41 s for 100
+rows each asked once, and an exit pass is cut at 45 s (#468); a standalone pass
+against a slow endpoint has no bound.
 **Both sides of the floor are the database's clock**: the stamps are `now()` in the
 SQL, never a bound Python `datetime`, because a sweep host two minutes behind
 the database would otherwise re-fetch on every pass (#436, from #437's
@@ -2876,11 +2881,12 @@ match, and no number was spent.
   throwaway Postgres 17. The first seamed run with `DB_URL` set is its first
   live pass, and the line *Enrichment sweep: N fetched in P passes — …* is what
   to read.
-- **The exit budget rests on one afternoon's timing.** 30 s, from three
-  passes of 100 fetches on 2026-12-07 (§*The enrichment sweep*), from one
-  machine, against archived generation ids and unknown ones. A record fetched
-  seconds after its generation, which is what an exit mostly asks for, was not
-  timed, and neither was the endpoint under load. A budget too tight costs
+- **The exit budget rests on one afternoon's timing.** 45 s, from 49 cold
+  record fetches and 150 404s on 2026-12-07 (§*The enrichment sweep*), from one
+  machine, against seven archived generation ids asked in rounds ten minutes
+  apart, past the endpoint's cache, and unknown ones. A record fetched seconds
+  after its generation, which is what an exit mostly asks for, was not timed,
+  and neither was the endpoint under load. A budget too tight costs
   nothing but rows left pending for the next exit or the standalone command;
   the *Stopped:* reason on the exit line is how to notice it. A judged panel
   run leaves far more than one pass, which is the standalone command's to

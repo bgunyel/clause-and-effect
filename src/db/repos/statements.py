@@ -351,9 +351,9 @@ def _answerable(attempt_id: uuid.UUID):
     ``last_enrich_attempt_at``, the column the floor reads, the floor would
     show the rows of any pass that runs longer than 60 s to other sweeps
     again. That follows from reading the code. How long a pass runs was
-    timed once: 14.50 s to 19.25 s for 100 answered fetches, on 2026-12-07
-    (#468), and an exit pass is cut at ``sweep.EXIT_BUDGET``, 30 s; a
-    standalone pass against a slow endpoint has no bound. How many
+    estimated from fetches timed on 2026-12-07 (#468): about 41 s for 100
+    rows each asked once. An exit pass is cut at ``sweep.EXIT_BUDGET``,
+    45 s; a standalone pass against a slow endpoint has no bound. How many
     duplicates there are is unmeasured. Overlap needs two separate processes,
     since one panel run is one process with one exit sweep.
     """

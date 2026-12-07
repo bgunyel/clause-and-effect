@@ -189,9 +189,11 @@ duplicated is the iteration and the fetch, and nothing else.
 **What it costs, and the exit's budget** (#468). Fetches are sequential, one
 round trip each, ``PASS_LIMIT`` rows to a pass and a control fetch per pair of
 failures, so at most half as many again. Timed on 2026-12-07
-(``docs/eval-reports/2026-12-07-generation-fetch-timing``): three passes of 100
-on one client, n=300, every fetch answered, the slowest 0.79 s, a whole pass
-14.50 s to 19.25 s. Until #468 nothing bounded a pass's wall clock, and
+(``docs/eval-reports/2026-12-07-generation-fetch-timing``): a record asked for
+the first time took 0.21 s to 2.13 s, mean 0.45 s (n=49); the endpoint's 404,
+0.20 s to 0.55 s, mean 0.26 s (n=150); a record asked again is cached, about
+0.04 s. A pass of 100 rows, each asked once, comes to about 41 s
+(:data:`EXIT_BUDGET` says how). Until #468 nothing bounded a pass's wall clock, and
 :data:`FETCH_TIMEOUT` bounds each phase of a fetch, not the fetch, so an
 endpoint answering each phase just inside it could hold an entry point's exit
 for 100 fetches of nearly that each. So the exit sweep runs under
@@ -260,20 +262,25 @@ EXIT_PASSES = 1
 # which is what httpx's single-number timeout means: it is **not** a deadline
 # on the whole fetch, so a server that trickles bytes inside it holds a fetch
 # longer (#436's review round 4). Not derived from a timing: the slowest of the
-# 300 fetches timed on 2026-12-07 took 0.79 s, about a thirteenth of it. At an
+# 342 fetches timed on 2026-12-07 took 2.13 s, about a fifth of it. At an
 # exit the budget left caps it too (`EXIT_BUDGET`, #468).
 FETCH_TIMEOUT = 10.0
 # The exit sweep's wall-clock budget, in seconds, from the sweep's start on a
 # monotonic clock (#468). Derived from the timing in
-# docs/eval-reports/2026-12-07-generation-fetch-timing: three passes of 100
-# sequential fetches on one client, n=300, every fetch answered (150 records,
-# 150 of the endpoint's 404s), took 19.25 s, 14.50 s and 14.58 s; the slowest,
-# with half as many fetches again for the controls a pass can add, is 28.87 s,
-# rounded up. So a pass at the slowest rate measured is never cut, and an
-# endpoint slower than that is cut at 30 s, leaving its rows to the standalone
-# command. One machine, one afternoon, archived ids: a fresh record was not
-# timed.
-EXIT_BUDGET = 30.0
+# docs/eval-reports/2026-12-07-generation-fetch-timing, 2026-12-07: an exit pass
+# asks up to 100 distinct rows on one client, so every row fetch is a first
+# lookup — a record asked again is cached (about 0.04 s) and is not what an
+# exit pays. The slowest first fetch of a client, which pays the connect, took
+# 2.13 s (of 7); the 42 cold record fetches after it averaged 0.3915 s, the
+# slower of the two answers (the 404 averaged 0.26 s, n=150). So a pass of 100
+# cold records is 2.13 s + 99 × 0.3915 s = 40.89 s, rounded up to 45 s. A
+# control asks an id the pass has just answered, which the cache serves, so
+# controls are not budgeted. A healthy pass at the mean rate is not cut; one at
+# the slowest round's rate (0.74 s a fetch) is cut at about 60 rows, and its
+# rest is left to the standalone command. One machine, one afternoon, seven
+# archived ids asked in rounds: a record seconds old and an endpoint under load
+# were not timed.
+EXIT_BUDGET = 45.0
 # The statuses that are about the requester by definition — no key, no
 # credit, too fast — and never about the generation asked for. Every other
 # status but 200 and 404 is a failure the next fetch judges (module docstring).

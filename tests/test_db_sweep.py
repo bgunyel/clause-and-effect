@@ -1994,14 +1994,14 @@ def timeouts(endpoint: Endpoint) -> list[dict]:
     return [r.extensions["timeout"] for r in endpoint.requests]
 
 
-def test_the_exit_budget_is_thirty_seconds():
+def test_the_exit_budget_is_forty_five_seconds():
     """
     The value, from the timing recorded in
     ``docs/eval-reports/2026-12-07-generation-fetch-timing`` (step 1 of #468):
-    the slowest 100-fetch pass of three, 19.25 s, with half as many again for
-    the controls a pass can add, 28.87 s, rounded up.
+    a pass of 100 cold records, the slowest first fetch, 2.13 s, and 99 at
+    their mean of 0.3915 s, 40.89 s, rounded up.
     """
-    assert sweep.EXIT_BUDGET == 30.0
+    assert sweep.EXIT_BUDGET == 45.0
 
 
 def test_with_no_budget_no_clock_is_read_and_the_clients_timeout_stands(flavour):

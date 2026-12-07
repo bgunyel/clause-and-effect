@@ -1340,7 +1340,7 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
     awaited sweep, the sync one through ``SyncCallLog``. One pass at exit,
     because an exit is not where a backlog is cleared; the standalone command
     is. That the hook runs on a normal exit only is the lifecycle tests' above.
-    Under the exit budget of 30 s (#468), so a slow generation endpoint cannot
+    Under the exit budget of 45 s (#468), so a slow generation endpoint cannot
     hold the exit.
     """
     from src.db import sweep
@@ -1361,7 +1361,7 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
     else:
         seam._sweep_sync()
 
-    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1, 30.0)]
+    assert calls == [("AsyncCallLog" if flavour == "async" else "SyncCallLog", 1, 45.0)]
 
 
 # --------------------------------------------------------------------------
