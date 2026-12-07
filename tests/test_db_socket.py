@@ -623,17 +623,17 @@ class _TimesOutMidBody(httpx.AsyncByteStream, httpx.SyncByteStream):
         self.closed = True
 
 
-def headers_then_timeout(stream):
+def headers_then_timeout(stream, status):
     def answer(request):
         return httpx.Response(
-            200, headers={"x-generation-id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3"}, stream=stream,
+            status, headers={"x-generation-id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3"}, stream=stream,
         )
     return answer
 
 
 def test_a_read_timeout_mid_body_writes_the_header_id_and_re_raises_the_same_object(rows):
     stream = _TimesOutMidBody()
-    transport = Transport(headers_then_timeout(stream))
+    transport = Transport(headers_then_timeout(stream, status=200))
 
     with call_context(a_call()):
         with pytest.raises(httpx.ReadTimeout) as raised:
@@ -652,9 +652,29 @@ def test_a_read_timeout_mid_body_writes_the_header_id_and_re_raises_the_same_obj
     assert row.metadata_header == "injected"
 
 
+def test_a_400_whose_body_read_raised_writes_the_row_the_sweep_takes(rows):
+    """
+    #467, review round 1 of #514 (R2). The status line said 400, the headers
+    carried the generation id, and the body read raised: ``http_status`` is
+    null all the same, so the row is the no-response shape the enrichment
+    sweep's working set takes in, unlike a 400 that got its body.
+    """
+    stream = _TimesOutMidBody()
+    transport = Transport(headers_then_timeout(stream, status=400))
+
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(post_async(transport))
+
+    row = rows[0]
+    assert row.http_status is None
+    assert row.generation_id is None
+    assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+    assert row.error_type == "httpx.ReadTimeout"
+
+
 def test_the_sync_client_writes_the_same_row_for_the_same_timeout(rows):
     stream = _TimesOutMidBody()
-    transport = Transport(headers_then_timeout(stream))
+    transport = Transport(headers_then_timeout(stream, status=200))
 
     with pytest.raises(httpx.ReadTimeout) as raised:
         post_sync(transport)
@@ -768,7 +788,7 @@ def test_an_interrupt_during_the_write_of_a_raised_send_carries_the_original(row
 
     monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted)
     stream = _TimesOutMidBody()
-    transport = Transport(headers_then_timeout(stream))
+    transport = Transport(headers_then_timeout(stream, status=200))
 
     with pytest.raises(Interrupt) as raised:
         asyncio.run(post_async(transport))

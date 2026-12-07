@@ -102,9 +102,10 @@ How the patch behaves, in the order #385 fixes for one matched send:
    cannot tell it from a body that reported nothing. **Stated rather than
    fixed (#449)**: no caller streams today. The generation endpoint holds
    most of what the body carried, under ``generation_id_header`` — though
-   the enrichment sweep reads ``generation_id`` only, and whether it falls
-   back to the header's is #467's. A streaming caller is the trigger for a
-   marker column.
+   the enrichment sweep does not fetch such a row: since #467 it falls back
+   to the header id only where ``http_status`` is null, and a streamed row
+   keeps its status. A streaming caller is the trigger for a marker column,
+   and for deciding whether the sweep takes its rows.
 6. **Parse, write the row inline, then return — or re-raise with a bare
    ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
    outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is
@@ -601,9 +602,10 @@ def _finish(
     included, even when the status line arrived — because the attempt got no
     response the caller could use, and R-g counts it as *no response*
     (#385, item 4). ``generation_id_header`` is the exception: it is written
-    whenever headers arrived, so the generation can still be looked up — though
-    the enrichment sweep's working set reads ``generation_id`` only, and whether
-    it should fall back to this column is #467's.
+    whenever headers arrived, so the generation can still be looked up, and
+    the enrichment sweep does look it up by this column when the body gave no
+    id and ``http_status`` is null, the shape this branch writes (#467,
+    ``statements._awaiting_enrichment``).
     """
     try:
         request_seconds = time.perf_counter() - pending.started

@@ -584,8 +584,8 @@ def test_the_pending_enrichment_predicate_is_unchanged_by_the_map_revision():
     """
     The 60 s floor is query-only (#24): `now() - interval` is not immutable, so
     Postgres refuses it in an index predicate. So the map revision must not
-    touch this index at all, and the predicate standing after the whole chain
-    is the first revision's, written out.
+    touch this index at all. What the predicate became afterwards is the
+    header revision's (#467), below.
     """
     touched = {
         _name_argument(call.args[0])
@@ -594,9 +594,89 @@ def test_the_pending_enrichment_predicate_is_unchanged_by_the_map_revision():
         if call.func.attr in ("create_index", "drop_index")
     }
     assert "ix_llm_attempt_pending_enrichment" not in touched
-    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == (
-        "enriched_at IS NULL AND generation_id IS NOT NULL"
-    )
+
+
+# --------------------------------------------------------------------------
+# The header id's revision (#467), pinned against literals
+# --------------------------------------------------------------------------
+
+HEADER_REVISION = "9e4a467c0d21"
+
+# Both predicates written out, from #467's brief and from the first revision,
+# never read off the model: the model's is compared with the chain's by
+# `test_every_model_index_has_the_predicate_its_migration_created`, and these
+# literals are what keep the two from agreeing on a wrong one.
+BODY_ID_PREDICATE = "enriched_at IS NULL AND generation_id IS NOT NULL"
+HEADER_PREDICATE = (
+    "enriched_at IS NULL AND (generation_id IS NOT NULL "
+    "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
+    "AND http_status IS NULL))"
+)
+
+
+def _index_ops(revision: str, function: str) -> list[tuple[str, str, str | None]]:
+    """``(op, index name, predicate)`` for each index op, in order."""
+    ops = []
+    for call in _op_calls(_module(_revision_file(revision)), function):
+        if call.func.attr not in ("create_index", "drop_index"):
+            continue
+        where = _keyword(call, "postgresql_where")
+        ops.append((
+            call.func.attr,
+            _name_argument(call.args[0]),
+            where.args[0].value if where is not None else None,
+        ))
+    return ops
+
+
+def test_the_header_revision_follows_the_map_revision():
+    module = _module(_revision_file(HEADER_REVISION))
+    assert _assignment(module, "down_revision") == MAP_REVISION
+
+
+def test_the_header_revision_recreates_the_index_with_the_header_arm():
+    """
+    #467: a header-only row with no response joins the working set, so the
+    index's predicate takes the same disjunction, or the query's `WHERE` would
+    no longer imply it and the planner could not use it. A partial index's
+    predicate cannot be altered in place, so it is dropped and created, and
+    the revision does nothing else.
+    """
+    assert _index_ops(HEADER_REVISION, "upgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "upgrade")) == 2
+
+
+def test_the_header_revision_downgrade_restores_the_body_id_predicate():
+    assert _index_ops(HEADER_REVISION, "downgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "downgrade")) == 2
+
+
+def test_the_predicate_standing_after_the_chain_carries_the_header_arm():
+    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == HEADER_PREDICATE
+
+
+def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
+    """
+    What the chain up to the map revision builds, which is what the live
+    instance holds and what the header revision's downgrade must restore.
+    Before #467 the fold of the whole chain was pinned to this literal; once
+    the header revision joined the chain, that fold became the header
+    predicate, and nothing held what ``f5c1763874f3`` created: an upgrade to
+    ``6c0e1d2a9b47`` could build a different index with every test green
+    (review round 2 of #514, G1, measured). The header revision's
+    ``drop_index`` literal does not stand in for this: ``DROP INDEX`` never
+    reads it.
+    """
+    chain = _chain()
+    upto_map = chain[: chain.index(_revision_file(MAP_REVISION)) + 1]
+    standing = _fold([_op_calls(_module(path), "upgrade") for path in upto_map])[1]
+    assert standing["ix_llm_attempt_pending_enrichment"] == BODY_ID_PREDICATE
 
 
 def test_the_attempt_run_id_index_is_named_by_the_convention():

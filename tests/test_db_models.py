@@ -732,9 +732,11 @@ def test_the_constraint_names_come_from_the_naming_convention():
 
 def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
     """
-    The sweep reads `WHERE enriched_at IS NULL AND generation_id IS NOT NULL
-    AND llm_server = 'openrouter' AND (last_enrich_attempt_at IS NULL OR
-    last_enrich_attempt_at < now() - interval '60 seconds')`. A partial index
+    The sweep reads `WHERE enriched_at IS NULL AND (generation_id IS NOT NULL
+    OR generation_id IS NULL AND generation_id_header IS NOT NULL AND
+    http_status IS NULL) AND llm_server = 'openrouter' AND
+    (last_enrich_attempt_at IS NULL OR last_enrich_attempt_at < now() -
+    interval '60 seconds')`; the header arm is #467's. A partial index
     stays proportional to the rows still awaiting enrichment; a full one would
     grow with a table that only ever grows, since nothing is ever deleted.
 
@@ -757,7 +759,9 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
     statement = str(CreateIndex(index).compile(dialect=DIALECT))
     assert statement == (
         "CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt "
-        "(llm_server) WHERE enriched_at IS NULL AND generation_id IS NOT NULL"
+        "(llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL "
+        "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
+        "AND http_status IS NULL))"
     )
 
 
