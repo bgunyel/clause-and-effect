@@ -2315,6 +2315,30 @@ def test_a_budget_spent_after_the_loops_check_makes_no_request_and_counts_none(f
     assert report.fetched == 0
 
 
+def test_a_budget_spent_before_the_newest_pending_read_skips_the_read(flavour):
+    """
+    Two failures with nothing answered ask for the newest pending row, which
+    costs a database read. With the budget spent, the control would be cut
+    anyway, so the read is not made: the failures are deferred, and
+    ``newest_pending`` is never called (review round 3 of #516, R3-4).
+    """
+    clock = Clock()
+    endpoint = Ticking(
+        {"gen-bad": (500, "boom"), "gen-bad2": (500, "boom"), "gen-new": (200, RECORD)},
+        clock, {"gen-bad2": 31.0},
+    )
+    rows = [(OLD_404, "gen-bad", True), (ROW_4, "gen-bad2", True)]
+
+    log, report = run_sweep(
+        flavour, [rows], endpoint, newest="gen-new", budget=30.0, clock=clock
+    )
+
+    assert log.newest_asked == 0
+    assert endpoint.asked == ["gen-bad", "gen-bad2"]
+    assert outcomes(log) == [[(OLD_404, None), (ROW_4, None)]]
+    assert (report.fetched, report.stopped) == (2, BUDGET_SPENT)
+
+
 def test_a_sync_timeout_with_exactly_fetch_timeout_left_is_the_rows_failure():
     """
     The boundary of *shrunk*: with exactly ``FETCH_TIMEOUT`` left, the phase

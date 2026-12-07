@@ -111,9 +111,14 @@ answered, asked again, which the cache serves if it was a record and not if it
 was a 404, since the 404s show no cache. Such a pass is cut sooner, and its
 remaining rows stay pending with nothing stamped.
 
-A pass at the mean cold rate is not cut. One at the slowest round's rate
-(0.74 s a fetch) is cut at about 60 rows, and its remaining rows are left for
-the next exit or the standalone command.
+A pass whose fetches run at the mean cold rate leaves about 4.1 s of the budget.
+The clock starts at the sweep's start, so resolving the key, building the
+client, the read of the pending rows and, when a control needs it, the read of
+the newest pending row run on it too. None of them was timed here, so that such
+a pass is not cut is expected, not measured.
+
+A pass at the slowest round's rate (0.74 s a fetch) is cut at about 60 rows,
+and its remaining rows are left for the next exit or the standalone command.
 The derivation is restated next to the constant in `src/db/sweep.py`.
 
 ## What this does not show

@@ -72,13 +72,20 @@ DEFAULT_N = 100
 
 def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    ap.add_argument("--n", type=int, default=DEFAULT_N,
-                    help=f"fetches, sequential on one client (default {DEFAULT_N}, one pass)")
+    ap.add_argument("--n", type=int, default=None,
+                    help=f"fetches, sequential on one client (default {DEFAULT_N}, one pass); "
+                         "not with --archived-only")
     ap.add_argument("--archived-only", action="store_true",
                     help="fetch each archived id once and nothing else (cold records; "
                          "run at least ten minutes after the last fetch of them)")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(argv)
+    if args.archived_only and args.n is not None:
+        # Each archived id is asked once whatever --n says (review round 3 of
+        # #516, R3-7).
+        ap.error("--n has no effect with --archived-only, which asks each archived id once")
+    if args.n is None:
+        args.n = DEFAULT_N
     if args.n < 1:
         ap.error("--n must be at least 1")
     # Before the seam, not inside it: the seam's normal exit sweeps the log, so
