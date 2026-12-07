@@ -1700,6 +1700,9 @@ HEADER_400 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000469")
 HEADER_STREAMED_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
 HEADER_429 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000471")
 HEADER_502 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000472")
+NO_ID_NO_RESPONSE = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000473")
+OTHER_SERVER = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000474")
+ALREADY_STAMPED = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000475")
 
 
 def selected(column, row: dict):
@@ -1729,7 +1732,12 @@ class AttemptTable:
     rows are pending, and which id each is asked by, is what
     ``statements.pending_enrichment`` and ``statements.newest_pending`` say,
     and not a restatement of #467's rule here: drop a term from the rule and
-    this table's working set changes with it. The order is not evaluated —
+    this table's working set changes with it — every term but the header
+    arm's ``generation_id IS NULL``, which the first arm failing implies, so
+    dropping it changes no row's verdict. A row is ``(attempt_id, body id,
+    header id, http_status, past_bound)``, with an optional sixth element of
+    column overrides — ``llm_server``, ``enriched_at`` — for the rows that
+    reach the terms the five do not. The order is not evaluated —
     rows are served as given, oldest first — and neither is the floor's time,
     because every row is one no pass has looked at; that the order and the
     floor are what they are is ``test_db_repos.py``'s.
@@ -1743,8 +1751,9 @@ class AttemptTable:
                 "llm_server": "openrouter", "enriched_at": None,
                 "last_enrich_attempt_at": None, "past_bound": old,
                 "enrichment_outcome": None,
+                **(overrides[0] if overrides else {}),
             }
-            for attempt_id, body, header, status, old in rows
+            for attempt_id, body, header, status, old, *overrides in rows
         }
 
     def _select(self, statement):
@@ -1841,6 +1850,30 @@ def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
         (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
         (HEADER_429, None, "gen-429", 429, False),
         (HEADER_502, None, "gen-502", 502, False),
+        (HEADER_ONLY, None, "gen-header", None, False),
+    ])
+
+    assert table.pending_enrichment("openrouter", limit=100) == [
+        (HEADER_ONLY, "gen-header", False),
+    ]
+    assert table.newest_pending("openrouter") == "gen-header"
+
+
+def test_a_row_with_no_id_on_another_server_or_already_stamped_stays_out():
+    """
+    The rule's other terms, each with a row only it keeps out (review round 3
+    of #514, N2): **a connection error** — no id of either kind and no status
+    — which only ``generation_id_header IS NOT NULL`` keeps out of the header
+    arm; **a header-only no-response row on another server**, which only
+    ``llm_server = …`` keeps out; and **a body-id row already stamped**, which
+    only ``enriched_at IS NULL`` keeps out. Before this, dropping the first
+    two left every ``AttemptTable`` test green and only the compiled-SQL
+    literals red. The no-response row is the control, as above.
+    """
+    table = AttemptTable([
+        (NO_ID_NO_RESPONSE, None, None, None, False),
+        (OTHER_SERVER, None, "gen-elsewhere", None, False, {"llm_server": "groq"}),
+        (ALREADY_STAMPED, "gen-stamped", None, 200, False, {"enriched_at": "earlier"}),
         (HEADER_ONLY, None, "gen-header", None, False),
     ])
 

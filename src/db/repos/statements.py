@@ -471,6 +471,15 @@ def _fetchable_id():
     past the bound is stamped ``UNREACHABLE`` once the endpoint answers a
     later fetch. That row is #469's, which is open; nothing here works
     around it.
+
+    #467 opens a second path to the same row.
+    ``response.generation_id_from_headers`` returns ``''`` for an empty
+    ``x-generation-id``, which passes ``generation_id_header IS NOT NULL``,
+    so a raised-body row whose header was empty is pending, selected with
+    ``''`` by every sweep, and never asked, ending the same way. Before #467 that row was never pending. It
+    fails loud — deferred and counted, nothing false stamped — and excluding
+    it with ``<> ''`` would change the index predicate and the migration,
+    which is #469's decision (review round 3 of #514, N1).
     """
     attempt = LlmAttempt.__table__.c
     return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(
