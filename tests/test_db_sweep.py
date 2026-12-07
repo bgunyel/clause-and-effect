@@ -742,7 +742,9 @@ def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
     With every refusal of one row's write set aside by the repository, a pass
     that still did not land is the database's, and the next pass would fail
     the same way; the sweep stops and says so. Its counts are of what was
-    committed, so it counts no outcome.
+    committed, so it counts no outcome. The reason names both ways a pass
+    reports nothing landed — a rollback, or a commit whose acknowledgement was
+    lost and may have applied (#465) — and claims neither.
     """
     first = full_pass("a")
     endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})
@@ -753,8 +755,11 @@ def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
     assert len(log.written) == 1
     assert report.written == 0
     assert (report.found, report.absent, report.unreachable, report.deferred) == (0, 0, 0, 0)
-    assert report.stopped == "a pass's writes did not land and were rolled back"
-    assert "rolled back" in caplog.text
+    assert report.stopped == "a pass's writes did not land, or their commit was not confirmed"
+    assert (
+        "Stopped: a pass's writes did not land, or their commit was not confirmed."
+        in caplog.text
+    )
 
 
 def test_no_key_skips_the_sweep_and_says_so(flavour, caplog, monkeypatch):

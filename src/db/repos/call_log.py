@@ -160,6 +160,12 @@ def _commit_failed(exc: Exception) -> None:
     ``enrich_attempts``. Said apart from the ledger's line because that line
     cannot tell a reader that the pass may have landed. By the exception's
     type only, for :func:`_first_try_failed`'s reason.
+
+    The retry's own commit can lose its acknowledgement too, and that is
+    counted by :func:`_sweep_failed` alone, without this line: there the
+    failure may as well be any write of the second transaction, and telling
+    the commit apart would need this flag a second time for a pass already
+    reported lost either way (#465 puts it out of scope).
     """
     logger.warning(
         "Enrichment sweep: a pass's commit failed (%s); it may have landed, and "
@@ -334,14 +340,14 @@ class AsyncCallLog:
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
-        executed = False
+        all_executed = False
         try:
             async with engine_module.get_async_engine().begin() as conn:
                 for write in writes:
                     await conn.execute(statements.enrichment_write(write))
-                executed = True
+                all_executed = True
         except Exception as exc:
-            if executed:
+            if all_executed:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
@@ -671,14 +677,14 @@ class SyncCallLog:
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
-        executed = False
+        all_executed = False
         try:
             with engine_module.get_sync_engine().begin() as conn:
                 for write in writes:
                     conn.execute(statements.enrichment_write(write))
-                executed = True
+                all_executed = True
         except Exception as exc:
-            if executed:
+            if all_executed:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)

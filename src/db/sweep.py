@@ -551,7 +551,7 @@ def _after_pass(rows: list, done: _Pass, landed: EnrichmentLanded, report: Sweep
     report.passes += 1
     report.written += landed.written
     if done.writes and landed.written == 0:
-        report.stopped = "a pass's writes did not land and were rolled back"
+        report.stopped = "a pass's writes did not land, or their commit was not confirmed"
         return False
     _tally(done.writes, landed.set_aside, report)
     if done.stop is not None:

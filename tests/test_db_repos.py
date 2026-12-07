@@ -805,7 +805,7 @@ class _FakeTransaction:
     wire (#465), recorded as ``"commit"`` then ``"commit raised"``.
     """
 
-    def __init__(self, calls: list, fail_at: set[int], commit_fails_at: set[int] = frozenset()):
+    def __init__(self, calls: list, fail_at: set[int], commit_fails_at: set[int] | frozenset[int] = frozenset()):
         self.calls = calls
         self.fail_at = fail_at
         self.commit_fails_at = commit_fails_at

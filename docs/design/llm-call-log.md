@@ -2080,10 +2080,10 @@ answer landing on an `UNREACHABLE`. What each answer becomes:
 **One transaction per pass, all or nothing** — the one place the repositories
 leave `AUTOCOMMIT`. A pass that half-landed would leave rows stamped whose
 siblings' findings were lost, and trap 4 makes a stamp permanent (except an
-`UNREACHABLE`, which an overlapping sweep's answer may replace: #463). **A failed
-pass is tried once more, each write in a savepoint** (review round 2, F4): a
-write refused there is rolled back to its savepoint and **set aside** — its
-row is written a deferral instead, the look and no stamp — and the rest of the
+`UNREACHABLE`, which an overlapping sweep's answer may replace: #463). **A pass
+that failed before its commit is tried once more, each write in a savepoint**
+(review round 2, F4): a write refused there is rolled back to its savepoint and
+**set aside** — its row is written a deferral instead, the look and no stamp — and the rest of the
 pass commits, still in one transaction, all or none. Before, one row the
 database could not take rolled back every pass it was in, for good. A deferral
 binds only the row's id, so a refused deferral is the database's fault, not
