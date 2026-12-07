@@ -469,12 +469,15 @@ def _fetchable_id():
     sweep and the repositories have always read, so neither changed.
 
     ``coalesce`` falls back on null only, not on an empty string. Since #469
-    capture writes neither column as ``''``: ``response._id`` reads an empty
-    or blank body id or ``x-generation-id`` as null. A blank header id
-    leaves its row out of the working set. A blank body id makes its row a
-    header-only row that kept its status, which :func:`_awaiting_enrichment`
-    leaves out as it leaves out every such row (#467), so its header id is
-    not fetched either.
+    capture writes neither column as ``''``: ``response.as_generation_id``
+    reads an empty or blank body id or ``x-generation-id`` as null. A row is
+    then pending by whichever id has content, under the rule
+    :func:`_awaiting_enrichment` states. So a raised-body row whose header
+    was blank, with no body id, is not pending; and a 200 whose body id was
+    blank and whose header carried one is a header-only row that kept its
+    status, which :func:`_awaiting_enrichment` leaves out as it leaves out
+    every such row (#467) — never fetched or stamped, where before #469 it
+    took ``NO_ID`` and was stamped ``UNREACHABLE`` past the bound.
 
     Rows written before #469 can still hold ``''`` in either column, and
     they are filtered nowhere here. Such a row is selected with ``''`` —

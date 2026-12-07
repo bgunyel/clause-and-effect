@@ -451,7 +451,7 @@ class LlmAttempt(Base):
     # `id` in the response body, and nothing else — the id that resolves at
     # `/api/v1/generation`. A 400 carries no body id (#23). An empty or blank
     # `id` is written null, and one with content verbatim, untrimmed (#469,
-    # `response._id`); rows written before #469 may hold `''`.
+    # `response.as_generation_id`); rows written before #469 may hold `''`.
     generation_id: Mapped[str | None] = mapped_column(String, index=True)
     # The `x-generation-id` response header, **written always**, not only when
     # the body has none. A 400 carries it, a 401 carries neither, and the

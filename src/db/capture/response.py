@@ -69,10 +69,10 @@ def generation_id_of(raw: Any) -> str | None:
     unreachable by API, permanently**.
 
     **An id with no content is no id** (#469): one that is missing, not a
-    string, empty or whitespace-only reads as ``None``, by :func:`_id`, the
-    rule all three generation-id readers share.
+    string, empty or whitespace-only reads as ``None``, by
+    :func:`as_generation_id`, the rule all three generation-id readers share.
     """
-    return _id(response_metadata(raw).get("id"))
+    return as_generation_id(response_metadata(raw).get("id"))
 
 
 def cost_of(raw: Any) -> float | None:
@@ -171,7 +171,7 @@ def _str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _id(value: Any) -> str | None:
+def as_generation_id(value: Any) -> str | None:
     """
     A generation id, or ``None`` when it has no content (#469).
 
@@ -182,8 +182,10 @@ def _id(value: Any) -> str | None:
     the provider did not report it*, and an id with no content reports
     nothing.
 
-    **Blank is the sweep's definition**, ``not value.strip()``, so capture and
-    ``sweep._askable`` cannot disagree about which ids exist. ``strip`` decides
+    **One definition of blank, here**, ``not value.strip()``: ``sweep._askable``
+    calls this function, so capture and the sweep cannot disagree about which
+    ids exist. Public for that caller; this module imports only ``typing``,
+    so the sweep pays nothing for it. ``strip`` decides
     *whether* the id is blank and never *what* is stored: an id with content is
     returned byte-for-byte, surrounding whitespace included, because trimming
     at write time is irreversible and the endpoint is asked by the id as
@@ -214,14 +216,16 @@ def generation_id_from_headers(headers: dict[str, str]) -> str | None:
     **Written always, not only when the body has none** (#23): a 400 carries it
     and no body id, a 401 carries neither. Matched case-insensitively, because
     a header name is, and the caller may not have normalised the mapping.
-    An empty or blank value reads as ``None`` (:func:`_id`, #469): since #467
-    the sweep takes a header-only row, and ``''`` here would make it pending.
+    An empty or blank value reads as ``None`` (:func:`as_generation_id`,
+    #469): since #467 the sweep takes a header-only row that got no response
+    (``http_status`` null, a raised body read), and ``''`` here would make
+    such a row pending.
     """
     if not isinstance(headers, dict):
         return None
     for name, value in headers.items():
         if isinstance(name, str) and name.lower() == "x-generation-id":
-            return _id(value)
+            return as_generation_id(value)
     return None
 
 
@@ -242,9 +246,9 @@ def _usage(body: Any) -> dict:
 def generation_id_of_body(body: Any) -> str | None:
     """
     The body's ``id`` — the one that resolves at ``/api/v1/generation``.
-    ``None`` when it is empty or blank (:func:`_id`, #469).
+    ``None`` when it is empty or blank (:func:`as_generation_id`, #469).
     """
-    return _id(_dict(body).get("id"))
+    return as_generation_id(_dict(body).get("id"))
 
 
 def provider_of_body(body: Any) -> str | None:

@@ -2156,8 +2156,9 @@ answer landing on an `UNREACHABLE`. What each answer becomes:
   any 404 for a row with an empty id; both measured in round 5. **A 200 is a
   record only when its `data.id` is the id asked**, for the same reason: one
   archived record shows it, and a record that is not this generation's would
-  be stamped `FOUND` for good. A row with an empty id is never asked; the
-  socket stores any string. **The trade:** a rewording of the 404, or records
+  be stamped `FOUND` for good. A row with an empty id is never asked; since
+  #469 the socket writes a blank id as null, so only a row written before it
+  holds one. **The trade:** a rewording of the 404, or records
   named otherwise, turns every such answer into a failure — young rows are
   deferred as before, a past-bound row is stamped `UNREACHABLE` rather than
   `ABSENT` or `FOUND`, and passes stop on failed controls — loudly, each row

@@ -232,8 +232,9 @@ passes them through; the exit report states them apart from the run's own, and
 is made, and no row with an empty id, which is never asked, nor a fetch the
 budget refused before making it.
 
-Import cost: ``httpx`` and the statements' module (SQLAlchemy). The seam
-imports this inside its exit hook only.
+Import cost: ``httpx`` and the statements' module (SQLAlchemy);
+``src.db.capture.response``, for ``_askable``'s blank, imports only
+``typing``. The seam imports this inside its exit hook only.
 """
 from __future__ import annotations
 
@@ -245,6 +246,7 @@ from typing import Any, Callable, Protocol
 
 import httpx
 
+from src.db.capture.response import as_generation_id
 from src.db.models import EnrichmentOutcome
 from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
 
@@ -431,12 +433,14 @@ def _askable(generation_id: str | None) -> bool:
     """
     Whether an id can be asked at all. An empty or blank one cannot: asking
     ``?id=`` is a request about no generation (#436's review round 5, C2).
-    Since #469 capture reads such an id as absent, by this same definition
-    (``response._id``), so no new row carries one; this guard stays for the
-    rows the socket wrote before that, which stored any string a body or an
-    ``x-generation-id`` header carried, ``""`` included.
+    Blank is :func:`~src.db.capture.response.as_generation_id`'s, the one
+    capture reads with, called rather than restated so the two cannot drift.
+    Since #469 capture reads such an id as absent, so no new row carries one;
+    this guard stays for the rows the socket wrote before that, which stored
+    any string a body or an ``x-generation-id`` header carried, ``""``
+    included.
     """
-    return isinstance(generation_id, str) and bool(generation_id.strip())
+    return as_generation_id(generation_id) is not None
 
 
 NO_ID = _Answer("failed", detail="an empty generation id, not asked")

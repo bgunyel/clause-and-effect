@@ -13,8 +13,8 @@ is stored.
 **The three readers are one table of cases**, each reader reached through a
 shim that puts the id where that reader looks for it: a body's ``id``, an
 ``x-generation-id`` header, a message's ``response_metadata['id']``. Expected
-values are literals; nothing here calls a reader, or the sweep's ``_askable``,
-to build one.
+values are literals; nothing here calls a reader, ``as_generation_id`` or the
+sweep's ``_askable`` to build one.
 
 **The shared ``_str`` is out of scope** and is pinned unchanged: the body's
 ``provider``, ``model``, ``system_fingerprint``, ``finish_reason`` and
@@ -66,9 +66,9 @@ def test_an_id_with_surrounding_whitespace_is_not_trimmed(reader):
 @pytest.mark.parametrize(
     "field, read",
     [
-        ("provider", lambda body: response.provider_of_body(body)),
-        ("model", lambda body: response.model_of_body(body)),
-        ("system_fingerprint", lambda body: response.system_fingerprint_of_body(body)),
+        ("provider", response.provider_of_body),
+        ("model", response.model_of_body),
+        ("system_fingerprint", response.system_fingerprint_of_body),
     ],
 )
 def test_the_other_top_level_body_strings_still_read_empty_as_empty(field, read):
@@ -78,8 +78,8 @@ def test_the_other_top_level_body_strings_still_read_empty_as_empty(field, read)
 @pytest.mark.parametrize(
     "field, read",
     [
-        ("finish_reason", lambda body: response.finish_reason_of_body(body)),
-        ("native_finish_reason", lambda body: response.native_finish_reason_of_body(body)),
+        ("finish_reason", response.finish_reason_of_body),
+        ("native_finish_reason", response.native_finish_reason_of_body),
     ],
 )
 def test_the_choice_strings_still_read_empty_as_empty(field, read):
