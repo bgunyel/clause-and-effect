@@ -2088,7 +2088,9 @@ pass commits, still in one transaction, all or none. Before, one row the
 database could not take rolled back every pass it was in, for good. A deferral
 binds only the row's id, so a refused deferral is the database's fault, not
 the row's, and loses the pass; a pass that did not land ends the sweep, since
-the next would fail alike. The savepoints cost two round trips a write, paid
+the next would fail alike. So does one whose commit was not confirmed, below,
+though its next pass may well land: both report `written` 0, and the sweep
+cannot tell them apart (#511). The savepoints cost two round trips a write, paid
 only after a failure.
 
 **A pass whose commit fails is not tried again** (#465). The retry above starts

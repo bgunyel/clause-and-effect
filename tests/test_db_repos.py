@@ -898,25 +898,40 @@ def test_a_sweep_pass_is_one_transaction_committed_whole(enabled_log, monkeypatc
     assert LEDGER.written == 3
 
 
+@pytest.mark.parametrize(
+    ("fail_at", "first_transaction"),
+    [
+        ({2}, ["begin", STAMP, "execute raised", "rollback"]),
+        ({3}, ["begin", STAMP, DEFER, "execute raised", "rollback"]),
+    ],
+    ids=["a-middle-write", "the-last-write"],
+)
 def test_a_mid_pass_failure_rolls_back_the_whole_pass_and_tries_it_once_more(
-    enabled_log, monkeypatch
+    enabled_log, monkeypatch, fail_at, first_transaction
 ):
     """
     A pass that half-lands leaves rows stamped whose siblings' findings were
-    lost, and trap 4 makes a stamp permanent. So a failure at the second write
-    rolls back the first. The pass is then tried once more, each write in a
-    savepoint, and here the failure does not recur: the whole pass commits,
+    lost, and trap 4 makes a stamp permanent. So a failure at a write rolls
+    back the writes before it. The pass is then tried once more, each write in
+    a savepoint, and here the failure does not recur: the whole pass commits,
     nothing set aside. **Nothing was lost, so the ledger counts no failure**
     (#436's review round 3, C9): the first transaction's failure is a warning.
     Counted, a pass the retry committed whole read *failed* in the exit report
     and failed the standalone command.
+
+    **The last write's execute is a failure before the commit** (#465's
+    review round 1, G2), so it is retried like any other. #465 retries nothing
+    once every write has executed, and the one write whose failure sits
+    beside that line is the last: a flag set between its build and its
+    execute stayed green until this case, while it would call a ``\\u0000``
+    row that sorts last a commit failure and lose its pass on every run.
     """
-    calls = transaction(enabled_log, monkeypatch, fail_at={2})
+    calls = transaction(enabled_log, monkeypatch, fail_at=fail_at)
 
     assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(3)
 
     assert calls == [
-        "begin", STAMP, "execute raised", "rollback",
+        *first_transaction,
         "begin",
         "savepoint", STAMP, "release",
         "savepoint", DEFER, "release",
@@ -964,7 +979,10 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
     commit gets none, so that line is not said. Its own line is, because the
     ledger's cannot tell a reader the pass may have landed; both by the
     exception's type only (#436's review round 4, C10). The ledger's line is
-    pinned after its target, which comes from the environment's ``DB_URL``.
+    pinned whole, its target included: ``enabled_log`` fixes ``DB_URL`` to
+    ``FAKE_URL``, so the target is a literal too, and a line that quoted the
+    URL's password between a pinned prefix and suffix would pass (#465's
+    review round 1, G1).
     """
     transaction(enabled_log, monkeypatch, commit_fails_at={1})
 
@@ -977,12 +995,12 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
         "and it is counted as failed and not tried again."
     ]
     counted = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
-    assert len(counted) == 1
-    assert counted[0].startswith("Call log write failed (enrichment sweep) at ")
-    assert counted[0].endswith(
+    assert counted == [
+        "Call log write failed (enrichment sweep) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
         " — OSError: message withheld: it may quote a bound value. "
         "Further failures of this kind are counted, not logged."
-    )
+    ]
 
 
 def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):

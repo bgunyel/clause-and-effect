@@ -742,9 +742,11 @@ def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
     With every refusal of one row's write set aside by the repository, a pass
     that still did not land is the database's, and the next pass would fail
     the same way; the sweep stops and says so. Its counts are of what was
-    committed, so it counts no outcome. The reason names both ways a pass
-    reports nothing landed — a rollback, or a commit whose acknowledgement was
-    lost and may have applied (#465) — and claims neither.
+    committed, so it counts no outcome. A pass whose commit was not confirmed
+    (#465) reports the same ``EnrichmentLanded(0)`` and stops the sweep too,
+    though its next pass may well land: the sweep cannot tell the two apart
+    (#511), so the reason names both — a rollback, or a commit whose
+    acknowledgement was lost and may have applied — and claims neither.
     """
     first = full_pass("a")
     endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})

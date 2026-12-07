@@ -113,7 +113,8 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 def _sweep_failed(exc: Exception) -> None:
     """
-    A write of a sweep pass that did not land, counted and, first of its kind,
+    A write of a sweep pass that did not land, or a pass whose commit was not
+    confirmed (:func:`_commit_failed`, #465), counted and, first of its kind,
     said — by its type only, as :func:`_first_try_failed` is: a sweep write
     binds the whole generation record (#436's review round 6, C10), and the
     message :func:`~src.db.engine.redact` leaves can still quote a bound
@@ -137,8 +138,9 @@ def _first_try_failed(exc: Exception) -> None:
     **The exception's type only, never its text** (#436's review round 4,
     C10): a driver's message carried the statement's bound parameters, and a
     sweep write's include the whole generation record and its
-    ``workspace_id``. This line is logged on every failed pass, not once per
-    kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would
+    ``workspace_id``. This line is logged on every pass whose first
+    transaction failed before its commit, as :func:`_commit_failed`'s is on
+    every one that failed at it, not once per kind like the ledger's. Since #464 :func:`~src.db.engine.redact` would
     withhold the parameters and the server's ``CONTEXT:`` here too, but not a
     value the main error line quotes, one that spells SQLAlchemy's own lines
     (#508), or a field whose label a non-English libpq translated (#509), so
@@ -165,7 +167,7 @@ def _commit_failed(exc: Exception) -> None:
     counted by :func:`_sweep_failed` alone, without this line: there the
     failure may as well be any write of the second transaction, and telling
     the commit apart would need this flag a second time for a pass already
-    reported lost either way (#465 puts it out of scope).
+    reported lost either way (#465 puts it out of scope; #511 holds it).
     """
     logger.warning(
         "Enrichment sweep: a pass's commit failed (%s); it may have landed, and "
