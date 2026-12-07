@@ -1,0 +1,851 @@
+{
+  "started_utc": "2026-12-07T14:37:26+00:00",
+  "finished_utc": "2026-12-07T14:37:46+00:00",
+  "fetch_timeout": 10.0,
+  "pass_limit": 100,
+  "all": {
+    "n": 100,
+    "min": 0.0311,
+    "median": 0.2257,
+    "p90": 0.3431,
+    "p99": 0.5495,
+    "max": 0.7887,
+    "sum": 19.2468
+  },
+  "first": 0.5153,
+  "after_first": {
+    "n": 99,
+    "min": 0.0311,
+    "median": 0.2243,
+    "p90": 0.3431,
+    "p99": 0.7887,
+    "max": 0.7887,
+    "sum": 18.7315
+  },
+  "by_answer": {
+    "absent": {
+      "n": 50,
+      "min": 0.2069,
+      "median": 0.26185,
+      "p90": 0.3431,
+      "p99": 0.5495,
+      "max": 0.5495,
+      "sum": 13.9877
+    },
+    "record": {
+      "n": 50,
+      "min": 0.0311,
+      "median": 0.039,
+      "p90": 0.3253,
+      "p99": 0.7887,
+      "max": 0.7887,
+      "sum": 5.2591
+    }
+  },
+  "by_status": {
+    "200": 50,
+    "404": 50
+  },
+  "fetches": [
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.5153,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0001",
+      "seconds": 0.5495,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.4068,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0003",
+      "seconds": 0.2887,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.3253,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0005",
+      "seconds": 0.3064,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.7887,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0007",
+      "seconds": 0.3382,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.3537,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0009",
+      "seconds": 0.2272,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.2416,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0011",
+      "seconds": 0.258,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.3794,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0013",
+      "seconds": 0.4261,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.2946,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0015",
+      "seconds": 0.2769,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0752,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0017",
+      "seconds": 0.2315,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0848,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0019",
+      "seconds": 0.2681,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.0795,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0021",
+      "seconds": 0.3201,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.086,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0023",
+      "seconds": 0.2689,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0771,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0025",
+      "seconds": 0.2612,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0973,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0027",
+      "seconds": 0.2683,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0332,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0029",
+      "seconds": 0.3223,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0384,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0031",
+      "seconds": 0.2069,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0383,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0033",
+      "seconds": 0.2507,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.0397,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0035",
+      "seconds": 0.2321,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.043,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0037",
+      "seconds": 0.2593,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0375,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0039",
+      "seconds": 0.2706,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0429,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0041",
+      "seconds": 0.2991,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0362,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0043",
+      "seconds": 0.3431,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0321,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0045",
+      "seconds": 0.3958,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0356,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0047",
+      "seconds": 0.2661,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.0353,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0049",
+      "seconds": 0.2548,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.0389,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0051",
+      "seconds": 0.3698,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0447,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0053",
+      "seconds": 0.2988,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0355,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0055",
+      "seconds": 0.4232,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0357,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0057",
+      "seconds": 0.2286,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0371,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0059",
+      "seconds": 0.2444,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0372,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0061",
+      "seconds": 0.2604,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.081,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0063",
+      "seconds": 0.3218,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.0503,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0065",
+      "seconds": 0.2554,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0357,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0067",
+      "seconds": 0.2967,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0426,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0069",
+      "seconds": 0.2219,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0359,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0071",
+      "seconds": 0.2215,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0391,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0073",
+      "seconds": 0.2676,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0311,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0075",
+      "seconds": 0.2407,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.0384,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0077",
+      "seconds": 0.2135,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.0405,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0079",
+      "seconds": 0.2197,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0357,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0081",
+      "seconds": 0.2135,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0375,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0083",
+      "seconds": 0.2625,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0482,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0085",
+      "seconds": 0.3274,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3",
+      "seconds": 0.0352,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0087",
+      "seconds": 0.2882,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604001-HxB9lCtQ4J89DIDgHXUG",
+      "seconds": 0.0353,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0089",
+      "seconds": 0.2559,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604002-IkfyZH6VdB2oI8PlH9Ry",
+      "seconds": 0.0386,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0091",
+      "seconds": 0.2169,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604004-zDbOcRDMZXwkKFsONgpl",
+      "seconds": 0.0372,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1479
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0093",
+      "seconds": 0.2243,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604005-FWNP4eQHPSVrupsNHHjj",
+      "seconds": 0.0313,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0095",
+      "seconds": 0.2488,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788604093-voVY75H1XpkSOREW007c",
+      "seconds": 0.0843,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1397
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0097",
+      "seconds": 0.2271,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    },
+    {
+      "id": "gen-1788603999-mpUVWU2WNWp75PBo3TFc",
+      "seconds": 0.0346,
+      "status": 200,
+      "answer": "record",
+      "detail": "",
+      "bytes": 1481
+    },
+    {
+      "id": "gen-0000000000-probe468unknown0099",
+      "seconds": 0.2492,
+      "status": 404,
+      "answer": "absent",
+      "detail": "",
+      "bytes": 90
+    }
+  ]
+}

@@ -139,21 +139,28 @@ class AsyncRecordingLog(RecordingLog):
 
 def run_sweep(
     flavour: str, log_rows, endpoint: Endpoint, *, passes=1, lands=True, set_aside=(),
-    newest=None,
+    newest=None, **budgeted,
 ):
-    """One sweep through the flavour under test, over the endpoint given."""
+    """
+    One sweep through the flavour under test, over the endpoint given.
+    ``budgeted`` is ``budget`` and ``clock``, passed through when given (#468).
+    """
     transport = httpx.MockTransport(endpoint)
     if flavour == "sync":
         log = RecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
         with httpx.Client(transport=transport) as client:
-            report = sweep.sweep_sync(log, passes=passes, client=client, api_key=KEY)
+            report = sweep.sweep_sync(
+                log, passes=passes, client=client, api_key=KEY, **budgeted
+            )
         return log, report
 
     log = AsyncRecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
 
     async def go():
         async with httpx.AsyncClient(transport=transport) as client:
-            return await sweep.sweep_async(log, passes=passes, client=client, api_key=KEY)
+            return await sweep.sweep_async(
+                log, passes=passes, client=client, api_key=KEY, **budgeted
+            )
 
     return log, asyncio.run(go())
 
@@ -1493,6 +1500,29 @@ def test_the_command_takes_a_pass_count(command):
     assert calls == [("SyncCallLog", 3)]
 
 
+def test_the_command_sweeps_with_no_budget(monkeypatch):
+    """
+    The budget is the exit's (#468): the standalone command is where a
+    backlog is cleared, so it passes none and runs to its passes' end.
+    """
+    from src.scripts import enrichment_sweep
+
+    calls = []
+
+    def sweep_sync(log, *, passes, **rest):
+        calls.append(rest)
+        return sweep.SweepReport()
+
+    monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+    LEDGER.reset()
+    try:
+        enrichment_sweep.main(enrichment_sweep.parse_args([]))
+    finally:
+        LEDGER.reset()
+
+    assert calls == [{}]
+
+
 def test_a_sweep_that_stopped_early_exits_1(command):
     module, _, state = command
     state["stopped"] = "the generation endpoint refused the sweep (401)"
@@ -1893,3 +1923,353 @@ def test_a_row_with_no_id_on_another_server_or_already_stamped_stays_out():
         (HEADER_ONLY, "gen-header", False),
     ]
     assert table.newest_pending("openrouter") == "gen-header"
+
+
+# --------------------------------------------------------------------------
+# The exit budget (#468)
+# --------------------------------------------------------------------------
+
+# What `stopped` says when the budget ends a sweep, for a budget of 30 s.
+BUDGET_SPENT = (
+    "the sweep's budget of 30 s was spent; the rows it did not reach are left "
+    "for python -m src.scripts.enrichment_sweep"
+)
+# An async fetch that never answers: only the budget's timeout ends it.
+STALL = "<stalls until cancelled>"
+
+
+class Clock:
+    """The monotonic clock, moved by hand: the sweep reads it, and nothing sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class NoClock:
+    """A clock that must not be read: a sweep with no budget reads none."""
+
+    def __call__(self):
+        raise AssertionError("the clock was read")
+
+
+class Ticking(Endpoint):
+    """
+    The endpoint, moving ``clock`` forward by ``costs[id]`` seconds while it
+    answers — a list is spent one per request — so a fetch takes as long as a
+    test says. :data:`STALL` answers nothing, for the async client only.
+    """
+
+    def __init__(self, answers: dict, clock: Clock, costs: dict | None = None):
+        super().__init__(answers)
+        self.clock = clock
+        self.costs = costs or {}
+
+    def __call__(self, request: httpx.Request):
+        gid = request.url.params["id"]
+        cost = self.costs.get(gid, 0.0)
+        if isinstance(cost, list):
+            cost = cost.pop(0)
+        self.clock.now += cost
+        answer = self.answers[gid]
+        if (answer[0] if isinstance(answer, list) else answer) == STALL:
+            self.requests.append(request)
+            if isinstance(answer, list):
+                answer.pop(0)
+            return self._stall()
+        return super().__call__(request)
+
+    async def _stall(self):
+        await asyncio.sleep(3600)
+
+
+def outcomes(log: RecordingLog) -> list[list[tuple]]:
+    """Each committed pass, as (attempt, outcome) pairs."""
+    return [[(w.attempt_id, w.outcome) for w in writes] for writes in log.written]
+
+
+def timeouts(endpoint: Endpoint) -> list[dict]:
+    return [r.extensions["timeout"] for r in endpoint.requests]
+
+
+def test_the_exit_budget_is_thirty_seconds():
+    """
+    The value, from the timing recorded in
+    ``docs/eval-reports/2026-12-07-generation-fetch-timing`` (step 1 of #468):
+    the slowest 100-fetch pass of three, 19.25 s, with half as many again for
+    the controls a pass can add, 28.87 s, rounded up.
+    """
+    assert sweep.EXIT_BUDGET == 30.0
+
+
+def test_with_no_budget_no_clock_is_read_and_the_clients_timeout_stands(flavour):
+    """
+    The standalone command's sweep is unchanged: no deadline, and each request
+    carries the client's own timeout — ``httpx``'s default of 5 s here, since
+    the test's client sets none.
+    """
+    endpoint = Endpoint({"gen-a": (200, RECORD)})
+
+    log, report = run_sweep(
+        flavour, [[(OLD_FOUND, "gen-a", False)]], endpoint, clock=NoClock()
+    )
+
+    assert timeouts(endpoint) == [{"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}]
+    assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND)]]
+    assert report.stopped is None
+
+
+def test_each_sync_fetch_carries_the_budget_left_up_to_fetch_timeout():
+    """
+    ``min(FETCH_TIMEOUT, remaining)`` per phase: 10 s while 30 s are left, and
+    5 s once a fetch has taken 25 of them. Measured from the sweep's start,
+    not from the clock's zero, which is 1000 here.
+    """
+    clock = Clock()
+    endpoint = Ticking({"gen-a": (200, RECORD), "gen-b": (200, RECORD)}, clock, {"gen-a": 25.0})
+    rows = [(OLD_FOUND, "gen-a", False), (ROW_4, "gen-b", False)]
+
+    log, report = run_sweep("sync", [rows], endpoint, budget=30.0, clock=clock)
+
+    assert timeouts(endpoint) == [
+        {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0},
+        {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0},
+    ]
+    assert outcomes(log) == [[
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (ROW_4, EnrichmentOutcome.FOUND),
+    ]]
+    assert report.stopped is None
+
+
+def test_a_fetch_the_budget_cuts_is_no_answer_and_no_failure(flavour):
+    """
+    The correctness edge. The row is past the bound, and a fetch has been
+    answered, so a failure here would be judged by a control and stamped
+    ``UNREACHABLE``. Cut by the budget — the async fetch's ``asyncio.timeout``,
+    the sync fetch's shrunk per-phase timeout — it is neither: no write, no
+    control, no stamp, and the row after it is not asked. What the pass had is
+    committed, and the line says why it stopped.
+    """
+    clock = Clock()
+    cut = STALL if flavour == "async" else httpx.ReadTimeout("read timed out")
+    endpoint = Ticking(
+        {"gen-ok": (200, RECORD), "gen-slow": cut, "gen-later": (200, RECORD)},
+        clock, {"gen-ok": 29.999},
+    )
+    rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-slow", True), (ROW_4, "gen-later", True)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, budget=30.0, clock=clock)
+
+    assert endpoint.asked == ["gen-ok", "gen-slow"]
+    assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND)]]
+    assert report.stopped == BUDGET_SPENT
+    assert (report.fetched, report.unreachable, report.deferred) == (2, 0, 0)
+
+
+def test_a_sync_timeout_at_the_full_fetch_timeout_is_still_the_rows_failure():
+    """
+    The budget did not shrink it — 30 s left, so the fetch had all of
+    ``FETCH_TIMEOUT`` — so the timeout is the row's, as before #468: the
+    next row answers, and the past-bound row is stamped ``UNREACHABLE``.
+    """
+    clock = Clock()
+    endpoint = Ticking(
+        {"gen-slow": httpx.ReadTimeout("read timed out"), "gen-ok": (200, RECORD)}, clock
+    )
+    rows = [(OLD_404, "gen-slow", True), (OLD_FOUND, "gen-ok", True)]
+
+    log, report = run_sweep("sync", [rows], endpoint, budget=30.0, clock=clock)
+
+    assert timeouts(endpoint)[0] == {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}
+    assert outcomes(log) == [[
+        (OLD_404, EnrichmentOutcome.UNREACHABLE), (OLD_FOUND, EnrichmentOutcome.FOUND),
+    ]]
+    assert report.stopped is None
+
+
+def test_a_budget_spent_between_rows_ends_the_sweep_and_commits_what_it_had(flavour):
+    """
+    A full pass, so that a second would follow: the first fetch spends the
+    budget, so no other row is asked, no second pass reads the working set,
+    and the one answer is committed in one ``enrich_attempts`` call. The rows
+    not reached get no write — above all no ``ABSENT``.
+    """
+    clock = Clock()
+    rows = [(uuid.UUID(int=i), f"gen-{i}", True) for i in range(100)]
+    endpoint = Ticking({f"gen-{i}": (200, RECORD) for i in range(100)}, clock, {"gen-0": 31.0})
+
+    log, report = run_sweep(
+        flavour, [rows, rows], endpoint, passes=2, budget=30.0, clock=clock
+    )
+
+    assert endpoint.asked == ["gen-0"]
+    assert log.asked == [("openrouter", 100)]
+    assert outcomes(log) == [[(uuid.UUID(int=0), EnrichmentOutcome.FOUND)]]
+    assert report.line() == (
+        "Enrichment sweep: 1 fetched in 1 pass — 1 found, 0 absent, 0 unreachable, "
+        "0 deferred; 1 writes committed. Stopped: the sweep's budget of 30 s was "
+        "spent; the rows it did not reach are left for python -m "
+        "src.scripts.enrichment_sweep."
+    )
+
+
+def test_a_budget_spent_by_a_full_passs_last_row_runs_no_second_pass(flavour):
+    """
+    The pass ran to its end, every row answered, and its last fetch spent the
+    budget: the pass commits whole, and the next is not begun — its working
+    set is never read.
+    """
+    clock = Clock()
+    rows = [(uuid.UUID(int=i), f"gen-{i}", True) for i in range(100)]
+    endpoint = Ticking({f"gen-{i}": (200, RECORD) for i in range(100)}, clock, {"gen-99": 31.0})
+
+    log, report = run_sweep(
+        flavour, [rows, rows], endpoint, passes=2, budget=30.0, clock=clock
+    )
+
+    assert len(endpoint.asked) == 100
+    assert log.asked == [("openrouter", 100)]
+    assert [len(writes) for writes in log.written] == [100]
+    assert (report.passes, report.found, report.stopped) == (1, 100, BUDGET_SPENT)
+
+
+def test_a_timeout_error_that_is_not_the_budgets_still_propagates():
+    """
+    ``asyncio.timeout`` raises ``TimeoutError`` on its own expiry, and so may
+    something else under it. Only the budget's expiry is a cut: this one, with
+    the whole 30 s still left, raises out of the sweep as it would with no
+    budget at all.
+    """
+    clock = Clock()
+
+    def raises(request):
+        raise TimeoutError("not the budget's")
+
+    log = AsyncRecordingLog([(OLD_FOUND, "gen-a", True)])
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(raises)) as client:
+            await sweep.sweep_async(
+                log, passes=1, client=client, api_key=KEY, budget=30.0, clock=clock
+            )
+
+    with pytest.raises(TimeoutError, match="not the budget's"):
+        asyncio.run(go())
+    assert log.written == []
+
+
+@pytest.mark.parametrize("where", ["mid-pass", "end-of-pass"])
+def test_a_budget_spent_while_failures_wait_for_their_control_defers_them(flavour, where):
+    """
+    The control is not fetched, so nothing judges the failures waiting: they
+    are deferred, never stamped, though each is past the bound and an id has
+    been answered. Mid-pass, the pair's control; at the end, the lone
+    failure's.
+    """
+    clock = Clock()
+    answers = {"gen-ok": (200, RECORD), "gen-bad": (500, "boom"), "gen-bad2": (500, "boom"),
+               "gen-later": (200, RECORD)}
+    if where == "mid-pass":
+        endpoint = Ticking(answers, clock, {"gen-bad2": 31.0})
+        rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-bad", True),
+                (ROW_4, "gen-bad2", True), (ROW_5, "gen-later", True)]
+        waiting = [(OLD_404, None), (ROW_4, None)]
+    else:
+        endpoint = Ticking(answers, clock, {"gen-bad": 31.0})
+        rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-bad", True)]
+        waiting = [(OLD_404, None)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, budget=30.0, clock=clock)
+
+    assert endpoint.asked == [row[1] for row in rows if row[1] != "gen-later"]
+    assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND), *waiting]]
+    assert report.stopped == BUDGET_SPENT
+
+
+@pytest.mark.parametrize("where", ["mid-pass", "end-of-pass"])
+def test_a_control_fetch_the_budget_cuts_leaves_its_failures_deferred(flavour, where):
+    """
+    The control itself cut: what it was judging stays unproven. Without the
+    budget's own reason, a cut control would read as a failed one — the
+    endpoint's outage — which defers too, so ``stopped`` is what tells them
+    apart. Mid-pass, the pair's control, and the row after it is not asked;
+    at the end, the lone failure's.
+    """
+    clock = Clock()
+    cut = STALL if flavour == "async" else httpx.ReadTimeout("read timed out")
+    answers = {"gen-ok": [(200, RECORD), cut], "gen-bad": (500, "boom"),
+               "gen-bad2": (500, "boom"), "gen-later": (200, RECORD)}
+    if where == "mid-pass":
+        endpoint = Ticking(answers, clock, {"gen-ok": [25.0, 0.0], "gen-bad2": 4.999})
+        rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-bad", True),
+                (ROW_4, "gen-bad2", True), (ROW_5, "gen-later", True)]
+        asked = ["gen-ok", "gen-bad", "gen-bad2", "gen-ok"]
+        waiting = [(OLD_404, None), (ROW_4, None)]
+    else:
+        endpoint = Ticking(answers, clock, {"gen-ok": [25.0, 0.0], "gen-bad": 4.999})
+        rows = [(OLD_FOUND, "gen-ok", True), (OLD_404, "gen-bad", True)]
+        asked = ["gen-ok", "gen-bad", "gen-ok"]
+        waiting = [(OLD_404, None)]
+
+    log, report = run_sweep(flavour, [rows], endpoint, budget=30.0, clock=clock)
+
+    assert endpoint.asked == asked
+    assert outcomes(log) == [[(OLD_FOUND, EnrichmentOutcome.FOUND), *waiting]]
+    assert report.stopped == BUDGET_SPENT
+
+
+def test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_taken():
+    """
+    **The trade, taken knowingly** (#468, decision 1). The sync path caps each
+    phase of a fetch at the budget left, not the fetch: a server that trickles
+    bytes, each read inside the cap, holds it past the budget, and ``httpx``'s
+    sync client has no total deadline to stop it. Here the second fetch was
+    given 5 s a phase and took 20; it answered, so its answer is taken, and the
+    pass stops after it. A trickle that never ends is unbounded on this path.
+    """
+    clock = Clock()
+    endpoint = Ticking(
+        {"gen-a": (200, RECORD), "gen-b": (200, RECORD), "gen-c": (200, RECORD)},
+        clock, {"gen-a": 25.0, "gen-b": 20.0},
+    )
+    rows = [(OLD_FOUND, "gen-a", False), (ROW_4, "gen-b", False), (ROW_5, "gen-c", False)]
+
+    log, report = run_sweep("sync", [rows], endpoint, budget=30.0, clock=clock)
+
+    assert timeouts(endpoint)[1] == {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
+    assert endpoint.asked == ["gen-a", "gen-b"]
+    assert outcomes(log) == [[
+        (OLD_FOUND, EnrichmentOutcome.FOUND), (ROW_4, EnrichmentOutcome.FOUND),
+    ]]
+    assert report.stopped == BUDGET_SPENT
+
+
+def test_an_outer_cancellation_of_a_budgeted_async_sweep_still_propagates():
+    """
+    Only the budget's own expiry is absorbed. A Ctrl-C at exit cancels the
+    sweep's task, and that still raises out of it with nothing committed, as
+    it did before #468.
+    """
+    clock = Clock()
+    entered = asyncio.Event()
+
+    async def stall(request):
+        entered.set()
+        await asyncio.sleep(3600)
+
+    log = AsyncRecordingLog([(OLD_FOUND, "gen-a", True)])
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(stall)) as client:
+            task = asyncio.create_task(sweep.sweep_async(
+                log, passes=1, client=client, api_key=KEY, budget=30.0, clock=clock
+            ))
+            await entered.wait()
+            task.cancel()
+            await task
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(go())
+    assert log.written == []

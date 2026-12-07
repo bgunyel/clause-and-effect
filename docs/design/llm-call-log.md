@@ -2038,6 +2038,28 @@ and interruptible: an interrupted pass never commits, so it degrades to *run it
 again*, and a row that is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
 
+**The exit pass runs under a wall-clock budget, the command under none**
+(#468). `FETCH_TIMEOUT` (10 s) bounds each phase of a fetch, not the fetch,
+and nothing bounded a pass, so an endpoint answering each phase just inside the
+limit could hold any entry point's exit, the product CLI's and
+`index_documents`'s included, for minutes after its work was done. The seam now
+passes `sweep.EXIT_BUDGET`, 30 s on a monotonic clock from the sweep's start,
+derived from a timing (`docs/eval-reports/2026-12-07-generation-fetch-timing`):
+three passes of 100 sequential fetches, n=300, every one answered, took 19.25 s
+at the slowest; with half as many fetches again for the controls a pass can
+add, 28.87 s, rounded up. The budget is checked before each fetch and bounds the
+one in flight — `asyncio.timeout` on the async path, each phase's timeout
+shrunk to what is left on the sync one — and **a fetch it cuts is neither an
+answer nor a failure**: its row is written nothing, and a failure waiting for
+it as a control stays deferred, so the budget never stamps a row
+`UNREACHABLE`. The pass commits what it had, no pass follows, and the exit's
+*Enrichment sweep* line says *Stopped: the sweep's budget of 30 s was spent*.
+Only the budget's own expiry is a cut; a Ctrl-C still propagates. **The trade,
+taken knowingly:** the sync path caps each phase, not how many reads a fetch
+takes, because `httpx`'s sync client has no total deadline, so a server that
+trickles bytes holds a sync exit past the budget. The judge's entry points are
+async and do not have that gap.
+
 **Its fetches log no `httpx` line below WARNING** (#466). `httpx` logs one
 `HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
 over 100 pending rows printed 101 lines — measured at #466's triage, with a
@@ -2194,7 +2216,9 @@ provider availability. **The 24 h constant (`statements.GIVE_UP_AGE`) is
 deliberately generous and explicitly unmeasured** — five observations of the
 lag, 6.84 s to 13.84 s, bound nothing — and is registered as unmeasured so that
 it is not later cited as a measured window. The database judges it, as
-`past_bound` beside each row, so the sweep reads no clock of its own.
+`past_bound` beside each row, so the sweep reads no clock of its own for it.
+The one clock the sweep reads is a monotonic one, for the exit pass's budget
+(#468, below), which says when to stop fetching and never what a row is.
 
 `enrichment_outcome` is a plain `String` per decision 12: a Python `Enum` whose
 `.value` is written, never `sqlalchemy.Enum` — the native form creates the
@@ -2264,7 +2288,9 @@ fetch costs a second transaction per pass, which departs from #23's one. Written
 to `last_enrich_attempt_at`, the column the floor reads, the claim would also
 lapse after 60 s, and the rows a longer pass had not yet fetched would be
 visible to another sweep again. That follows from reading the code. How long a
-pass runs is unmeasured (#468).
+pass runs was timed once, at 14.50 s to 19.25 s for 100 answered fetches on
+2026-12-07, and an exit pass is cut at 30 s (#468); a standalone pass against a
+slow endpoint has no bound.
 **Both sides of the floor are the database's clock**: the stamps are `now()` in the
 SQL, never a bound Python `datetime`, because a sweep host two minutes behind
 the database would otherwise re-fetch on every pass (#436, from #437's
@@ -2850,9 +2876,16 @@ match, and no number was spent.
   throwaway Postgres 17. The first seamed run with `DB_URL` set is its first
   live pass, and the line *Enrichment sweep: N fetched in P passes — …* is what
   to read.
-- **What the sweep costs at exit is unmeasured.** Fetches are sequential, one
-  round trip each, up to 100 at an entry point's exit. A judged panel run
-  leaves far more than one pass, which is the standalone command's to clear.
+- **The exit budget rests on one afternoon's timing.** 30 s, from three
+  passes of 100 fetches on 2026-12-07 (§*The enrichment sweep*), from one
+  machine, against archived generation ids and unknown ones. A record fetched
+  seconds after its generation, which is what an exit mostly asks for, was not
+  timed, and neither was the endpoint under load. A budget too tight costs
+  nothing but rows left pending for the next exit or the standalone command;
+  the *Stopped:* reason on the exit line is how to notice it. A judged panel
+  run leaves far more than one pass, which is the standalone command's to
+  clear, and the command runs with no budget. A sync exit's fetch that
+  trickles bytes is still unbounded (§*The enrichment sweep*).
 - **A row whose write the database refuses is never enriched.** It no longer
   blocks the sweep — the write is set aside as a deferral (§*The enrichment
   sweep*) — but nothing about the row changes, so it is fetched once a sweep,
