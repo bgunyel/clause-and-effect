@@ -1988,8 +1988,12 @@ exit report. Both the exit pass and the standalone command run the sweep
 inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
 `httpx` logger at WARNING or above and puts its level back afterwards, raised
 or not; `httpx` has no logger per client to configure instead. The sweep's own
-report line and warnings come from its own logger and are unchanged, and an
-entry point's own requests, made before the exit pass, still log their line.
+report line and warnings come from its own logger and are unchanged.
+Requests made outside a sweep still log their line — an entry point's body's,
+made and waited for before the exit pass — but not one made during the block
+by a task or thread the body left running, since the logger is the process's;
+and in the standalone command the sweep is the body, so its requests are the
+ones quieted.
 
 The sweep is **exhaustive** — no sampling draw, because a draw makes
 `enriched_at IS NULL` mean *unswept or never drawn* and needs a third state to

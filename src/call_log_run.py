@@ -492,7 +492,9 @@ async def _sweep_async() -> None:
     Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
     fetch would land between the entry point's output and the exit report,
     one for each row the pass asks about and one for each control fetch. The
-    body has finished by here, so its own request lines are not touched.
+    body has returned by here, so the requests it made and waited for keep
+    their line; one made during the sweep by a task or thread it left running
+    loses it, since the logger is the process's.
     """
     from src.db import sweep
     from src.db.repos import AsyncCallLog

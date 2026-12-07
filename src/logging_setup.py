@@ -35,10 +35,12 @@ of the 26 configured none before #433 and `print` their report. For them the
 seam's call puts the root logger at INFO on stdout, and every library's INFO
 records land beside the printed report — `httpx`'s line per request among them,
 measured, with the log disabled as much as enabled — so a redirect of such a
-report collects them too. The exception is the enrichment sweep's fetches at
-exit, held below WARNING by :func:`quiet_httpx` (#466); the entry point's own
-requests still log their line. Whether the seam should configure logging at all is
-open (#450, open question 1). Those entry points are not evidence either way
+report collects them too. The exception is the enrichment sweep's fetches,
+whose `httpx` logger :func:`quiet_httpx` holds at WARNING or above (#466) — at
+the seam's exit, and in the standalone command, where the sweep is the body and
+so its requests are the ones quieted. Requests made outside a sweep, and waited
+for before it began, still log their line. Whether the seam should configure
+logging at all is open (#450, open question 1). Those entry points are not evidence either way
 about the stdout default.
 
 **The default holds only while the logger carries the report.** `score_retrieval`
@@ -109,10 +111,12 @@ def quiet_httpx() -> Iterator[None]:
     module-global ``logging.getLogger("httpx")``, not a logger per client, so
     there is no option on the client the sweep builds that quiets it. Naming
     the logger also keeps ``httpx`` out of this module's imports. The cost of a
-    global: any other ``httpx`` request made in the block is quieted too. The
-    callers run it where the entry point's body has finished (the seam's exit
-    sweep) or where the sweep is the body (the standalone command), so the
-    body's own request lines are left as they were.
+    global: any other ``httpx`` request made in the block is quieted too,
+    whoever makes it. At the seam's exit sweep the entry point's body has
+    returned, so the requests it made and waited for keep their line; one a
+    task or thread it left running makes during the block does not. In the
+    standalone command the sweep is the body, so the body's requests are the
+    ones quieted, which is the point.
 
     **Raised, never lowered.** A level already above WARNING stays where it
     is; NOTSET — what ``httpx`` has when nothing configured it — becomes
