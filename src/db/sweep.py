@@ -154,7 +154,10 @@ fail alike. Interrupted — a Ctrl-C at exit — the open transaction is never
 committed, and the sweep degrades to *run it again*, never to a biased sample:
 the sweep is exhaustive, and a row it did not finish is one it did not touch.
 The report's counts are of what was committed, so a pass that rolled back
-counts no outcome.
+counts no outcome. Nor does one whose commit failed (#465), though a commit
+whose acknowledgement was lost may have landed: the repository does not
+retry it, counts it as a failure, and reports it lost, so the report can
+fall short of what the database holds and never runs ahead of it.
 
 **The phase-2 provider reading** — the successful entry's ``provider_name``
 inside the chain — is archived in ``routing_chain`` and ``generation_record``

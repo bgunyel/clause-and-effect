@@ -2091,6 +2091,19 @@ the row's, and loses the pass; a pass that did not land ends the sweep, since
 the next would fail alike. The savepoints cost two round trips a write, paid
 only after a failure.
 
+**A pass whose commit fails is not tried again** (#465). The retry above starts
+only on a failure before every write has executed — a write's execute, or its
+builder refusing — never on one at the `COMMIT`. A commit can fail at the client
+after the server applied it, its acknowledgement lost on the wire, and a retry
+then ran every write a second time: the stamps matched nothing, but each
+deferral incremented `enrich_attempts` again, a look that never happened, in a
+record that cannot be rebuilt (#23). F4 loses nothing by it, since a JSONB
+refusal fails at the execute. Such a pass is counted as **one failure** with
+nothing written and ends the sweep, **whether or not it landed**: when the
+commit did apply, the ledger reports a failure for a pass that landed, on
+purpose, because an outcome nobody can confirm must not read clean. When it
+truly failed, nothing was stamped and the next sweep finds the rows pending.
+
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives
 up after one look, an hourly cron after twenty-four. Age is a property of

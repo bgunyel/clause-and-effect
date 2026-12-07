@@ -150,6 +150,24 @@ def _first_try_failed(exc: Exception) -> None:
     )
 
 
+def _commit_failed(exc: Exception) -> None:
+    """
+    A pass's commit failed, after every write of it executed (#465). Said, and
+    counted as one failure through :func:`_sweep_failed`, **not tried again**:
+    a commit can fail at the client after the server applied it — the
+    acknowledgement lost on the wire — and a retry then ran every write a
+    second time, each deferral adding a look that never happened to
+    ``enrich_attempts``. Said apart from the ledger's line because that line
+    cannot tell a reader that the pass may have landed. By the exception's
+    type only, for :func:`_first_try_failed`'s reason.
+    """
+    logger.warning(
+        "Enrichment sweep: a pass's commit failed (%s); it may have landed, and "
+        "it is counted as failed and not tried again.", type(exc).__name__,
+    )
+    _sweep_failed(exc)
+
+
 def _landed(
     writes: Sequence[statements.EnrichmentWrite],
     refused: Mapping[uuid.UUID, Exception] | None = None,
@@ -276,9 +294,10 @@ class AsyncCallLog:
         an answer written over an ``UNREACHABLE``, which replaces it
         (``statements._answerable``, #463).
 
-        **A failed transaction is tried once more, with each write in a
-        savepoint** (#436's review round 2, F4). A write the database or the
-        builder refuses there is rolled back to its savepoint and **set aside**:
+        **A transaction that failed before its commit is tried once more, with
+        each write in a savepoint** (#436's review round 2, F4). A write the
+        database or the builder refuses there is rolled back to its savepoint
+        and **set aside**:
         its row is written a deferral instead — the look, and no stamp — and
         the rest of the pass commits. Before this, one row the database could
         not take (a record holding ``\\u0000``, which JSONB refuses, is the one
@@ -294,14 +313,37 @@ class AsyncCallLog:
         one failure; the first transaction's failure is logged and not
         counted, because the retry decides whether anything was lost (#436's
         review round 3, C9).
+
+        **A failure at the commit, once every write has executed, is not tried
+        again** (#465). A commit can fail at the client after the server
+        applied it — its acknowledgement lost on the wire — and a retry then
+        ran every write a second time: each stamp matched nothing
+        (``statements._unstamped``), but each deferral incremented
+        ``enrich_attempts`` again, so a row looked at once read 2, a record
+        that cannot be rebuilt after the fact (#23). Not retrying costs F4
+        nothing: the one known shape it exists for, a ``\\u0000`` JSONB
+        refuses, fails at the execute, never at the commit. The pass is said,
+        counted as **one failure** with nothing written, and reported lost —
+        ``written`` 0, *stop* — **whether or not it landed**, and that is the
+        trade, taken on purpose: when the commit did apply, the ledger reports
+        a failure for a pass that landed, because an outcome nobody can confirm
+        must not read clean. When it truly failed nothing was stamped, and the
+        next sweep finds the rows still pending. A lost acknowledgement on the
+        retry's commit is already one failure with ``written`` 0, and there is
+        no third try.
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
+        executed = False
         try:
             async with engine_module.get_async_engine().begin() as conn:
                 for write in writes:
                     await conn.execute(statements.enrichment_write(write))
+                executed = True
         except Exception as exc:
+            if executed:
+                _commit_failed(exc)
+                return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
         else:
             return _landed(writes)
@@ -624,15 +666,21 @@ class SyncCallLog:
     ) -> statements.EnrichmentLanded:
         """
         See :meth:`AsyncCallLog.enrich_attempts`: one transaction, all or
-        none, and once more with savepoints after a failure.
+        none, and once more with savepoints after a failure before the commit,
+        never after one at it (#465).
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
+        executed = False
         try:
             with engine_module.get_sync_engine().begin() as conn:
                 for write in writes:
                     conn.execute(statements.enrichment_write(write))
+                executed = True
         except Exception as exc:
+            if executed:
+                _commit_failed(exc)
+                return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
         else:
             return _landed(writes)
