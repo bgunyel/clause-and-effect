@@ -96,6 +96,7 @@ def main(args: argparse.Namespace, *, connected: bool = True) -> int:
     from src.db import sweep
     from src.db.repos import SyncCallLog
     from src.db.repos.ledger import LEDGER
+    from src.logging_setup import quiet_httpx
 
     if not connected:
         logger.info(
@@ -109,7 +110,11 @@ def main(args: argparse.Namespace, *, connected: bool = True) -> int:
     # failure answers ``[]`` — the same as nothing pending — so the ledger's
     # read count is the only place it shows.
     failed_before = LEDGER.failed + LEDGER.reads_failed
-    report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
+    # One `httpx` line per fetch, over as many passes as `--passes` allows, is
+    # noise around the command's own report (#466); the sweep makes every
+    # request this command's body makes, so none of them logs its `httpx` line.
+    with quiet_httpx():
+        report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
     unaccounted = LEDGER.failed + LEDGER.reads_failed - failed_before - report.set_aside
     if unaccounted > 0:
         logger.warning(

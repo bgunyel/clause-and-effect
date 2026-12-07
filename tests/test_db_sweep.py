@@ -1627,3 +1627,52 @@ def test_a_failed_newest_read_is_read_again_at_the_next_need(flavour):
 
     assert report.passes == 2
     assert log.newest_asked == 2
+
+
+@pytest.mark.parametrize("before", [0, 20])
+def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, before):
+    """
+    #466: the command's passes printed one ``HTTP Request:`` line per fetch.
+    Run for real, over a fake log and the endpoint at the default transport,
+    under the real ``setup_logging``: its report is there and no request line
+    is, and ``httpx`` is back at the level it started at, NOTSET (0) or INFO (20).
+    """
+    import io
+
+    from src import logging_setup
+    from src.db import repos
+    from src.scripts import enrichment_sweep
+
+    endpoint = Endpoint({"gen-1": NOT_FOUND, "gen-2": NOT_FOUND})
+    monkeypatch.setattr(
+        repos, "SyncCallLog",
+        lambda: RecordingLog([(YOUNG_404, "gen-1", False), (ROW_4, "gen-2", False)]),
+    )
+    monkeypatch.setattr(sweep, "_api_key", lambda: KEY)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, r: endpoint(r))
+
+    root, httpx_logger = logging.getLogger(), logging.getLogger("httpx")
+    handlers, level, httpx_level = list(root.handlers), root.level, httpx_logger.level
+    stream = io.StringIO()
+    try:
+        httpx_logger.setLevel(before)
+        root.handlers.clear()
+        logging_setup.setup_logging(stream=stream)
+        LEDGER.reset()
+
+        code = enrichment_sweep.main(enrichment_sweep.parse_args([]))
+
+        assert httpx_logger.level == before
+    finally:
+        root.handlers.clear()
+        root.handlers.extend(handlers)
+        root.setLevel(level)
+        httpx_logger.setLevel(httpx_level)
+        LEDGER.reset()
+
+    assert code == 0
+    assert endpoint.asked == ["gen-1", "gen-2"]
+    assert [line[17:] for line in stream.getvalue().splitlines()] == [
+        "Enrichment sweep: 2 fetched in 1 pass — 0 found, 0 absent, 0 unreachable, "
+        "2 deferred; 2 writes committed.",
+    ]

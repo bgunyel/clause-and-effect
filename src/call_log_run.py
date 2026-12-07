@@ -488,19 +488,30 @@ async def _sweep_async() -> None:
     The exit sweep (#436): ``EXIT_PASSES`` passes of :mod:`src.db.sweep`
     through the judge path's repository. Imported here, so importing the seam
     loads neither ``httpx`` nor SQLAlchemy.
+
+    Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
+    fetch would land between the entry point's output and the exit report,
+    one for each row the pass asks about and one for each control fetch. The
+    body has returned by here, so the requests it made and waited for keep
+    their line; one made during the sweep by a task or thread it left running
+    loses it, since the logger is the process's.
     """
     from src.db import sweep
     from src.db.repos import AsyncCallLog
+    from src.logging_setup import quiet_httpx
 
-    await sweep.sweep_async(AsyncCallLog(), passes=sweep.EXIT_PASSES)
+    with quiet_httpx():
+        await sweep.sweep_async(AsyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 def _sweep_sync() -> None:
     """The exit sweep, through the product path's repository. See :func:`_sweep_async`."""
     from src.db import sweep
     from src.db.repos import SyncCallLog
+    from src.logging_setup import quiet_httpx
 
-    sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES)
+    with quiet_httpx():
+        sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES)
 
 
 @asynccontextmanager
