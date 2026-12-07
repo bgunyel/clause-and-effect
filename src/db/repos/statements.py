@@ -463,6 +463,10 @@ def _fetchable_id():
     side it exists for; the argument order is that rule, so a row carrying
     both is fetched by its body id. Labelled ``generation_id``, the name the
     sweep and the repositories have always read, so neither changed.
+
+    ``coalesce`` falls back on null only, not on an empty string: a body id
+    written as ``''`` is fetched as ``''`` and its header id is never asked.
+    That row is #469's, which is open; nothing here works around it.
     """
     attempt = LlmAttempt.__table__.c
     return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(
@@ -486,12 +490,18 @@ def _awaiting_enrichment(llm_server: str):
 
     **Whether a header-only id resolves at ``/api/v1/generation`` is
     unobserved**, and nothing here depends on it. If it does not, the endpoint
-    answers *Generation <id> not found*: the row is deferred inside the
-    give-up bound and stamped ``ABSENT`` past it, which is a true record where
-    there was none. That the lookup succeeds is not claimed.
+    should answer *Generation <id> not found* — what an unknown well-formed id
+    drew live on 2026-12-01, where only a malformed id drew a 400 — and the
+    row is deferred inside the give-up bound and stamped ``ABSENT`` past it,
+    which is a true record where there was none. That the lookup succeeds is
+    not claimed.
 
-    **Two header-only rows stay out, on purpose, and ``http_status IS NULL``
-    is what keeps them out.** The trades, taken knowingly:
+    **A header-only row is taken exactly when it got no response**, and
+    ``http_status IS NULL`` is the term that decides it, in both directions.
+
+    *Every header-only row that kept a status stays out* — a 400, a 429, a
+    502, a non-streamed 200 whose body carried no ``id`` — whatever the
+    status. Two of them have a reason recorded, the trades taken knowingly:
 
     1. **A 400.** It carries a header id, but #23's paired control measured
        that the endpoint holds nothing for a 400'd generation. Taking it would
@@ -500,6 +510,16 @@ def _awaiting_enrichment(llm_server: str):
        status and the header id and no body id, since the caller reads the
        body itself. No caller under ``src/`` streams today, and widening the
        working set for one is a new issue's decision, not #467's.
+
+    The rest stay out by the same term, with no reason recorded for any of
+    them; taking one in would be a decision of its own.
+
+    *A 400 whose body read raised is taken in.* The socket writes
+    ``http_status`` null whenever the body read raised, status line or not
+    (#385 item 4), so that row is the shape a raised 200 is, and taking the
+    200 takes it. It is fetched every sweep for 24 h and then stamped
+    ``ABSENT``: a true record, at the cost trade 1 avoids for a 400 that got
+    its body. A 400 whose body read raised has not been seen live.
 
     ``generation_id IS NULL`` in the second arm is implied by the first arm
     failing, and is spelled so that each arm reads as one shape of row. The
@@ -536,6 +556,16 @@ def newest_pending(llm_server: str) -> Select:
     The rule and the id are :func:`pending_enrichment`'s (#467), so the
     control can be any row the working set can hold, a header-only one
     included, asked by the id that row would be asked by.
+
+    **A trade, taken with #467's brief:** if a header id were answered in some
+    shape other than the exact *Generation <id> not found* 404 or a record
+    whose ``data.id`` is that id, a pass that needed a header-only control
+    would stop, reporting an outage. That fails loud — it defers and stamps
+    nothing — and two observations bound it: on #23 §7's evidence the body
+    and header ids agreed on all 7 attempts carrying both
+    (``reads.IdAgreement``), so a header id has the body id's format; and an
+    unknown well-formed id, read live on 2026-12-01, answered exactly
+    *Generation <id> not found*, only a malformed one drawing a 400.
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -550,8 +580,9 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     """
     The sweep's working set: attempts with a generation id and no stamp, each
     by the id it is fetched by — the body's, or the header's on a row that got
-    no response (:func:`_awaiting_enrichment` says which rows, and which two
-    header-only shapes stay out and why; #467) — and each
+    no response (:func:`_awaiting_enrichment` says which rows: every
+    header-only row that kept a status stays out, two of them with a reason
+    recorded; #467) — and each
     with ``past_bound`` — whether it is older than :data:`GIVE_UP_AGE`, the
     give-up bound, which is **unmeasured** (see the constant). Judged here, by
     the database's clock against ``started_at``, so the sweep decides from a

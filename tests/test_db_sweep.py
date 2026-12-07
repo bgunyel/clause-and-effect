@@ -1247,10 +1247,14 @@ def where_holds(clause, row: dict) -> bool:
         if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
             return left == clause.right.value
         if clause.operator is operators.lt and left is None:
-            # SQL's unknown, read as false: sound only because no shape read
-            # here negates. The working set's 60 s floor is the one `<` it
-            # meets (#467), and only on rows never looked at, since a time
-            # against `now()` is what this fake cannot evaluate.
+            # Here so the floor's `<` arm (#467) does not raise, and never
+            # decisive: `OR` is evaluated eagerly above, so that an unread
+            # shape in any arm still raises, and the only rows that reach
+            # this are ones never looked at, whose `IS NULL` arm already
+            # holds. Either return value passes every test (review round 1
+            # of #514, M9). A row with a stamp time would reach `<` with a
+            # non-null left and raise: a time against `now()` is what this
+            # fake cannot evaluate. False is SQL's unknown, read as false.
             return False
     raise AssertionError(f"a WHERE shape this fake does not read: {clause!r}")
 
@@ -1694,6 +1698,8 @@ HEADER_ONLY = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000467")
 BOTH_IDS = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000468")
 HEADER_400 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000469")
 HEADER_STREAMED_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
+HEADER_429 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000471")
+HEADER_502 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000472")
 
 
 def selected(column, row: dict):
@@ -1770,6 +1776,11 @@ def test_a_header_only_row_with_no_response_is_fetched_by_its_header_id():
     socket wrote ``generation_id`` null, ``generation_id_header`` set and
     ``http_status`` null. The row is pending, the endpoint is asked for the
     header id, and the record stamps the row by its ``attempt_id``.
+
+    The row is the same whatever status line preceded the raise, since the
+    socket nulls it either way (``test_db_socket.py``, a 400 raised mid-body):
+    so a 400 whose body read raised is this row, and is taken in. A fixture
+    labelled 400 here would be this tuple under another name.
     """
     table = AttemptTable([(HEADER_ONLY, None, "gen-header", None, False)])
     endpoint = Endpoint({"gen-header": (200, RECORD)})
@@ -1812,8 +1823,12 @@ def test_a_row_carrying_both_ids_is_fetched_by_its_body_id():
 
 def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
     """
-    The two trades #467 takes knowingly, as rows the working set must not
-    return. **A 400**: #23's paired control measured that the endpoint holds
+    Every header-only row that kept a status stays out, whatever the status:
+    ``http_status IS NULL`` is the term, and a 429 and a 502 are here so that
+    a rule narrowed to the two named statuses goes red. A non-streamed 200
+    whose body carried no ``id`` is the streamed 200's tuple, and is covered
+    by it. The two with a reason recorded are the trades #467 takes
+    knowingly. **A 400**: #23's paired control measured that the endpoint holds
     nothing for a 400'd generation, so fetching it would re-fetch a measured
     negative every sweep for 24 h. **A streamed 200**: a ``stream=True``
     caller reads the body itself, so the socket writes a status and the header
@@ -1824,6 +1839,8 @@ def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
     table = AttemptTable([
         (HEADER_400, None, "gen-400", 400, False),
         (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
+        (HEADER_429, None, "gen-429", 429, False),
+        (HEADER_502, None, "gen-502", 502, False),
         (HEADER_ONLY, None, "gen-header", None, False),
     ])
 

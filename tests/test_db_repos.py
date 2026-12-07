@@ -591,13 +591,14 @@ def test_the_pending_set_takes_a_header_only_row_that_got_no_response():
     raised carries ``generation_id_header`` alone and ``http_status IS NULL``;
     it is now pending. The whole ``WHERE`` up to the floor, as a literal.
 
-    Two header-only rows stay out, and the ``http_status IS NULL`` term is
-    what keeps them out: **a 400**, whose generation #23's paired control
-    measured the endpoint to hold nothing for, so taking it would re-fetch a
-    measured negative every sweep for 24 h; and **a future ``stream=True``
-    caller's 200**, which the socket writes with a status and the header id
-    and no body id — no caller under ``src/`` streams, and widening the set
-    for one is a new issue's decision.
+    The ``http_status IS NULL`` term decides it: every header-only row that
+    kept a status stays out, whatever the status. Two have a reason recorded:
+    **a 400**, whose generation #23's paired control measured the endpoint to
+    hold nothing for, so taking it would re-fetch a measured negative every
+    sweep for 24 h; and **a future ``stream=True`` caller's 200**, which the
+    socket writes with a status and the header id and no body id — no caller
+    under ``src/`` streams, and widening the set for one is a new issue's
+    decision. A 400 whose body read raised has a null status and is taken in.
     """
     compiled = sql(statements.pending_enrichment("openrouter", limit=10))
 

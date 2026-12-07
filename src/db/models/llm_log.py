@@ -427,10 +427,11 @@ class LlmAttempt(Base):
 
     # DEPARTURE 3b. Not in the design's column list, but the design's own
     # enrichment query filters on it (`WHERE enriched_at IS NULL AND
-    # generation_id IS NOT NULL AND llm_server = 'openrouter'`, plus a 60 s
-    # floor on `last_enrich_attempt_at`, and since #467 a header-only arm) and
-    # it cannot come from a join: the rows that most need filtering are
-    # exactly the ones with a null `call_id`.
+    # generation_id IS NOT NULL AND llm_server = 'openrouter'` as #436 wrote
+    # it; since #467 the id term is a disjunction, a body id or a header id
+    # with `http_status` null, `statements._awaiting_enrichment`; plus a 60 s
+    # floor on `last_enrich_attempt_at`) and it cannot come from a join: the
+    # rows that most need filtering are exactly the ones with a null `call_id`.
     # The socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
     # DEPARTURE 2, again. Attempts within one call are ordered by `seq`; this is
@@ -457,11 +458,13 @@ class LlmAttempt(Base):
     # provenance structural, so there is no `_source` column here. No index.
     # The sweep applies the rule since #467: it fetches
     # `COALESCE(generation_id, generation_id_header)`, and takes a header-only
-    # row only when `http_status` is null — a raised body read. A header-only
-    # 400 stays out (the endpoint holds nothing for it), and so does a future
-    # `stream=True` caller's header-only 200 (`statements._awaiting_enrichment`).
-    # Whether a header-only id resolves at the endpoint is unobserved; one that
-    # does not is stamped `ABSENT` past the give-up bound.
+    # row exactly when `http_status` is null — a raised body read. Every
+    # header-only row that kept a status stays out; a 400 (the endpoint holds
+    # nothing for it) and a future `stream=True` caller's 200 are the two with
+    # a reason recorded. A 400 whose body read raised has a null status, so it
+    # is taken in (`statements._awaiting_enrichment`). Whether a header-only id
+    # resolves at the endpoint is unobserved; one that does not is stamped
+    # `ABSENT` past the give-up bound.
     generation_id_header: Mapped[str | None] = mapped_column(String)
     # Who ran the machine, resolved by a documented precedence (#14):
     # `endpoints.available[].selected: true`, then the top-level `provider`.
@@ -519,7 +522,8 @@ class LlmAttempt(Base):
     # headers that did arrive still give `generation_id_header`, and the sweep
     # looks a generation up by it when the body gave none (#467). A null here
     # is what admits a header-only row to the working set, so a header-only
-    # 400, or a streamed 200, is never fetched.
+    # row with any status — a 400 or a streamed 200 among them — is never
+    # fetched, and a 400 whose body read raised is.
     http_status: Mapped[int | None] = mapped_column(Integer)
     # The raised exception's qualified class name, verbatim — `httpx.ReadTimeout`
     # — and null on an attempt that got a response. Never classified at write
