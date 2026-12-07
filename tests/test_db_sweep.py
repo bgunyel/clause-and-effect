@@ -1246,7 +1246,13 @@ def where_holds(clause, row: dict) -> bool:
             return left is not None
         if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
             return left == clause.right.value
-        if clause.operator is operators.lt and left is None:
+        if (
+            clause.operator is operators.lt
+            and clause.left.name == "last_enrich_attempt_at"
+            and isinstance(clause.right, elements.BinaryExpression)
+            and clause.right.operator is operators.sub
+            and left is None
+        ):
             # Here so the floor's `<` arm (#467) does not raise, and never
             # decisive: `OR` is evaluated eagerly above, so that an unread
             # shape in any arm still raises, and the only rows that reach
@@ -1255,6 +1261,9 @@ def where_holds(clause, row: dict) -> bool:
             # of #514, M9). A row with a stamp time would reach `<` with a
             # non-null left and raise: a time against `now()` is what this
             # fake cannot evaluate. False is SQL's unknown, read as false.
+            # Matched to the floor's own shape, `last_enrich_attempt_at <
+            # now() - interval`, so any other `<` still raises (review round
+            # 4 of #514).
             return False
     raise AssertionError(f"a WHERE shape this fake does not read: {clause!r}")
 
@@ -1836,7 +1845,10 @@ def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
     ``http_status IS NULL`` is the term, and a 429 and a 502 are here so that
     a rule narrowed to the two named statuses goes red. A non-streamed 200
     whose body carried no ``id`` is the streamed 200's tuple, and is covered
-    by it. The two with a reason recorded are the trades #467 takes
+    by it. The control comes **first**: ``newest_pending`` reads the last
+    pending row, so a rule that admitted any row after it would change the
+    newest row and fail the second assertion (review round 4 of #514, M19).
+    The two with a reason recorded are the trades #467 takes
     knowingly. **A 400**: #23's paired control measured that the endpoint holds
     nothing for a 400'd generation, so fetching it would re-fetch a measured
     negative every sweep for 24 h. **A streamed 200**: a ``stream=True``
@@ -1846,11 +1858,11 @@ def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
     control, so an empty working set cannot pass this vacuously.
     """
     table = AttemptTable([
+        (HEADER_ONLY, None, "gen-header", None, False),
         (HEADER_400, None, "gen-400", 400, False),
         (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
         (HEADER_429, None, "gen-429", 429, False),
         (HEADER_502, None, "gen-502", 502, False),
-        (HEADER_ONLY, None, "gen-header", None, False),
     ])
 
     assert table.pending_enrichment("openrouter", limit=100) == [
@@ -1868,13 +1880,13 @@ def test_a_row_with_no_id_on_another_server_or_already_stamped_stays_out():
     ``llm_server = …`` keeps out; and **a body-id row already stamped**, which
     only ``enriched_at IS NULL`` keeps out. Before this, dropping the first
     two left every ``AttemptTable`` test green and only the compiled-SQL
-    literals red. The no-response row is the control, as above.
+    literals red. The no-response row is the control, first, as above.
     """
     table = AttemptTable([
+        (HEADER_ONLY, None, "gen-header", None, False),
         (NO_ID_NO_RESPONSE, None, None, None, False),
         (OTHER_SERVER, None, "gen-elsewhere", None, False, {"llm_server": "groq"}),
         (ALREADY_STAMPED, "gen-stamped", None, 200, False, {"enriched_at": "earlier"}),
-        (HEADER_ONLY, None, "gen-header", None, False),
     ])
 
     assert table.pending_enrichment("openrouter", limit=100) == [
