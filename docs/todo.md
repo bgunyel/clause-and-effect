@@ -2459,22 +2459,28 @@ per the priority order above.
     fallback is for providers that do not; Bertan: not needed while we are on
     OpenRouter.
 - [ ] Every new scorer lands **with its unit test** in `tests/`.
-- [ ] **Build the capture half of the call log.** The design is finished and the
-  storage half is done — see the 2026-08-26 session 2 and 3 entries above.
+- [x] **Build the capture half of the call log. Done 2026-12-01**, when #436
+  merged through PR #461. The design is finished and the storage half is
+  done — see the 2026-08-26 session 2 and 3 entries above.
   ~~Eleven open questions~~ all answered; ~~three gate the build~~ all three
   settled (session pooler on 5432, `create_async_engine` + `asyncpg` for the
   judge path with psycopg for the product path, failed raw output stored in
   full). ~~Two new dependencies through the GuardDog gate~~ — cleared
   2026-08-26, one waiver written.
   - **Done:** the engines and the `DB_URL` gate, the three tables, Alembic and
-    the applied migration, the repository layer, the `contextvar`, and
+    its revisions (which of them are live on Supabase: the design doc's
+    **Applied** row), the repository layer, the `contextvar`, and
     `llm_call()` wired at all five judge stage call sites, the socket patch
     (#432) and the entry-point seam that installs it (#433), and since #434 the
     sync flavour, `llm_call_sync()`, wired at the product path's one call.
-  - **What is left:** case attribution and the deadline declaration (#435), and
-    the enrichment sweep at exit and as a re-runnable command (#436) — the
-    design doc's *Not built* row, which is the list to trust if the two
-    disagree.
+  - ~~**What is left:** case attribution and the deadline declaration, and the
+    enrichment sweep at exit and as a re-runnable command.~~ **Done:** #435
+    through PR #457, and #436 through PR #461. On that date nothing of the
+    build was left: the design doc's status table lists all of it under
+    **Built** (#436), and both revisions it had were live (#431), per the
+    **Applied** row. A later change has since left an apply owed:
+    `9e4a467c0d21` (#467, through PR #514, merged 2026-12-07) is not live, per
+    the same row, and #525 tracks applying it.
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
@@ -2482,10 +2488,28 @@ per the priority order above.
     the structured call is the one kept, and the free-text call went. Found
     2026-08-26 while looking for the product path's call sites, which is itself
     an argument for the log.
-  - **The timed region must exclude the write**, or every latency number in the
-    eval becomes a latency-plus-bookkeeping number.
-  - The first logged panel run is what answers the question the whole log was
-    built for: whether the published cost totals are 1% low or 60% low.
+  - ~~**The timed region must exclude the write**, or every latency number in
+    the eval becomes a latency-plus-bookkeeping number.~~ **Met:** the timer
+    stops before the call row is written, and since #432 the socket's attempt
+    writes are subtracted from it; the design doc's *The timed region excludes
+    the write* says how, and what small part stays inside.
+  - ~~The first logged panel run is what answers the question the whole log was
+    built for: whether the published cost totals are 1% low or 60% low.~~
+    **Moved** to the item below: it is a measurement, not build work (#472).
+- [ ] **Take the first seamed panel run with `DB_URL` set**, and read from it
+  whether the published cost totals are 1% low or 60% low. The run alone does
+  not answer that; two steps do, each in `docs/design/llm-call-log.md`:
+  1. The run. What it should write, and how to read its exit report against
+     the rows it wrote: *Known gaps*.
+  2. The true cost per run, `true_cost_per_run()` on `SyncCallLog` or
+     `AsyncCallLog`, which sets `SUM(llm_attempt.cost)` beside the sum of
+     `llm_call.cost` and counts the unpriced rows of each apart (§*The
+     descriptive acceptance reads*). No command runs it yet, and it has never
+     been run against real data. It does not wait on the enrichment sweep:
+     the socket writes an attempt's `cost` from the response body as it
+     writes the row (`src/db/capture/socket_patch.py`), and the sweep fills in
+     the routing chain, latency and generation record, never `cost`
+     (`enrich_attempt` in `src/db/repos/statements.py`).
 
 - [x] **Lift the generic LLM machinery out of `src/eval/sufficiency/llm.py` into
   a shared `src/llm/` tier — Bertan, 2026-08-26. Done 2026-09-04.** Raised on
