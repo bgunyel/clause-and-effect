@@ -93,3 +93,51 @@ def test_load_gdpr_articles_keys_by_number(tmp_path):
 def test_article_full_text_joins_title_and_content():
     art = Article(number="1", title="Subject-matter", content="Body.")
     assert art.full_text == "Subject-matter\n\nBody."
+
+
+# --------------------------------------------------------------------------
+# A repeated case id (#470), the working-copy counterpart of #444
+# --------------------------------------------------------------------------
+
+def _one_case_file(path, article_number, question):
+    _write_json(
+        path,
+        {
+            "article_number": article_number,
+            "article_title": "Principles",
+            "test_cases": [
+                {"question": question, "answer": "a", "answer_type": "scope",
+                 "supporting_quote": "s", "key_phrases": ["k"]}
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "first, second, first_number, second_number",
+    [
+        # The int 5 and the string "5" build one id: it is built from str().
+        ("article_05_test_cases.json", "article_5_test_cases.json", 5, "5"),
+        # Both strings, and names that share nothing: the id comes from the
+        # number inside the file, not from its name.
+        ("article_alpha_test_cases.json", "article_omega_test_cases.json", "5", "5"),
+    ],
+)
+def test_load_tier1_refuses_two_files_that_build_one_case_id(
+    tmp_path, first, second, first_number, second_number
+):
+    """
+    Before #470 both cases were returned under one id: a caller keying on
+    case_id kept the second, and a caller counting the list counted both.
+    """
+    _one_case_file(tmp_path / first, first_number, "FIRST")
+    _one_case_file(tmp_path / second, second_number, "SECOND")
+
+    with pytest.raises(ValueError) as refused:
+        load_tier1(tmp_path)
+
+    # Whole, so the files cannot swap: the earlier in name order is named first.
+    assert str(refused.value) == (
+        f"gdpr_art5_case1 in {tmp_path} is built by both {first} "
+        f"and {second}: their article_numbers build one id"
+    )

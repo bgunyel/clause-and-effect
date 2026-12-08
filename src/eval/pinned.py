@@ -129,7 +129,14 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
     files are called. A dict keyed by id would keep the later file's case and
     drop the earlier one without a word, and the case-list check would still
     pass over the reduced set while the difficulty read counted the tokens of
-    the wrong quote. ``load_tier1`` has the same gap (#470).
+    the wrong quote. Where each file alone would pass both loaders, which
+    needs, among other things, an int or string article number and cases
+    whose question, answer and quote are text, ``load_tier1`` refuses the
+    same repeat with the same message, except that ``in <directory>`` stands
+    where this has ``at tree <tree>`` (#470). It does not check the number,
+    so any other one, null, a bool, a float or a list among them, that this
+    refuses as not a case file loads there, or collides there as a repeat
+    (#523).
 
     This is the only constructor of :class:`PinnedCases`; it says why.
     """
