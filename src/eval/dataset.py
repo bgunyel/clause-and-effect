@@ -74,8 +74,9 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
 
     Returns:
         All test cases across all articles, ordered by file name, which is
-        article number only while the names are zero-padded alike, then by
-        their position within the file. ``case_id`` is stable across runs.
+        article-number order only while every name carries its own file's
+        ``article_number``, zero-padded alike, then by their position within
+        the file. ``case_id`` is stable across runs.
 
     Raises:
         ValueError: when two files build one ``case_id``, naming the id and
@@ -90,22 +91,28 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
             of flagged ids) comes out high. None of them says so. This is
             the working-copy counterpart of
             :func:`src.eval.pinned.load_pinned_cases`'s refusal (#444), and
-            matches it only where each file alone would pass both loaders:
-            an int or string ``article_number``, and cases whose question,
-            answer and quote are text. A null, bool or float number is
-            accepted here and refused there, so ``null`` twice is this
-            collision here and "not a case file" there; validating the
-            number is #523's.
+            matches it only where each file alone would pass both loaders,
+            which needs, among other things, an int or string
+            ``article_number`` and cases whose question, answer and quote
+            are text. Any other number, null, a bool, a float or a list
+            among them, is accepted here and refused there, so ``null``
+            twice is this collision here and "not a case file" there;
+            validating the number is #523's.
 
-            ``ValueError`` is not this refusal alone: a file that is not
-            JSON raises ``json.JSONDecodeError`` and one that is not UTF-8
-            raises ``UnicodeDecodeError``, both subclasses of it, so only
-            the message tells them apart.
+            ``ValueError`` is not this refusal alone. A file that is not
+            JSON (``json.JSONDecodeError``) or not UTF-8
+            (``UnicodeDecodeError``) raises a subclass of it, and other
+            malformed input can raise it too, so only the message tells
+            this one apart.
         FileNotFoundError: when ``tier1_dir`` holds no case file.
-        KeyError: when a file has no ``article_number``, or a case no
-            ``question`` or ``answer``.
-        TypeError: when a file's top level is not an object, or a case is
-            not one.
+
+    Nothing else is checked. A file that cannot be read, or whose JSON is
+    not shaped like a case file, raises whatever opening, decoding or
+    indexing it raises, unwrapped: an ``OSError``, a ``KeyError`` for a
+    missing ``article_number``, ``question`` or ``answer``, or a
+    ``TypeError`` where a value is indexed or iterated and cannot be, among
+    others. A value of the wrong type that is only stored, a question that
+    is not text for one, loads.
     """
     tier1_dir = Path(tier1_dir)
     files = sorted(tier1_dir.glob("article_*_test_cases.json"))
