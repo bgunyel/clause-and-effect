@@ -2468,14 +2468,18 @@ per the priority order above.
   full). ~~Two new dependencies through the GuardDog gate~~ — cleared
   2026-08-26, one waiver written.
   - **Done:** the engines and the `DB_URL` gate, the three tables, Alembic and
-    the applied migration, the repository layer, the `contextvar`, and
+    its revisions (which of them are live on Supabase: the design doc's
+    **Applied** row), the repository layer, the `contextvar`, and
     `llm_call()` wired at all five judge stage call sites, the socket patch
     (#432) and the entry-point seam that installs it (#433), and since #434 the
     sync flavour, `llm_call_sync()`, wired at the product path's one call.
   - ~~**What is left:** case attribution and the deadline declaration, and the
     enrichment sweep at exit and as a re-runnable command.~~ **Done:** #435
-    through PR #457, and #436 through PR #461. Nothing of the build is left;
-    the design doc's status table lists all of it under **Built** (#472).
+    through PR #457, and #436 through PR #461. On that date nothing of the
+    build was left, its apply included (#431): the design doc's status table
+    lists all of it under **Built** (#436). A later change has since left an
+    apply owed: `9e4a467c0d21` (#467, merged 2026-12-07) is not live, per the
+    **Applied** row, and #525 tracks applying it.
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
@@ -2484,10 +2488,10 @@ per the priority order above.
     2026-08-26 while looking for the product path's call sites, which is itself
     an argument for the log.
   - ~~**The timed region must exclude the write**, or every latency number in
-    the eval becomes a latency-plus-bookkeeping number.~~ **Met (#432):** the
-    timer stops before the call row is written, and the socket's attempt writes
-    are subtracted from it; the design doc's *The timed region excludes the
-    write* says how, and what small part stays inside.
+    the eval becomes a latency-plus-bookkeeping number.~~ **Met:** the timer
+    stops before the call row is written, and since #432 the socket's attempt
+    writes are subtracted from it; the design doc's *The timed region excludes
+    the write* says how, and what small part stays inside.
   - ~~The first logged panel run is what answers the question the whole log was
     built for: whether the published cost totals are 1% low or 60% low.~~
     **Moved** to the item below: it is a measurement, not build work (#472).
