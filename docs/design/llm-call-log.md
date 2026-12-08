@@ -2002,6 +2002,12 @@ recorded, the trades taken knowingly:
    today.
 
 The rest stay out by the same term, with no reason recorded for any of them.
+**A 200 whose body `id` was empty or blank joins them since #469**, which reads
+such an id as null at capture. Before, the row was pending by `''`, took
+`NO_ID` and was stamped `UNREACHABLE` past the bound. Now it is never fetched
+or stamped, and only `reads.generation_id_agreement`'s `n_header_only` counts it:
+the trade #469 took knowingly. Whether a 200 should be taken by its header id
+is #520's question.
 The other direction: **a 400 whose body read raised is taken in.** The socket
 writes `http_status` null whenever the body read raised, status line or not,
 so that row is the shape a raised 200 is, and taking the 200 takes it. It is
@@ -2122,7 +2128,7 @@ answer landing on an `UNREACHABLE`. What each answer becomes:
 | 200, the record of the generation asked for (`data.id`) | `FOUND` | `FOUND` | goes on |
 | 404, exactly the endpoint's *Generation <id> not found* for the id asked | deferred | `ABSENT` | goes on |
 | refused — 401, 402, 429 | deferred | deferred | **ends** |
-| failed — any other status (a 5xx, a 400, a 403), any other 404, a 200 that is not a record or is another generation's, an empty id (never asked), or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
+| failed — any other status (a 5xx, a 400, a 403), any other 404, a 200 that is not a record or is another generation's, an empty id (never asked; only a row written before #469 holds one), or no answer (any `httpx.RequestError`) | deferred | `UNREACHABLE` if the endpoint answered a fetch after it, else deferred | goes on; **ends** when the endpoint fails the control too |
 
 - **`FOUND`**, at any age, writes `routing_chain` (`provider_responses[]`
   verbatim), `latency` and `generation_record` (the whole body). A promoted
@@ -2156,8 +2162,9 @@ answer landing on an `UNREACHABLE`. What each answer becomes:
   any 404 for a row with an empty id; both measured in round 5. **A 200 is a
   record only when its `data.id` is the id asked**, for the same reason: one
   archived record shows it, and a record that is not this generation's would
-  be stamped `FOUND` for good. A row with an empty id is never asked; the
-  socket stores any string. **The trade:** a rewording of the 404, or records
+  be stamped `FOUND` for good. A row with an empty id is never asked; since
+  #469 the socket writes a blank id as null, so only a row written before it
+  holds one. **The trade:** a rewording of the 404, or records
   named otherwise, turns every such answer into a failure — young rows are
   deferred as before, a past-bound row is stamped `UNREACHABLE` rather than
   `ABSENT` or `FOUND`, and passes stop on failed controls — loudly, each row
@@ -2927,7 +2934,10 @@ match, and no number was spent.
   null, a raised body read, and nowhere else (§*The enrichment sweep*). Every
   header-only row that kept a status stays out; two have a reason recorded: a
   400, whose generation the endpoint was measured to hold nothing for (#23),
-  and a future streaming caller's 200, which is a new issue's decision. A 400
+  and a future streaming caller's 200, which is a new issue's decision. Since
+  #469 a 200 whose body `id` was blank is one of them, where before it was
+  stamped `UNREACHABLE` past the bound (#520 asks whether a 200 should be
+  taken by its header id). A 400
   whose body read raised has a null status and is taken in, then stamped
   `ABSENT` past the bound. Whether a header-only id resolves at the
   endpoint is **unobserved**; one that does not is stamped `ABSENT` past the

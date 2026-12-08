@@ -259,7 +259,8 @@ def _generation_id_of(raw: Any) -> str | None:
     not a LangChain one, and a response without it must yield an unidentified
     call rather than a ``KeyError`` that loses a result over bookkeeping.
 
-    Delegated for the reason :func:`_cost_of` gives.
+    Delegated for the reason :func:`_cost_of` gives. An empty, blank or
+    non-string id reads as ``None`` there (#469).
     """
     return response_reader.generation_id_of(raw)
 

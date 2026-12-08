@@ -377,6 +377,29 @@ def test_a_401_carries_neither_id(rows):
     assert row.generation_id_header is None
 
 
+def test_an_empty_body_id_is_stored_as_absent(rows):
+    """
+    `hdr-1`'s 200 with its body `id` emptied (#469). Stored as `''`, the row
+    would enter the sweep's working set as `generation_id IS NOT NULL` for an
+    id that names no generation. The header id is untouched and still written.
+
+    **The trade:** the row is now a header-only row that kept its status, the
+    shape `test_db_sweep.py`'s `HEADER_STREAMED_200` pins out of the working
+    set — never fetched or stamped, where before #469 it took `NO_ID` and was
+    stamped `UNREACHABLE` past the bound.
+    """
+    wire = observed("hdr-1")
+    body = {**wire["response_body"], "id": ""}
+    transport = Transport(lambda r: replay(wire, body=body))
+
+    asyncio.run(post_async(transport, content=request_body(wire)))
+
+    row = rows[0]
+    assert row.http_status == 200
+    assert row.generation_id is None
+    assert row.generation_id_header == "gen-1788604000-UHBz8tVU4s9wAEjB90W3"
+
+
 # --------------------------------------------------------------------------
 # The header condition (#34)
 # --------------------------------------------------------------------------
@@ -623,12 +646,32 @@ class _TimesOutMidBody(httpx.AsyncByteStream, httpx.SyncByteStream):
         self.closed = True
 
 
-def headers_then_timeout(stream, status):
+def headers_then_timeout(stream, status, generation_id="gen-1788604000-UHBz8tVU4s9wAEjB90W3"):
     def answer(request):
-        return httpx.Response(
-            status, headers={"x-generation-id": "gen-1788604000-UHBz8tVU4s9wAEjB90W3"}, stream=stream,
-        )
+        return httpx.Response(status, headers={"x-generation-id": generation_id}, stream=stream)
     return answer
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_an_empty_header_id_on_a_raised_body_read_is_stored_as_absent(rows, blank):
+    """
+    The row #467 takes into the working set by its header id alone — headers
+    arrived, the body read raised, `http_status` null — with that header blank
+    (#469; rev-agent-467's second path). Stored as `''`, it would be pending
+    under `generation_id_header IS NOT NULL` and never asked.
+    """
+    stream = _TimesOutMidBody()
+    transport = Transport(headers_then_timeout(stream, status=200, generation_id=blank))
+
+    with call_context(a_call()):
+        with pytest.raises(httpx.ReadTimeout):
+            asyncio.run(post_async(transport))
+
+    row = rows[0]
+    assert row.http_status is None
+    assert row.error_type == "httpx.ReadTimeout"
+    assert row.generation_id is None
+    assert row.generation_id_header is None
 
 
 def test_a_read_timeout_mid_body_writes_the_header_id_and_re_raises_the_same_object(rows):

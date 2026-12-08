@@ -468,22 +468,29 @@ def _fetchable_id():
     both is fetched by its body id. Labelled ``generation_id``, the name the
     sweep and the repositories have always read, so neither changed.
 
-    ``coalesce`` falls back on null only, not on an empty string: a row whose
-    body id was written as ``''`` is selected with ``''``, and its header id
-    is never asked. Nor is ``''``: ``sweep._askable`` refuses it, so the row
-    takes ``NO_ID`` (*an empty generation id, not asked*), is deferred, and
-    past the bound is stamped ``UNREACHABLE`` once the endpoint answers a
-    later fetch. That row is #469's, which is open; nothing here works
-    around it.
+    ``coalesce`` falls back on null only, not on an empty string. Since #469
+    capture writes neither column as ``''``: ``response.as_generation_id``
+    reads an empty or blank body id or ``x-generation-id`` as null. A row is
+    then pending by whichever id has content, under the rule
+    :func:`_awaiting_enrichment` states. So a raised-body row whose header
+    was blank, with no body id, is not pending; and a 200 whose body id was
+    blank and whose header carried one is a header-only row that kept its
+    status, which :func:`_awaiting_enrichment` leaves out as it leaves out
+    every such row (#467) — never fetched or stamped, where before #469 it
+    took ``NO_ID`` and was stamped ``UNREACHABLE`` past the bound.
 
-    #467 opens a second path to the same row.
-    ``response.generation_id_from_headers`` returns ``''`` for an empty
-    ``x-generation-id``, which passes ``generation_id_header IS NOT NULL``,
-    so a raised-body row whose header was empty is pending, selected with
-    ``''`` by every sweep, and never asked, ending the same way. Before #467 that row was never pending. It
-    fails loud — deferred and counted, nothing false stamped — and excluding
-    it with ``<> ''`` would change the index predicate and the migration,
-    which is #469's decision (review round 3 of #514, N1).
+    Rows written before #469 can still hold ``''`` in either column, and
+    they are filtered nowhere here. Such a row is selected with ``''`` —
+    its header id never asked, when the ``''`` is the body's — and
+    ``sweep._askable`` refuses it, so it takes ``NO_ID`` (*an empty
+    generation id, not asked*), is deferred, and past the bound is stamped
+    ``UNREACHABLE`` once the endpoint answers a later fetch. It fails loud —
+    deferred and counted, nothing false stamped. #469 fixed capture rather
+    than the working set (review round 3 of #514, N1): excluding ``''`` here
+    would change the index predicate and need a migration, for rows no new
+    write produces. A one-off backfill (``SET ... = NULL WHERE ... = ''``)
+    would change neither, and #469's brief puts it out of scope: there is
+    no backfill and no migration, and ``_askable`` handles those rows.
     """
     attempt = LlmAttempt.__table__.c
     return func.coalesce(attempt.generation_id, attempt.generation_id_header).label(
