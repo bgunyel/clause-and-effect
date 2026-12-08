@@ -89,8 +89,23 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
             both (``golden_qa``'s clean count, the list's length less a set
             of flagged ids) comes out high. None of them says so. This is
             the working-copy counterpart of
-            :func:`src.eval.pinned.load_pinned_cases`'s refusal (#444), in
-            the same shape.
+            :func:`src.eval.pinned.load_pinned_cases`'s refusal (#444), and
+            matches it only where each file alone would pass both loaders:
+            an int or string ``article_number``, and cases whose question,
+            answer and quote are text. A null, bool or float number is
+            accepted here and refused there, so ``null`` twice is this
+            collision here and "not a case file" there; validating the
+            number is #523's.
+
+            ``ValueError`` is not this refusal alone: a file that is not
+            JSON raises ``json.JSONDecodeError`` and one that is not UTF-8
+            raises ``UnicodeDecodeError``, both subclasses of it, so only
+            the message tells them apart.
+        FileNotFoundError: when ``tier1_dir`` holds no case file.
+        KeyError: when a file has no ``article_number``, or a case no
+            ``question`` or ``answer``.
+        TypeError: when a file's top level is not an object, or a case is
+            not one.
     """
     tier1_dir = Path(tier1_dir)
     files = sorted(tier1_dir.glob("article_*_test_cases.json"))
