@@ -75,6 +75,20 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
     Returns:
         All test cases across all articles, ordered by article number then by
         their position within the file. ``case_id`` is stable across runs.
+
+    Raises:
+        ValueError: when two files build one ``case_id``, naming the id and
+            both files, the earlier in name order first (#470). The id is
+            built from the ``article_number`` *inside* the file, through
+            ``str()``, so the int ``5`` and the string ``"5"`` collide
+            whatever the files are called. Returned as two cases, they split
+            the callers: one keying on ``case_id`` (the judge's case lookup,
+            the ``scripts/probe_*.py`` scripts) keeps only the later file's
+            case, while one counting the list (``golden_qa``,
+            ``scripts/score_retrieval.py``) counts both, and neither says
+            so. This is the working-copy counterpart of
+            :func:`src.eval.pinned.load_pinned_cases`'s refusal (#444), in
+            the same shape.
     """
     tier1_dir = Path(tier1_dir)
     files = sorted(tier1_dir.glob("article_*_test_cases.json"))
@@ -82,6 +96,7 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
         raise FileNotFoundError(f"No Tier-1 test-case files found in {tier1_dir}")
 
     cases: List[TestCase] = []
+    built_by: Dict[str, str] = {}
     for path in files:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
@@ -90,9 +105,16 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
         article_title = payload.get("article_title", "")
 
         for i, raw in enumerate(payload.get("test_cases", []), start=1):
+            case_id = f"gdpr_art{article_number}_case{i}"
+            if case_id in built_by:
+                raise ValueError(
+                    f"{case_id} in {tier1_dir} is built by both {built_by[case_id]} "
+                    f"and {path.name}: their article_numbers build one id"
+                )
+            built_by[case_id] = path.name
             cases.append(
                 TestCase(
-                    case_id=f"gdpr_art{article_number}_case{i}",
+                    case_id=case_id,
                     article_number=article_number,
                     article_title=article_title,
                     question=raw["question"],
