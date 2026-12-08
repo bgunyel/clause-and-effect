@@ -2473,10 +2473,9 @@ per the priority order above.
     (#432) and the entry-point seam that installs it (#433), and since #434 the
     sync flavour, `llm_call_sync()`, wired at the product path's one call.
   - ~~**What is left:** case attribution and the deadline declaration, and the
-    enrichment sweep at exit and as a re-runnable command.~~ **Done
-    2026-12-01:** #435 through PR #457, and #436 through PR #461. Nothing of
-    the build is left; the design doc's status table lists all of it under
-    **Built** (#472).
+    enrichment sweep at exit and as a re-runnable command.~~ **Done:** #435
+    through PR #457, and #436 through PR #461. Nothing of the build is left;
+    the design doc's status table lists all of it under **Built** (#472).
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
@@ -2484,9 +2483,11 @@ per the priority order above.
     the structured call is the one kept, and the free-text call went. Found
     2026-08-26 while looking for the product path's call sites, which is itself
     an argument for the log.
-  - ~~**The timed region must exclude the write**, or every latency number in the
-    eval becomes a latency-plus-bookkeeping number.~~ **Met:** the design doc's
-    *The timed region excludes the write* says how.
+  - ~~**The timed region must exclude the write**, or every latency number in
+    the eval becomes a latency-plus-bookkeeping number.~~ **Met (#432):** the
+    timer stops before the call row is written, and the socket's attempt writes
+    are subtracted from it; the design doc's *The timed region excludes the
+    write* says how, and what small part stays inside.
   - ~~The first logged panel run is what answers the question the whole log was
     built for: whether the published cost totals are 1% low or 60% low.~~
     **Moved** to the item below: it is a measurement, not build work (#472).
