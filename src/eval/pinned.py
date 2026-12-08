@@ -129,8 +129,9 @@ def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
     files are called. A dict keyed by id would keep the later file's case and
     drop the earlier one without a word, and the case-list check would still
     pass over the reduced set while the difficulty read counted the tokens of
-    the wrong quote. ``load_tier1`` refuses the same repeat in the same
-    words, with the directory where this names the tree (#470).
+    the wrong quote. ``load_tier1`` refuses the same repeat with the same
+    message, except that ``in <directory>`` stands where this has
+    ``at tree <tree>`` (#470).
 
     This is the only constructor of :class:`PinnedCases`; it says why.
     """

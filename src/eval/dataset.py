@@ -73,7 +73,8 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
         tier1_dir: Directory holding the ``article_NN_test_cases.json`` files.
 
     Returns:
-        All test cases across all articles, ordered by article number then by
+        All test cases across all articles, ordered by file name, which is
+        article number only while the names are zero-padded alike, then by
         their position within the file. ``case_id`` is stable across runs.
 
     Raises:
@@ -82,11 +83,12 @@ def load_tier1(tier1_dir: Path | str = TIER1_DIR) -> List[TestCase]:
             built from the ``article_number`` *inside* the file, through
             ``str()``, so the int ``5`` and the string ``"5"`` collide
             whatever the files are called. Returned as two cases, they split
-            the callers: one keying on ``case_id`` (the judge's case lookup,
-            the ``scripts/probe_*.py`` scripts) keeps only the later file's
-            case, while one counting the list (``golden_qa``,
-            ``scripts/score_retrieval.py``) counts both, and neither says
-            so. This is the working-copy counterpart of
+            the callers: one keying on ``case_id`` (the judge's case lookup)
+            keeps only the later file's case, one counting the list
+            (``scripts/score_retrieval.py``) counts both, and one doing
+            both (``golden_qa``'s clean count, the list's length less a set
+            of flagged ids) comes out high. None of them says so. This is
+            the working-copy counterpart of
             :func:`src.eval.pinned.load_pinned_cases`'s refusal (#444), in
             the same shape.
     """
