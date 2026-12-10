@@ -80,9 +80,9 @@ thing in the record.
 - Close with what is still open and what the next session should pick up.
 - An entry's first line is its heading. It carries the date its file name
   carries, and when it names a session it names the one the file is named for;
-  it may name none. `check-hooks.sh` reads every entry file's first line
-  against its name and is red on one that contradicts it; an entry appended
-  after the first is not read (#162). A session is read in three places: before
+  it may name none. `tests/test_dev_log_entries.py` reads every entry file's
+  first line against its name and fails on one that contradicts it; an entry
+  appended after the first is not read (#162, #530). A session is read in three places: before
   the date, less a `Devlog` title; after the date, less its time and zone, up
   to the first ` — `; and, only when neither of those names one, after that
   dash, where the first word, or `session` and the word after it, is read as
