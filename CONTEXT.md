@@ -31,31 +31,8 @@ a one-provider pool removes is the pin's choice, not the rate.
 _Avoid_: selection rate, routing propensity
 
 **Active dev branch**:
-The single `dev-NN` branch that work lands on today. A worktree branch is
-proposed into it by pull request; it reaches `main` only through a pull request
-Bertan merges. There is exactly one at a time, and advancing it on the remote is
-a reserved act — `.claude/hooks/no-git-push.sh` refuses a push of `main` or of
-any `dev-<digits>` branch from anywhere.
-
-Its tip is `origin/dev-NN` as the last fetch left it. The local `dev-NN`
-is a working copy, not the branch: it is usually checked out in Bertan's main
-checkout with edits in progress, and it can sit behind the remote or ahead of it
-with commits nobody has pushed. A worktree branch is therefore never cut from
-it. Bringing it up to date is not an agent's to do either — moving it is a
-reserved act, below — so the tip an agent reads is the remote-tracking ref, which
-the SessionStart fetch in `.claude/hooks/report-stale-branches.sh` refreshes.
-
-*Which* `dev-NN` is active is read the same way everywhere: the highest
-`refs/remotes/origin/dev-[0-9]+` by version sort. Three files derive it from that
-one pipeline — the report above, `no-work-on-stale-branch.sh`, and since #144
-`no-pr-decisions.sh`, which judges a pull request's base against it. So a session
-that has not fetched since a rotation reads the superseded branch as active, and
-that costs a wrong verdict in BOTH directions: `--base dev-05` is permitted after
-the rotation to `dev-06`, which lands a pull request on the branch on its way out
-and is the defect #144 exists to close, and `--base dev-06` — the correct base —
-is refused. Measured in a fixture holding only the superseded ref. Only where no
-`dev-NN` ref can be read at all does the rule fall back to accepting any of them.
-_Avoid_: development branch, current branch
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+guards that use it; not restated here, so the two cannot drift. Here it is the highest `dev-NN`, which Bertan merges.
 
 **Case list**:
 The one ordered list of every Tier-1 case that acquisition takes prompts from.
@@ -73,7 +50,8 @@ _Avoid_: golden set (for acquisition's input)
 **Check**:
 An assertion whose expected verdict is written out in advance, so running it can
 only agree or disagree with what was already claimed. Every assertion in the
-check suite, `.claude/hooks/check-hooks.sh` and the files it sources, is a check.
+check suite agent-guards' hooks are held to, `hooks/check-hooks.sh` and the
+files it sources, is a check.
 _Avoid_: probe, test
 
 **Header condition**:
@@ -129,7 +107,8 @@ _Avoid_: frozen entry, published entry, old entry
 
 **Issue file**:
 The checks written by the work that closed one issue, kept in one file named by
-that issue, under `.claude/hooks/checks/`. Tags name what a check covers; an
+that issue, under agent-guards' `hooks/checks/` (here until the guards moved,
+ADR 0008). Tags name what a check covers; an
 issue file names who wrote it, so its checks may carry any requirement's tags.
 It is not a section, which is a heading in the suite's output that rows from
 several issue files may sit under.
@@ -194,39 +173,8 @@ or an acquisition a cause ended passes it on unspent (#397, #414, #422).
 _Avoid_: retry (an attempt within one call), re-run
 
 **Reserved act**:
-An act that belongs to Bertan and not to an agent: advancing the active dev
-branch on the remote — or moving that same remote ref any way other than
-advancing it, or deleting that ref — merging any pull request, rotating the dev
-branch, removing a worktree or deleting a worktree branch, any write to a
-release, and moving a local `main` or `dev-NN`, its ref or the working tree of
-the checkout it is checked out in.
-Reserved is not a synonym for refused. The hooks refuse the ordinary spellings
-of some of these and they stop mistakes, not adversaries; others nothing refuses
-at all. `git worktree remove`, the whole of the sweep, and `git branch -d`,
-which both the sweep and a rotation end with, pass every hook and are reserved
-all the same. So do `git branch -f`, `git fetch origin dev-NN:dev-NN` and a
-fast-forward in the main checkout, each of which moves a local branch Bertan
-owns. Git refuses the first two while that branch is checked out anywhere, so
-they reach one that is not; the fast-forward reaches the checked-out one, and
-rewrites files with edits in progress.
-
-Nothing refuses a remote force-move or deletion of the active dev branch's ref
-at all, and the wording of this entry was one clause short of naming either
-until #143 measured it. Both pass all seven registered Bash hooks whenever they
-are spelled through `gh api` rather than as a push, and `dev-NN` carries no
-ruleset to refuse them afterwards the way `main` does. So does a write to
-`origin`'s contents that advances the same ref, and so does a REST merge of any
-branch into it — an endpoint no hook names at all, whose effect is the first
-act this entry reserves. How many such spellings there are is not recorded
-here. The sentence that counted them was wrong about the paragraph it stood in,
-which already named a further one, and review of the commit that added it found
-another still; a count is the part that goes stale, and a measured set is only
-ever as wide as the spellings someone thought to try. The lesson generalises
-past this entry: an act is reserved by its effect, and a rule written against
-one command's spelling guards one spelling.
-
-Where nothing enforces, an agent reports what it found and stops.
-_Avoid_: forbidden act, blocked act
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+guards that use it; not restated here, so the two cannot drift.
 
 **Testable cell**:
 An acceptance cell whose provider served at least one call, so that it holds
@@ -245,30 +193,6 @@ router offers or picks next — a limit the offered count shares (#367).
 _Avoid_: offered, in the pool
 
 **Worktree branch**:
-The branch an agent works on, checked out in a linked worktree and proposed into
-the active dev branch by pull request. It is the only branch an agent may push,
-and only from that worktree.
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+guards that use it; not restated here, so the two cannot drift.
 
-The permission keys on **where the command runs**, deliberately not on what the
-branch is called: `.claude/hooks/no-git-push.sh` compares `git rev-parse
---git-dir` with `--git-common-dir`, and its header carries the mechanism. A
-naming rule was available and is wrong twice over. Worktrees are made two ways
-here — `EnterWorktree`, which prefixes the branch `worktree-`, and `git worktree
-add -b`, which does not — so a prefix rule would disagree between them; and a
-branch in the main checkout can be given whatever name the rule looks for, which
-would carry the exception to the one place it is meant not to reach. Do not
-"fix" this into a rule about the name.
-
-A worktree branch exists for exactly one pull request. When that pull request
-merges into the active dev branch the branch is finished: on the remote
-`delete_branch_on_merge` removes it, and locally the sweep in the
-`branch-hygiene` skill does — one of the acts the *reserved act* entry above
-names, so an agent reports a branch whose work is over and removes nothing. The
-next unit of work is cut from the active dev branch's tip onto a new branch in
-a new worktree; the worktree that produced the merged branch is not reused. That
-clause is the operative half. A worktree outliving its branch is precisely how
-work gets committed onto a branch whose pull request has already merged, which
-happened twice before anything refused it and is what
-`.claude/hooks/no-work-on-stale-branch.sh` now refuses; that file's header names
-both occasions.
-_Avoid_: feature branch, agent branch
