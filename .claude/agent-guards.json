@@ -1,0 +1,8 @@
+{
+  "protected_folders": [
+    {"path": "docs/dev-log",         "kind": "dev-log"},
+    {"path": "docs/lessons-learned", "kind": "append-only"},
+    {"path": "docs/eval-reports",    "kind": "append-only"}
+  ],
+  "uv_groups": {"test": "test", "migrations": "migrations"}
+}
