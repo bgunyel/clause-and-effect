@@ -1,70 +1,17 @@
 {
+  "extraKnownMarketplaces": {
+    "agent-guards": {
+      "source": { "source": "github", "repo": "bgunyel/agent-guards" }
+    },
+    "supply-chain-guards": {
+      "source": { "source": "github", "repo": "bgunyel/supply-chain-guards" }
+    }
+  },
+  "enabledPlugins": {
+    "agent-guards@agent-guards": true,
+    "supply-chain-guards@supply-chain-guards": true
+  },
   "worktree": {
     "baseRef": "fresh"
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/no-commit-to-main.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/alembic-via-uv-group.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/pytest-via-uv-group.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/append-only-docs.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/no-git-push.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/no-pr-decisions.sh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/no-work-on-stale-branch.sh",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/append-only-docs-edit.sh",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/report-stale-branches.sh",
-            "timeout": 50
-          }
-        ]
-      }
-    ]
   }
 }
