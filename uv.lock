@@ -393,7 +393,7 @@ wheels = [
 
 [[package]]
 name = "clause-and-effect"
-version = "0.2.0"
+version = "0.2.1"
 source = { virtual = "." }
 dependencies = [
     { name = "ai-common" },
