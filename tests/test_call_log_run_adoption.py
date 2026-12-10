@@ -9,9 +9,8 @@ which are stale by construction and would turn this red on files nobody edited.
 Not by directory: ``src/eval/sufficiency/judge.py``, ``src/eval/golden_qa.py``
 and ``src/main_dev.py`` sit in neither ``scripts/`` nor ``src/scripts/``, and a
 hand-derived list once missed exactly those three. The scope is ``src/`` and
-``scripts/`` because that is where code that can reach a model lives;
-``.github/scripts/check_hooks_ci.py`` is CI tooling for the hook suite, outside
-it, and imports nothing from ``src/``.
+``scripts/`` because that is where code that can reach a model lives; the CI
+tooling under ``.github/`` is outside it and imports nothing from ``src/``.
 
 **The enumeration never raises at import** (#453). It runs at module level, so
 the parametrized tests can be built from it, and an exception there is a

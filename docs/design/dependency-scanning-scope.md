@@ -9,16 +9,19 @@ examined being read as a package that came back clean.
 
 ## How the scanned set is derived
 
-`make scan` flattens the committed lock and hands the result to the wrapper:
+`make scan` runs `supply-chain-guards scan` (#528), which flattens the
+committed lock into a temporary directory and hands the result to the wrapper,
+`guarddog-cached`:
 
-```make
-uv export --frozen --no-hashes --all-groups -o tmp/flat-requirements.txt
-uv run --frozen --no-sync guarddog-cached tmp/flat-requirements.txt
+```
+uv export --frozen --no-hashes --all-groups -o <tmp>/requirements.txt
 ```
 
-`guarddog-cached` reads that file once at startup and keeps only lines matching
-`REQ_RE` (`ai_common/security/guarddog_cached.py:122`), which requires a
-literal `name==version`. Each surviving pair is scanned or served from the
+The wrapper reads that file once at startup and keeps only lines matching
+`REQ_RE` (`supply_chain_guards/guarddog_cached.py:128` in
+`supply-chain-guards--v0.1.2`; until #528 the same code was
+`ai_common/security/guarddog_cached.py:122`), which requires a literal
+`name==version`. Each surviving pair is scanned or served from the
 machine-wide cache.
 
 Two properties follow from `uv export`, and both matter:

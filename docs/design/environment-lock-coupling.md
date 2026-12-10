@@ -15,20 +15,31 @@ installed** — including, in principle, the package whose finding caused the
 rejection.
 
 **Verified against** `7046a0d` here, and `18bba60` in `ai-common`, which carry
-the same two changes.
+the same two changes. Since #528 the gate is supply-chain-guards
+(`supply-chain-guards--v0.1.2`), and the preventive part below is its
+construction rather than a flag; the observations further down are the record
+of why, at the Makefile lines they cite.
 
 ## How the coupling is enforced
 
 Two independent parts, one preventive and one detective.
 
-**Preventive** — the sweep never writes to the environment or the lock:
+**Preventive** — the sweep never writes to the environment or the lock. The
+Makefile's gate targets run `supply-chain-guards`, a uv tool with its own
+environment, so the scanner is not installed in the environment it vets and
+no `uv run` in this project precedes a scan. Its only uv calls are
+`uv export --frozen` (the scan's input), `uv lock --upgrade` (the
+`upgrade-safe` candidate, which writes the lock and not the environment), and
+`uv sync --all-groups`, which runs only after a candidate passed both tiers
+and was adopted. A rejected, interrupted or unfinished candidate restores the
+lock and has installed nothing. Until #528 the same property came from a
+flag, in both repositories:
 
 ```make
 uv run --frozen --no-sync guarddog-cached $(GUARDDOG_BUDGET_FLAG) $(FLAT_REQUIREMENTS_FILE)
 ```
 
-at `Makefile:84` (`scan`) and `Makefile:133` (`upgrade-safe`), identically in
-both repositories.
+at `Makefile:84` (`scan`) and `Makefile:133` (`upgrade-safe`).
 
 **Detective** — `tests/test_environment_sync.py` runs, from the project root
 and once per suite:

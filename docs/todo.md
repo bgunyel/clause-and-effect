@@ -1300,6 +1300,9 @@ per the priority order above.
 
 - [ ] **Register one mutation per FR in `mutate-hooks.sh`, so every functional
   requirement has a proof that its checks can fail.** Deferred from #103 Q8.
+  *Moved with the guards to agent-guards (#528, ADR 0008): the harness and its
+  registry are agent-guards' `hooks/mutate-hooks.sh` now, and this item goes
+  there with the guard issues; the paths below are where they were.*
   `.claude/hooks/check-hooks.sh --matrix` says which checks each requirement has;
   it cannot say whether any of them would go red if the rule they name were
   broken, and several suites in this repository have been green for the wrong

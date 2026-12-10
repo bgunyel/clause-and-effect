@@ -1,0 +1,48 @@
+# The checks this repository takes from the plugins it installs (#528,
+# ADR 0008). Each is a reusable workflow, called pinned to a release tag, so
+# the code that runs is the release named here.
+#
+# config-check (agent-guards): .claude/settings.json enables the plugin, and
+# under .claude/agent-guards.json the guards fire: a commit on main is
+# refused, an existing entry in each protected folder cannot be edited or
+# removed, pytest and alembic run only through their uv groups. On every push
+# to a dev-NN branch and every pull request, since a worktree branch's pull
+# request into dev-NN can change either file.
+#
+# version-check (agent-guards): a merge into main is a release, so it must
+# raise pyproject.toml's version by exactly one step above the latest
+# clause-and-effect--vx.y.z tag. Pull requests into main only.
+#
+# Not here yet: supply-chain-guards' `supply-chain` check. The waivers for
+# findings already reviewed live in one machine's cache, not in this
+# repository, so it would fail on them; it is added once they can be
+# committed.
+#
+# The check names are `agent-guards / config-check` and
+# `version / version-check`; main's ruleset requires them by those names.
+name: guards
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+      && format('#{0} guards: {1}', github.event.pull_request.number, github.event.pull_request.title)
+      || format('guards on {0}', github.ref_name) }}
+
+on:
+  pull_request:
+    branches: ['dev-*', main]
+  push:
+    branches: ['dev-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guards-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent-guards:
+    uses: bgunyel/agent-guards/.github/workflows/config-check.yml@agent-guards--v0.2.1
+
+  version:
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    uses: bgunyel/agent-guards/.github/workflows/version-check.yml@agent-guards--v0.2.1
