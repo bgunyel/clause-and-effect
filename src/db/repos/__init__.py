@@ -8,8 +8,10 @@ only true while this stays the only write path. **The types** — a cost is
 ``Decimal(str(value))`` and an ``updated_at`` is maintained by Core ``update()``,
 neither of which a caller reading a float off a JSON body would do unprompted.
 
-``statements.py`` builds; ``call_log.py`` executes; ``ledger.py`` counts what
-did not land.
+``statements.py`` builds what is written; ``reads.py`` builds and shapes the
+descriptive acceptance reads and ``pin_read.py`` the pin read and the reads
+beside it; ``call_log.py`` executes all three; ``ledger.py`` counts what did
+not land.
 """
 from src.db.repos.call_log import AsyncCallLog, SyncCallLog
 from src.db.repos.ledger import LEDGER, WriteLedger, reset_ledger

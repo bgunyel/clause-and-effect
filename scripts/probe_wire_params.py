@@ -66,9 +66,11 @@ from src.eval.sufficiency.llm import (
     StageResponse,
     require_response,
 )
+from src.db.capture.context import with_deadline
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run
 
 logger = logging.getLogger(__name__)
 
@@ -210,10 +212,11 @@ async def probe_model(
 
     try:
         llm = build_structured_llm(entry, _WireCheck)
+        # Through with_deadline although no call row is written under it: the
+        # rule in tests/test_case_attribution.py is that no outer deadline in
+        # scope is imposed any other way, with no reachability to derive (#435).
         response = require_response(
-            await asyncio.wait_for(
-                llm.ainvoke(_PROMPT), timeout=CALL_TIMEOUT_SECONDS
-            ),
+            await with_deadline(CALL_TIMEOUT_SECONDS, llm.ainvoke(_PROMPT)),
             stage="wire",
         )
     except asyncio.TimeoutError:
@@ -318,5 +321,17 @@ async def main() -> None:
     logger.info("\n%s", build_report(results))
 
 
+async def _run() -> None:
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop. The
+    socket patch stays on: this probe's wrapper of ``send`` records the request
+    body, which the patch does not change. Its per-call ``seconds`` is a
+    whole-call timer and includes the attempt row's write when the log is
+    enabled; that column is informational (``src/call_log_run.py``).
+    """
+    async with call_log_run(capture_attempts=True):
+        await main()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

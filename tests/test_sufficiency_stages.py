@@ -892,8 +892,20 @@ def test_importing_a_judge_stage_does_not_load_torch():
     probe = (
         "import sys\n"
         "import src.eval.sufficiency.stage_a\n"
+        "import src.eval.sufficiency.stage_a1\n"
+        "import src.eval.sufficiency.stage_a2\n"
+        "import src.eval.sufficiency.stage_a_twocall\n"
         "import src.eval.sufficiency.stage_b\n"
         "import src.eval.sufficiency.stage_c\n"
+        # The driver, which since #435 imports `with_case` beside the stages.
+        "import src.eval.sufficiency.judge\n"
+        # The socket patch (#432) is imported by the entry-point seam (#433) on
+        # every enabled run; its storage imports are deferred into the
+        # functions that write.
+        "import src.db.capture.socket_patch\n"
+        # The seam itself, which every entry point imports and
+        # `build_structured_llm` asks on every build.
+        "import src.call_log_run\n"
         "loaded = [m for m in ('torch', 'langchain_core') if m in sys.modules]\n"
         "print(','.join(loaded))\n"
     )
@@ -1529,7 +1541,9 @@ def _fake_ai_common(monkeypatch, seen):
     module because importing ``ai_common`` costs 6.58s and three thousand
     modules — the cost this whole package is arranged to avoid paying in tests.
     """
-    def fake_get_llm(*, model_name, model_provider, api_key, model_args):
+    def fake_get_llm(
+        *, model_name, model_provider, api_key, model_args, app_url=None, app_title=None
+    ):
         seen.append(dict(model_args))
         model_args.clear()
         return SimpleNamespace(
@@ -1728,7 +1742,9 @@ def test_only_the_configured_model_takes_the_auto_path(monkeypatch):
     """
     built = {}
 
-    def fake_get_llm(*, model_name, model_provider, api_key, model_args):
+    def fake_get_llm(
+        *, model_name, model_provider, api_key, model_args, app_url=None, app_title=None
+    ):
         return SimpleNamespace(
             bind_tools=lambda tools, tool_choice: built.setdefault(
                 "bound", tool_choice
@@ -1766,7 +1782,9 @@ def test_every_path_keeps_include_raw(monkeypatch):
     """
     built = {}
 
-    def fake_get_llm(*, model_name, model_provider, api_key, model_args):
+    def fake_get_llm(
+        *, model_name, model_provider, api_key, model_args, app_url=None, app_title=None
+    ):
         return SimpleNamespace(
             bind_tools=lambda tools, tool_choice: SimpleNamespace(
                 with_retry=lambda **kw: _Passthrough()

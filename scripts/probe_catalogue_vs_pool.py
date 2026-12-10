@@ -46,6 +46,7 @@ import httpx
 
 from src.config import get_settings
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,12 @@ def compare(name: str, predicted: Counter, observed: Counter) -> List[str]:
     return lines
 
 
-def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--bodies",
@@ -146,8 +152,10 @@ def main() -> None:
         type=str,
         default="docs/eval-reports/2026-09-05-three-shape-pool-probe",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main(args: argparse.Namespace) -> None:
     setup_logging()
     api_key = get_settings().OPENROUTER_API_KEY.get_secret_value()
 
@@ -237,4 +245,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Parsed before the seam, so `--help` or a refused argument leaves through
+    # argparse's `SystemExit` before the call log warms up and without the
+    # seam's report lines (#462).
+    arguments = parse_args()
+    with call_log_run_sync():
+        main(arguments)

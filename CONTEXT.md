@@ -8,6 +8,28 @@ repository, not in advance of one.
 
 ## Language
 
+**Acceptance cell**:
+One `(model, channel, provider)` triple, the unit a rule-in or rule-out is
+judged on and the thing R1 names and R6 re-tests. Each part is read from the
+cell's own rows, never from configuration that may have changed since: the
+model is the `ModelNames` value the rows carry, e.g. `deepseek-v4-flash-0731`,
+not the OpenRouter slug that value was sent as and not the wire id the response
+reports; the channel is the `structured_output` mode the rows carry. So a new
+model or a new channel is a new cell, inheriting nothing from the old one,
+while a change *behind* the model — a provider redeploying, an alias being
+moved, a library repointing the value's slug — leaves the cell the same, and
+measuring it again is a re-test (#378).
+_Avoid_: pin candidate, model cell
+
+**Acceptance rate**:
+For one `(model, channel, provider)` cell, the share of the calls that provider
+**served** which came back structurally clean. Its denominator is the calls the
+provider served, never the calls in which it was offered — that is pool
+exposure. It is the rate a rule-in or rule-out is judged on. A pool holding one
+provider leaves it fully identified, because a served call can still fail; what
+a one-provider pool removes is the pin's choice, not the rate.
+_Avoid_: selection rate, routing propensity
+
 **Active dev branch**:
 The single `dev-NN` branch that work lands on today. A worktree branch is
 proposed into it by pull request; it reaches `main` only through a pull request
@@ -35,11 +57,35 @@ is refused. Measured in a fixture holding only the superseded ref. Only where no
 `dev-NN` ref can be read at all does the rule fall back to accepting any of them.
 _Avoid_: development branch, current branch
 
+**Case list**:
+The one ordered list of every Tier-1 case that acquisition takes prompts from.
+Every cell in a family uses its first n positions, n from R2, and §4's 29 are
+its head (#401).
+
+**Case text**:
+The question, gold answer and supporting quote of a Tier-1 case as the
+pre-registration froze them, which is what acquisition sends and what quote
+token count is measured on. The golden set goes on being corrected and the case
+text does not follow it, so the same case id can name different text in the
+two.
+_Avoid_: golden set (for acquisition's input)
+
 **Check**:
 An assertion whose expected verdict is written out in advance, so running it can
 only agree or disagree with what was already claimed. Every assertion in the
 check suite, `.claude/hooks/check-hooks.sh` and the files it sources, is a check.
 _Avoid_: probe, test
+
+**Header condition**:
+Whether a request, as it was actually sent, asked OpenRouter for routing
+metadata. It belongs to one request, not to a run or a date: a run that adopted
+the capture seam can still send a headerless request, and a request the seam
+never saw cannot be assumed to carry the header. So a comparison across
+conditions reads the condition per request and never infers it from when the
+request was made. It is not the **observation state**, which says where a
+recorded served provider was read from — a request can carry the header and the
+response still omit what the header asked for (#34).
+_Avoid_: header state, request condition
 
 **History entry**:
 A file under one of the append-only directories — `docs/dev-log/`,
@@ -89,11 +135,63 @@ It is not a section, which is a heading in the suite's output that rows from
 several issue files may sit under.
 _Avoid_: family, section
 
+**Lapsed pass**:
+A rule-in pass whose cell a recorded R6 cause reaches before the acceptance
+read is handed off. It stands as a result and licenses no membership and no
+pin; only a re-test, spending a reserve slot, can license one again (#414).
+_Avoid_: revoked, stale pass, failed (a lapsed pass is not a claim about a rate)
+
+**Mixed cell**:
+An acceptance cell whose served rows carry more than one permaslug with no
+recorded cause between them. It cannot be ruled in; its outcome is mixed, and
+it is re-tested only from a recorded cause (#387).
+
+**No-response attempt**:
+An upstream attempt that left the client and got no HTTP response, so its
+`llm_attempt.http_status` is null. It names no provider, so it is never in an
+acceptance rate's denominator. It is still counted, per `(model, channel)` for
+organic routing and per cell under a measurement pin, because dropping it would
+let a provider that never answers read as one that never failed (#371). The
+count is per `(model, channel)` under organic routing, but the no-response share
+is read per cell under both regimes: under organic routing every no-response
+attempt is charged to the candidate, the worst case, and under a pin the attempt
+is attributed to the cell's condition by construction (#391). It is
+counted per attempt, not per call: a call that got no response on its first
+attempt and was served clean on its second has status `OK`. Not *timeout*: a
+timeout exists only relative to a deadline, and none of the timeouts the stack
+raises is a `TimeoutError`, so they are logged as `TRANSPORT_PROBLEM`, not
+`TIMEOUT` (#383). Not
+*unattributed*: a 4xx or 5xx with no router metadata is also unattributed, yet
+it got a response, and the count keeps it in a bucket of its own.
+_Avoid_: timeout, unattributed
+
+**Pool exposure**:
+The number of calls in which a provider was among the endpoints the router
+offered — the candidate pool, read per attempt. It says whether a provider
+*could* have served a call, and so tells apart the two ways an acceptance cell
+can have no observations: exposure zero is `NOT_IN_POOL`, never offered, and
+exposure above zero with nothing served is `OFFERED_NOT_SERVED`. It does not say
+whether a cell is testable — serving does (#367). It is not the denominator of
+an acceptance rate: a provider offered in 100
+pools and served in 3 has an exposure of 100 and three observations. The number
+of distinct providers across a cell's observed pools is what decides whether a
+pin is a choice at all — with one, there is no alternative to pin away from.
+_Avoid_: denominator, acceptance
+
 **Probe**:
 An empirical measurement whose answer is not known until it runs. Each
 `scripts/probe_*.py` is a probe — one measurement, its output landing in
 `docs/eval-reports/`.
 _Avoid_: check
+
+**Re-test**:
+A new acquisition of an existing acceptance cell after a recorded R6 cause,
+counting only the rows that descend from the cause (R-i). Its rule-in and its
+no-response share are both read on one reserve slot, α/(m·2ʲ) with j counted
+across the `(model, channel)`. The slot is spent when the membership read is
+decided, by R3 evaluating or by an early stop fixing the share; a mixed outcome
+or an acquisition a cause ended passes it on unspent (#397, #414, #422).
+_Avoid_: retry (an attempt within one call), re-run
 
 **Reserved act**:
 An act that belongs to Bertan and not to an agent: advancing the active dev
@@ -129,6 +227,22 @@ one command's spelling guards one spelling.
 
 Where nothing enforces, an agent reports what it found and stops.
 _Avoid_: forbidden act, blocked act
+
+**Testable cell**:
+An acceptance cell whose provider served at least one call, so that it holds
+observations a rule-in or rule-out can be judged on. Being offered is not
+enough: a provider offered in every pool and never selected has no observations
+and cannot produce a false rule-in. The multiplicity correction is nonetheless
+taken over the named set and not over testable cells: m is the named set's size,
+fixed at R1, because R2 declares n before a cell's first call and the testable
+count is known only once acquisition ends (#377). A named cell that is never
+served costs the correction power and buys nothing, and that cost is accepted.
+Testable is still reported, and the gap to the named set is always shown.
+Whether a cell is testable can be seen without reading any rate, because the
+router picks a provider before the response exists. That holds for structure failures, which reach the router as
+ordinary responses, and not for HTTP-level failures, which can change what the
+router offers or picks next — a limit the offered count shares (#367).
+_Avoid_: offered, in the pool
 
 **Worktree branch**:
 The branch an agent works on, checked out in a linked worktree and proposed into

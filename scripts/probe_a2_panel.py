@@ -95,7 +95,9 @@ from src.eval.dataset import load_tier1
 from src.eval.sufficiency.llm import JudgeResponseError
 from src.llm.call import CallRecord, sum_costs
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case, with_deadline, without_deadline
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -167,9 +169,13 @@ async def run_cell(case, model_params: Dict) -> Cell:
     """
     started = time.perf_counter()
     try:
-        response = await asyncio.wait_for(
-            tag_claims(case.question, case.answer, model_params),
-            timeout=CALL_TIMEOUT_SECONDS,
+        # `with_deadline` imposes the bound and declares it in one act, because
+        # `llm_call`, frames down, cannot see a deadline (#385): the call row
+        # records the bound a TIMEOUT cell was cut off at, and a row under no
+        # declaration reads as *undeclared*, never as *no deadline*.
+        response = await with_deadline(
+            CALL_TIMEOUT_SECONDS,
+            with_case(case.case_id, tag_claims(case.question, case.answer, model_params)),
         )
     except asyncio.TimeoutError:
         # Named separately from every other failure. A model that answers wrongly
@@ -639,5 +645,15 @@ async def main() -> None:
     print(f"\nreport written to {path}")
 
 
+async def _run() -> None:
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
+    async with call_log_run():
+        await without_deadline(main())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

@@ -13,8 +13,8 @@ kept. Two halves live side by side and are held to different standards —
 
 The eval is the durable asset; the RAG pipeline is replaceable. A defect in
 `src/eval/` corrupts every decision taken on its output, so eval components
-require tests and measured evidence. The generator and agent staying untested is
-an accepted state.
+require tests and measured evidence. The generator and agent being tested only
+where a specific property has to be pinned, and no further, is an accepted state.
 
 ## Commands
 
@@ -82,24 +82,44 @@ gates on the golden set), `sufficiency/` (the LLM judge). Async throughout.
 
 **`src/llm/`** — the shared model-call tier, beside `config.py` because both the
 product path and the judge reach it: `channels.py` (how a model is asked for a
-schema), `structured.py` (`build_structured_llm` — the repository's only
-`ai_common` touchpoint), `call.py` (`llm_call` — invoke, time, log, unwrap;
-`CallRecord`, `LlmResponse`, `sum_costs`). Everything here encodes a fact about
+schema), `structured.py` (`build_structured_llm` — how the judge and the
+generator build a model, and their only route to `ai_common`'s model layer,
+`get_llm`, the import that costs torch; the judge still loads `ai_common.enums`
+through `llm_config.py`, and other modules import `ai_common` directly,
+which
+`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
+`llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
+`sum_costs`). Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
-over it and holds only the judge's vocabulary — `JudgeResponseError`,
-`StageResponse`, the `stage=` labels.
+over it and holds the judge's vocabulary — `JudgeResponseError`,
+`StageResponse`, the `stage=` labels — and, because `stage_call` is the one
+place every judge call passes and no product call does, the backstop that
+counts judge calls made with no case or no declared outer deadline (#435).
 
 **`src/db/`** — the LLM call log: `llm_run` (per process) / `llm_call` (per
 logical call) / `llm_attempt` (per upstream HTTP request). It sits directly under
 `src/` because both the product and judge paths make model calls. `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
-`engine.py` are storage. See `docs/design/llm-call-log.md` for what is built and
-what is still specification — `llm_call_sync()`, the socket patch and the
-enrichment sweep do not exist yet, so `llm_attempt` is never written.
+`engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
+writes `llm_attempt`. **`src/call_log_run.py`** is the entry-point seam —
+`async with call_log_run()` / `with call_log_run_sync()` — which installs that
+patch when the log is enabled — unless the entry point measures the wire and
+passes `capture_attempts=False` — finishes the run and logs the exit report.
+Every `__main__` under `src/` and `scripts/` enters it, with no exemption list,
+and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
+call `sys.exit` after the block, not inside it, and parse arguments before it
+(#462). See
+`docs/design/llm-call-log.md` for what is built and what is still specification
+— the enrichment sweep (`src/db/sweep.py`) is built and has not yet swept a
+live row.
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so
-a sync caller cannot borrow the async pool. Only one is ever built per process.
+a sync caller cannot borrow the async pool. Only one is ever built per process,
+with one accepted exception: the socket patch writes through the engine that
+matches the client it intercepts, so a process sending through both an
+`httpx.AsyncClient` and an `httpx.Client` builds both
+(`src/db/capture/socket_patch.py` says why).
 
 **The sufficiency judge** is a three-stage protocol, each stage structurally
 blinded to what would let it rationalize: A sees question + gold answer (never
@@ -146,7 +166,11 @@ configure nothing; only entry-point scripts call `setup_logging()`. Not
 
 **Nothing in the call log raises.** A logging failure must never fail a judged
 call and must never be silent: repositories catch, return a bool, and count
-themselves in `LEDGER`.
+themselves in `LEDGER`. A caller's misuse is not a logging failure: the
+wrappers in `src/db/capture/context.py` (`with_case`, `with_deadline`,
+`without_deadline`) raise at the call on a wrong argument, on purpose, so the
+mistake is found on the first run and before a model call is paid for (#385,
+ADR 0007).
 
 **Null means the provider did not report it, and null is never zero.** Cost is
 `Numeric` and is bound as `Decimal(str(value))`, never `Decimal(float)`.

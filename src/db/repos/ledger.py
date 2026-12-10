@@ -1,5 +1,5 @@
 """
-The count of writes that did not happen.
+The count of writes that landed and did not, and of reads that ran and did not.
 
 Design §Failure policy has two rules in deliberate tension. **A logging failure
 must never fail a judged call** — the judgement is the valuable output and the
@@ -11,6 +11,19 @@ misses are counted and reported.
 This module is the second rule. Without it the first one is just a bare
 ``except`` and the log becomes an instrument that reports 100% coverage of
 whatever happened to get through.
+
+**Reads are counted apart from writes** (#440). The acceptance reads and the
+sweep's working-set reads were booked through :meth:`WriteLedger.record_failed`,
+so a process that only read, and had one read of seven fail, reported "0 of 1
+writes landed; 1 failed" — a write lost that was never attempted, and no word of
+the six reads that ran. A read now books itself through :meth:`~WriteLedger.record_read`
+or :meth:`~WriteLedger.record_read_failed`, into counts of its own, and a read's
+first failure of a kind says *read*. One ledger and one line rather than a second
+ledger: a second would need its own reset and its own line at the seam, and would
+be a second module-level singleton open to the rebinding trap :meth:`~WriteLedger.reset`
+documents. The class keeps its name, which is now narrower than what it counts:
+it is exported, and named in the design doc and in docstrings that contrast it
+with the seam's registers, and the rename is churn the fix does not need.
 
 **The report is per process, not per run.** It counts what this process
 attempted, which is what a process can honestly claim; `llm_run` is a database
@@ -28,7 +41,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class WriteLedger:
     """
-    Attempted, written, failed — and what the failures were.
+    Attempted, written, failed — and what the failures were — for writes, and
+    the same for reads, kept apart: a read's failure never moves a write count,
+    and a write's never moves a read count (#440).
 
     Mutable and shared, because the socket patch writes attempts from whatever
     thread httpx is on while the wrapper writes calls from the caller's. The
@@ -43,6 +58,12 @@ class WriteLedger:
     # so that a database down for a whole run costs one dictionary entry rather
     # than 150 stored strings.
     failures: dict[str, int] = field(default_factory=dict)
+    # Reads: attempted, ran (returned a result), failed, and the failures by
+    # type, apart from the writes' so that each kind's are said under that kind.
+    reads_attempted: int = 0
+    reads_ran: int = 0
+    reads_failed: int = 0
+    read_failures: dict[str, int] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def record_written(self) -> None:
@@ -50,16 +71,29 @@ class WriteLedger:
             self.attempted += 1
             self.written += 1
 
-    def record_failed(self, exc: Exception, *, what: str, where: str) -> None:
+    def record_failed(
+        self, exc: Exception, *, what: str, where: str, withhold_message: bool = False
+    ) -> None:
         """
         Count a failed write and say so, once per failure kind.
 
         **Not once per failure.** An unreachable database fails every write in
         the run, and 150 identical warnings would bury the output the run exists
-        to produce — including, on a judged run, the findings themselves. The
-        first of each kind is a warning; the rest are counted and reported at
-        the end, which is the number that actually matters. ``where`` is
+        to produce — including, on a judged run, the findings themselves. Every
+        failure is counted, and the first of each kind is also a warning; the
+        count is reported at the end, which is the number that actually matters. ``where`` is
         :func:`~src.db.engine.safe_target` and never the URL.
+
+        ``withhold_message`` says the type and not the message, for a caller
+        whose statement binds what must not reach a log. The enrichment
+        sweep's writes bind a whole generation record, ``workspace_id``
+        included (#436's review round 6, C10). Every other write's message
+        goes through :func:`~src.db.engine.redact`, which since #464 withholds
+        the bound parameters and the server's detail fields but keeps the main
+        error line, and a value quoted there with it, and lets through a value
+        that spells SQLAlchemy's own lines (#508) and a field whose label a
+        non-English libpq translated (#509) — so a message may still quote a
+        bound value, and that is the reason withholding gives.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -67,17 +101,38 @@ class WriteLedger:
             self.failed += 1
             first_of_kind = kind not in self.failures
             self.failures[kind] = self.failures.get(kind, 0) + 1
+        _say_failed(
+            "write", exc, kind, first_of_kind, what, where, withhold_message=withhold_message
+        )
 
-        from src.db.engine import redact
+    def record_read(self) -> None:
+        """Count a read that ran: it returned its result, empty or not."""
+        with self._lock:
+            self.reads_attempted += 1
+            self.reads_ran += 1
 
-        if first_of_kind:
-            logger.warning(
-                "Call log write failed (%s) at %s — %s: %s. "
-                "Further failures of this kind are counted, not logged.",
-                what, where, kind, redact(exc),
-            )
-        else:
-            logger.debug("Call log write failed (%s): %s", what, kind)
+    def record_read_failed(self, exc: Exception, *, what: str, where: str) -> None:
+        """
+        Count a read that did not run, and say so as a read, once per failure
+        kind — the kinds kept apart from the writes', so a read's first
+        ``OSError`` is said even after a write's. Otherwise as
+        :meth:`record_failed`, and its message is redacted, not withheld. The
+        sweep withholds because its writes bind a generation record, and with
+        it ``workspace_id``; no read binds one. A read does bind values — run
+        ids, generation ids, candidate sets — and a driver's message can quote
+        them. #464 answered that for the reads with the writes: the engines
+        hide parameters and :func:`~src.db.engine.redact` cuts the server's
+        detail fields, leaving a value the main error line quotes, a value
+        that spells SQLAlchemy's own lines (#508), and a field whose label a
+        non-English libpq translated (#509).
+        """
+        kind = type(exc).__name__
+        with self._lock:
+            self.reads_attempted += 1
+            self.reads_failed += 1
+            first_of_kind = kind not in self.read_failures
+            self.read_failures[kind] = self.read_failures.get(kind, 0) + 1
+        _say_failed("read", exc, kind, first_of_kind, what, where, withhold_message=False)
 
     def reset(self) -> None:
         """
@@ -93,27 +148,109 @@ class WriteLedger:
             self.written = 0
             self.failed = 0
             self.failures = {}
+            self.reads_attempted = 0
+            self.reads_ran = 0
+            self.reads_failed = 0
+            self.read_failures = {}
 
-    def report(self) -> str:
+    def report(self, label: str = "Call log") -> str:
         """
-        One line, for an entry point to log at the end of a run.
+        One line, for an entry point to log at the end of a run: the writes,
+        then the reads, each kind's failures under that kind.
 
         Says nothing reassuring when nothing was attempted: "0 of 0" would read
         as success to a reader skimming, and a run that logged nothing at all is
-        exactly the case worth noticing.
+        exactly the case worth noticing. A process that wrote and did not read
+        gets the line it got before reads were counted, byte for byte; one that
+        read and did not write says no write was attempted, and never "0 of N
+        writes" (#440).
         """
         with self._lock:
+            if self.attempted == 0 and self.reads_attempted == 0:
+                return f"{label}: nothing was written (no writes were attempted)."
             if self.attempted == 0:
-                return "Call log: nothing was written (no writes were attempted)."
-            if self.failed == 0:
-                return f"Call log: {self.written} of {self.attempted} writes landed."
-            kinds = ", ".join(
-                f"{count}× {kind}" for kind, count in sorted(self.failures.items())
+                writes = "no writes were attempted"
+            else:
+                writes = _clause(
+                    self.written, self.attempted, "writes landed", self.failed, self.failures
+                )
+            if self.reads_attempted == 0:
+                return f"{label}: {writes}."
+            reads = _clause(
+                self.reads_ran, self.reads_attempted, "reads ran",
+                self.reads_failed, self.read_failures,
             )
-            return (
-                f"Call log: {self.written} of {self.attempted} writes landed; "
-                f"{self.failed} failed ({kinds})."
+            return f"{label}: {writes}; {reads}."
+
+    def snapshot(self) -> "WriteLedger":
+        """
+        A copy of the counts as they stand, which counts nothing further. The
+        seam takes one before the exit sweep, so that the run's line covers the
+        run's writes and the sweep's are reported apart (#436's review round 5).
+        """
+        with self._lock:
+            return WriteLedger(
+                attempted=self.attempted, written=self.written, failed=self.failed,
+                failures=dict(self.failures),
+                reads_attempted=self.reads_attempted, reads_ran=self.reads_ran,
+                reads_failed=self.reads_failed, read_failures=dict(self.read_failures),
             )
+
+    def since(self, earlier: "WriteLedger") -> "WriteLedger":
+        """What was counted after ``earlier``, a :meth:`snapshot` of this ledger."""
+        with self._lock:
+            return WriteLedger(
+                attempted=self.attempted - earlier.attempted,
+                written=self.written - earlier.written,
+                failed=self.failed - earlier.failed,
+                failures=_grown(self.failures, earlier.failures),
+                reads_attempted=self.reads_attempted - earlier.reads_attempted,
+                reads_ran=self.reads_ran - earlier.reads_ran,
+                reads_failed=self.reads_failed - earlier.reads_failed,
+                read_failures=_grown(self.read_failures, earlier.read_failures),
+            )
+
+
+def _grown(now: dict[str, int], earlier: dict[str, int]) -> dict[str, int]:
+    """The failure kinds that grew since ``earlier``, by how much."""
+    return {
+        kind: count - earlier.get(kind, 0)
+        for kind, count in now.items()
+        if count > earlier.get(kind, 0)
+    }
+
+
+def _clause(done: int, attempted: int, verb: str, failed: int, failures: dict[str, int]) -> str:
+    """``3 of 4 writes landed; 1 failed (1× OSError)`` — one kind's part of the line."""
+    if failed == 0:
+        return f"{done} of {attempted} {verb}"
+    kinds = ", ".join(f"{count}× {kind}" for kind, count in sorted(failures.items()))
+    return f"{done} of {attempted} {verb}; {failed} failed ({kinds})"
+
+
+def _say_failed(
+    kind_of_act: str, exc: Exception, kind: str, first_of_kind: bool,
+    what: str, where: str, *, withhold_message: bool,
+) -> None:
+    """
+    The first failure of a kind as a warning, the rest at debug, naming the
+    act — ``write`` or ``read`` — that failed. Outside the lock, because
+    :func:`~src.db.engine.redact` and logging have no business holding it.
+    """
+    from src.db.engine import redact
+
+    if first_of_kind:
+        message = (
+            "message withheld: it may quote a bound value"
+            if withhold_message else redact(exc)
+        )
+        logger.warning(
+            "Call log %s failed (%s) at %s — %s: %s. "
+            "Further failures of this kind are counted, not logged.",
+            kind_of_act, what, where, kind, message,
+        )
+    else:
+        logger.debug("Call log %s failed (%s): %s", kind_of_act, what, kind)
 
 
 # The process-wide ledger. A module-level singleton for the same reason the

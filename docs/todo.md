@@ -22,7 +22,8 @@ shown to be one.
 
 This is what makes the ordering below non-negotiable rather than a preference —
 and what makes step 3 (tests) a hard requirement for eval components while the
-generator and agent staying untested remains an accepted state.
+generator and agent being tested only where a specific property has to be pinned
+remains an accepted state.
 
 ### The judge is a defect finder, not a classifier — Bertan, 2026-08-22
 
@@ -2096,7 +2097,8 @@ per the priority order above.
   `upgrade-safe` lands.
 
 - [ ] **Prepare a comprehensive test-status document** _(requested)_
-  - Coverage map: **tested** — GDPR parser extraction (incl. against the real
+  - Coverage map, as written on 2026-08-01 and to be re-derived when the
+    document is written: **tested** — GDPR parser extraction (incl. against the real
     docling export), `vector_db` point-ID derivation and indexing invariants,
     eval dataset loaders, eval golden-QA gates. **Untested** — `generator`,
     `compliance_agent`, `embedding_generator`, and the retrieval/lexical scorers
@@ -2457,30 +2459,57 @@ per the priority order above.
     fallback is for providers that do not; Bertan: not needed while we are on
     OpenRouter.
 - [ ] Every new scorer lands **with its unit test** in `tests/`.
-- [ ] **Build the capture half of the call log.** The design is finished and the
-  storage half is done — see the 2026-08-26 session 2 and 3 entries above.
+- [x] **Build the capture half of the call log. Done 2026-12-01**, when #436
+  merged through PR #461. The design is finished and the storage half is
+  done — see the 2026-08-26 session 2 and 3 entries above.
   ~~Eleven open questions~~ all answered; ~~three gate the build~~ all three
   settled (session pooler on 5432, `create_async_engine` + `asyncpg` for the
   judge path with psycopg for the product path, failed raw output stored in
   full). ~~Two new dependencies through the GuardDog gate~~ — cleared
   2026-08-26, one waiver written.
   - **Done:** the engines and the `DB_URL` gate, the three tables, Alembic and
-    the applied migration, the repository layer, the `contextvar`, and
-    `llm_call()` wired at all five judge stage call sites.
-  - **What is left:** the **sync flavour** and its product-path call sites, the
-    `httpx` patch installed from an entry point rather than on import, and the
-    enrichment sweep at exit and as a re-runnable command.
-  - **The sync flavour is blocked on a decision, not on work.**
+    its revisions (which of them are live on Supabase: the design doc's
+    **Applied** row), the repository layer, the `contextvar`, and
+    `llm_call()` wired at all five judge stage call sites, the socket patch
+    (#432) and the entry-point seam that installs it (#433), and since #434 the
+    sync flavour, `llm_call_sync()`, wired at the product path's one call.
+  - ~~**What is left:** case attribution and the deadline declaration, and the
+    enrichment sweep at exit and as a re-runnable command.~~ **Done:** #435
+    through PR #457, and #436 through PR #461. On that date nothing of the
+    build was left: the design doc's status table lists all of it under
+    **Built** (#436), and both revisions it had were live (#431), per the
+    **Applied** row. A later change has since left an apply owed:
+    `9e4a467c0d21` (#467, through PR #514, merged 2026-12-07) is not live, per
+    the same row, and #525 tracks applying it.
+  - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
-    answer, billed and discarded**. Wrapping it means logging a call that should
-    not exist. Delete it, use it, or decide it stays; then the wrapper goes on.
-    Found 2026-08-26 while looking for the product path's call sites, which is
-    itself an argument for the log.
-  - **The timed region must exclude the write**, or every latency number in the
-    eval becomes a latency-plus-bookkeeping number.
-  - The first logged panel run is what answers the question the whole log was
-    built for: whether the published cost totals are 1% low or 60% low.
+    answer, billed and discarded**.~~ **Done #434** (decided on #8, 2026-09-05):
+    the structured call is the one kept, and the free-text call went. Found
+    2026-08-26 while looking for the product path's call sites, which is itself
+    an argument for the log.
+  - ~~**The timed region must exclude the write**, or every latency number in
+    the eval becomes a latency-plus-bookkeeping number.~~ **Met:** the timer
+    stops before the call row is written, and since #432 the socket's attempt
+    writes are subtracted from it; the design doc's *The timed region excludes
+    the write* says how, and what small part stays inside.
+  - ~~The first logged panel run is what answers the question the whole log was
+    built for: whether the published cost totals are 1% low or 60% low.~~
+    **Moved** to the item below: it is a measurement, not build work (#472).
+- [ ] **Take the first seamed panel run with `DB_URL` set**, and read from it
+  whether the published cost totals are 1% low or 60% low. The run alone does
+  not answer that; two steps do, each in `docs/design/llm-call-log.md`:
+  1. The run. What it should write, and how to read its exit report against
+     the rows it wrote: *Known gaps*.
+  2. The true cost per run, `true_cost_per_run()` on `SyncCallLog` or
+     `AsyncCallLog`, which sets `SUM(llm_attempt.cost)` beside the sum of
+     `llm_call.cost` and counts the unpriced rows of each apart (§*The
+     descriptive acceptance reads*). No command runs it yet, and it has never
+     been run against real data. It does not wait on the enrichment sweep:
+     the socket writes an attempt's `cost` from the response body as it
+     writes the row (`src/db/capture/socket_patch.py`), and the sweep fills in
+     the routing chain, latency and generation record, never `cost`
+     (`enrich_attempt` in `src/db/repos/statements.py`).
 
 - [x] **Lift the generic LLM machinery out of `src/eval/sufficiency/llm.py` into
   a shared `src/llm/` tier — Bertan, 2026-08-26. Done 2026-09-04.** Raised on
@@ -2496,7 +2525,7 @@ per the priority order above.
   | module | holds |
   |---|---|
   | `channels.py` | `FUNCTION_CALLING`, `JSON_SCHEMA`, `TOOL_CALL_AUTO` — moved out of `llm_config.py`, which now imports them |
-  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the repository's only `ai_common` touchpoint |
+  | `structured.py` | `build_structured_llm` (was `build_judge_llm`), `StructuredPayload`, `payload_from_tool_call` — the judge's only route to `ai_common`'s model layer (`get_llm`); `llm_config.py` loads its enums |
   | `call.py` | `llm_call`, `require_payload`, `LlmResponse`, `CallRecord`, `LlmResponseError`, `sum_costs` |
 
   `src/eval/sufficiency/llm.py` is now 158 lines against 695, holding only what
@@ -2816,10 +2845,11 @@ deliberately deferred into this work rather than done piecemeal.
   the same name and no stated rule read as an accident later. Note both are run
   as `python -m`; a path invocation of `scripts/` fails because `pythonpath` in
   `pyproject.toml` is pytest-only.
-- [ ] `Generator.generate` (`src/clause_and_effect/generators/generator.py`)
+- [x] ~~`Generator.generate` (`src/clause_and_effect/generators/generator.py`)
   computes `structured_response` but never uses it, and `total_tokens` is dead.
   Token/cost accounting is not wired — needed for the operational cost metric
-  above.
+  above.~~ **Done #434:** one structured call through `llm_call_sync()`, whose
+  `llm_call` row carries the cost and tokens; `total_tokens` is gone.
 - [x] ~~`generate_gdpr_articles.py` has no corpus-level invariant: it printed
   `✅ Wrote 1 articles` and exited 0 while the corpus was collapsed.~~ **Done
   2026-08-06** (`b4265f9`). `_check_invariants` enforces 99 articles numbered

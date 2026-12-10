@@ -56,6 +56,11 @@ class Base(DeclarativeBase):
 
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
+    # DEPARTURE 4. Not in the design's column list. Every table carries the two
+    # row-lifecycle stamps, and they are on the base so a table added next year
+    # cannot be the one that forgot. Argued with the other column departures in
+    # `src/db/models/llm_log.py`.
+    #
     # `server_default` rather than a Python default, deliberately: the clock is
     # the database's. Runs come from more than one machine, and rows stamped by
     # each machine's own clock cannot be ordered against each other — which is
@@ -66,6 +71,8 @@ class Base(DeclarativeBase):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+    # DEPARTURE 4, again.
+    #
     # `onupdate` is applied by SQLAlchemy when it *builds* an UPDATE, so it is
     # a property of the statement rather than of the table. A literal
     # `text("UPDATE llm_attempt SET …")` does not get it, and the column would

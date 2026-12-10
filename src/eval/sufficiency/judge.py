@@ -30,9 +30,11 @@ from src.eval.sufficiency.llm import StageResponse
 from src.llm.call import sum_costs
 from src.eval.sufficiency.models import Adjudication, BlindAnswer, Decomposition
 from src.eval.sufficiency.stage_a import decompose
+from src.db.capture.context import with_case, without_deadline
 from src.eval.sufficiency.stage_b import answer_blind, span_is_verbatim
 from src.eval.sufficiency.stage_c import adjudicate
 from src.llm_config import get_llm_config
+from src.call_log_run import call_log_run
 
 
 async def probe_case(
@@ -54,13 +56,16 @@ async def probe_case(
         Stage C may contribute a true ``0.0`` — it skips the model when there is
         nothing to adjudicate — and that is a price, not a gap.
     """
+    # Each stage's coroutine is case-wrapped although this already runs in a
+    # per-case Task: one shape at every site is what the static test checks
+    # (`with_case`'s docstring, #21), and nesting sets the same value.
     decomposition, blind = await asyncio.gather(
-        decompose(case, model_params),
-        answer_blind(case, model_params),
+        with_case(case.case_id, decompose(case, model_params)),
+        with_case(case.case_id, answer_blind(case, model_params)),
     )
-    adjudication = await adjudicate(
+    adjudication = await with_case(case.case_id, adjudicate(
         case.question, decomposition.value.core_claims, blind.value, model_params
-    )
+    ))
     total, unpriced = sum_costs([decomposition.cost, blind.cost, adjudication.cost])
     return StageResponse(
         value=(decomposition.value, blind.value, adjudication.value),
@@ -148,5 +153,15 @@ async def main():
           + (f", {unpriced} of them unpriced and excluded" if unpriced else ""))
 
 
+async def _run() -> None:
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
+    async with call_log_run():
+        await without_deadline(main())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

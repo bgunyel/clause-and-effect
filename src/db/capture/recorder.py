@@ -19,19 +19,25 @@ written and pays nothing.
 this records is the caller's measurement of the bare invocation; design §The
 timed region excludes the write, so that a run's per-call latency stays the
 model's latency and not ours. The write costs ~90 ms against a call that takes
-seconds, it is awaited inline, and it is outside the number.
+seconds, it is awaited inline, and it is outside the number. **The socket's
+attempt writes are the exception**: they are awaited inline too, inside the
+caller's ``ainvoke`` and so inside the timer, and :func:`build_call_row` takes
+their seconds — which the socket times into the call's tally — back out (#432).
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
 
 from src.db.capture import response as response_reader
-from src.db.capture.context import RUN, CallContext
+from src.db.capture.context import RUN, CallContext, Deadline
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
+
+logger = logging.getLogger(__name__)
 
 
 def prompt_digest(prompt: Any) -> str:
@@ -97,7 +103,16 @@ def build_call_row(
         # finding of 2026-08-25 is that they differ.
         requested_provider=(model_params.get("model_args") or {}).get("provider"),
         status=status.value,
-        call_seconds=call_seconds,
+        # The caller's timer ran across the socket's inline attempt writes; the
+        # socket timed them into the tally, and they come back out here, so the
+        # column stays the bare invocation (design §The timed region excludes
+        # the write). Attempts are sequential within a call — a retry follows
+        # its predecessor — so their write seconds sum without overlap; a call
+        # that sent two requests concurrently would be over-corrected, and none
+        # does. Floored at 0 all the same, with a warning (`_less_writes`, #449).
+        call_seconds=_less_writes(
+            call_seconds, context.tally.write_seconds, call_id=context.call_id
+        ),
         started_at=started_at,
         generation_id=response_reader.generation_id_of(raw),
         cost=response_reader.cost_of(raw),
@@ -114,7 +129,46 @@ def build_call_row(
         error_type=type(error).__name__ if error is not None else None,
         error_message=error_message,
         call_metadata=metadata,
+        # The three NOT NULL columns of #428, which carry no default so that a
+        # writer forgetting one is refused and counted rather than recorded as
+        # a plausible value. The first and third are what the socket published
+        # into this call's tally (#432): how many requests it matched, and the
+        # distinct `request.extensions["timeout"]` values it saw on them. A
+        # fresh tally is a real 0 and a real `[]` — nothing reached the socket,
+        # whether because no request was made or because the patch is not
+        # installed. The deadline is what the caller declared with
+        # `deadline_in_force` around the call (#435), read by the wrapper into
+        # the context; a context built without one is *undeclared* — `False`
+        # and null, never *declared none*.
+        seam_matched=context.tally.matched,
+        outer_deadline_declared=context.deadline.declared,
+        outer_deadline_seconds=context.deadline.seconds,
+        request_timeouts=list(context.tally.request_timeouts),
     )
+
+
+def _less_writes(call_seconds: float, write_seconds: float, *, call_id: uuid.UUID) -> float:
+    """
+    The caller's seconds less the socket's, floored at 0 (#449).
+
+    Attempts are sequential within a call, so the writes fit inside the timer
+    and the difference is never negative — unless a tally is charged after the
+    timer stopped, or by two overlapping writes, neither of which any caller
+    does today. A negative duration would be a value the column cannot mean,
+    so it is clamped and the excess warned about rather than written. The 0 is
+    not a measurement — the call's own seconds are unknown once the tally
+    exceeds them — and null would say so honestly, but ``call_seconds`` is
+    ``NOT NULL``; the warning is what marks the row, so it names the row's
+    ``call_id``.
+    """
+    if write_seconds <= call_seconds:
+        return call_seconds - write_seconds
+    logger.warning(
+        "Call log: attempt writes of %.3f s exceed the call's %.3f s by %.3f s; "
+        "call_seconds is written as 0 on llm_call %s.",
+        write_seconds, call_seconds, write_seconds - call_seconds, call_id,
+    )
+    return 0.0
 
 
 def _enum_value(member: Any) -> Any:
@@ -151,7 +205,9 @@ def record_call_sync(row: LlmCall) -> bool:
     return log.record_call(row)
 
 
-def new_call_context(stage: str | None, case_id: str | None) -> CallContext:
+def new_call_context(
+    stage: str | None, case_id: str | None, deadline: Deadline
+) -> CallContext:
     """
     The context for a call that is about to be made.
 
@@ -160,10 +216,16 @@ def new_call_context(stage: str | None, case_id: str | None) -> CallContext:
     writes attempt rows against this id while the request is in flight, long
     before the call row exists. An id the wrapper does not know is a call whose
     attempts can never be joined to it.
+
+    The case and the deadline are what the wrapper read off their contextvars
+    as the call began, and are fixed on the context from then on. The deadline
+    has no default: a caller that forgot it would write *undeclared* without
+    having asked, which is the one state that must only ever mean nobody said.
     """
     return CallContext(
         run_id=RUN.row().run_id,
         call_id=uuid.uuid4(),
         stage=stage,
         case_id=case_id,
+        deadline=deadline,
     )

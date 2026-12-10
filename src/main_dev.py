@@ -16,7 +16,9 @@ from ai_common import get_llm
 
 from src.config import get_settings
 from src.llm_config import get_llm_config
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.clause_and_effect.agents import ComplianceAgent
+from src.call_log_run import call_log_run_sync
 
 
 def main():
@@ -34,6 +36,8 @@ def main():
         model_provider=model_params["model_provider"],
         api_key=model_params["api_key"],
         model_args=model_params["model_args"],
+        app_url=APP_URL,
+        app_title=APP_TITLE,
     )
 
     output = llm.invoke("Give me information about Ankara.")
@@ -67,7 +71,12 @@ if __name__ == '__main__':
     config_settings = get_settings()
     print(f'{config_settings.APPLICATION_NAME} started at {time_now}')
     time1 = time.time()
-    main()
+    # The sync product path's only driver, so the file the call log most needs
+    # to see. The bare `llm.invoke` smoke call in `main()` bypasses `llm_call()`,
+    # so its attempt row is written with a null `call_id` beside the run's
+    # `run_id`: expected, and how a bypass reports itself — not one to close.
+    with call_log_run_sync():
+        main()
     time2 = time.time()
 
     time_now = datetime.datetime.now().replace(microsecond=0).astimezone(

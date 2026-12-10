@@ -113,6 +113,15 @@ strengths tells a reader nothing they can rely on.
 - [The LLM call log](llm-call-log.md) — recording which upstream provider
   answered each model call, at what price, and whether it got there by falling
   back from one that refused. **Half built**: the engines, the tables, the
-  migrations and the repository layer exist and are verified against the live
-  instance; nothing captures anything yet. The document marks which sections describe code and which
+  migrations, the repository layer, the capture contexts and recorder, and the
+  async `llm_call()` wrapper wired at the five judge stages exist. Two
+  revisions of three are applied to the live instance: `f5c1763874f3` on
+  2026-08-26 and `6c0e1d2a9b47` on 2026-11-30; `9e4a467c0d21` (#467) is not
+  yet applied. The repository writes
+  were verified against the live instance at the first revision's column set,
+  and at the second's only on a throwaway Postgres 17. The judge path should write
+  `llm_run` and `llm_call` rows when `DB_URL` is set — reasoned from the code,
+  not yet observed live. The socket patch that writes `llm_attempt` (#432) and
+  the enrichment sweep that reads it (#436) are built, and neither has been
+  observed on a live row. The document marks which sections describe code and which
   specify unbuilt work, and collects the corrections the build forced.

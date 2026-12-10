@@ -18,13 +18,33 @@ That defect is visible in the *text* of the two files, and these tests compare
 them: every table, every column and every index in ``Base.metadata`` must appear
 in the migration chain, and the reverse.
 
+**The chain is folded, and the fold refuses what it does not understand.** The
+first version of this file folded ``create_table`` alone and failed outright at
+a second revision, on the ground that folding ``add_column`` and
+``alter_column`` meant reimplementing Alembic. #428 needed the comparison to
+survive its revision, so the fold now understands the six operations a column
+revision uses — and an ``upgrade()`` carrying any other ``op.*`` fails it rather
+than being skipped, which keeps that first version's point: a skipped check
+reads exactly like a passed one.
+
+The map's revision (``6c0e1d2a9b47``) is also pinned against literals. Each
+column it adds is pinned as its whole ``sa.Column(...)`` call, so type
+arguments, server default and nullability are all read. So are
+``routing_chain``'s ``USING`` cast in both directions and the pending-enrichment
+index's predicate, which must be unchanged. Those literals come from the
+tickets, not from the models, so a column dropped from the revision and the
+models together still goes red. Every index's predicate is also compared
+between model and migration, which the name comparison alone never did.
+
 Three things this cannot see, all of which are the live check's job:
 
-- **Types.** ``sa.String()`` in the migration against ``String`` in the model is
-  compared here by column *name* only. A type changed on one side and not the
-  other passes.
+- **Model against migration types.** ``sa.String()`` in the migration against
+  ``String`` in the model is compared by column *name* only. For the map's
+  columns each side is pinned to a literal of its own, here and in
+  ``test_db_models.py``, so they agree only through the two literals.
 - **Server defaults**, which Alembic does not compare either — see
-  ``migrations/env.py`` for why that is deliberate there.
+  ``migrations/env.py`` for why that is deliberate there — outside the map's
+  revision.
 - **The database.** A migration that is a perfect description of the models and
   was never applied passes every test in this file.
 """
@@ -97,22 +117,105 @@ def _name_argument(node: ast.expr) -> str:
     raise AssertionError(f"unreadable name argument: {ast.dump(node)}")
 
 
-def _created_tables() -> dict[str, set[str]]:
-    """``{table name: {column names}}`` over every ``op.create_table`` there is."""
-    created: dict[str, set[str]] = {}
+def _chain() -> list[Path]:
+    """
+    The version files in the order ``upgrade head`` applies them.
+
+    Walked from the root through ``down_revision`` rather than sorted by file
+    name: the names begin with a date, so the two orders agree today, and a
+    fold that relied on that would silently apply a back-dated revision first.
+    """
+    by_parent = {}
     for path in _version_files():
-        for call in _op_calls(_module(path), "upgrade"):
-            if call.func.attr != "create_table":
+        module = _module(path)
+        by_parent[_assignment(module, "down_revision")] = (
+            _assignment(module, "revision"), path,
+        )
+    ordered, parent = [], None
+    while parent in by_parent:
+        parent, path = by_parent[parent]
+        ordered.append(path)
+    assert len(ordered) == len(_version_files()), "the chain does not reach every file"
+    return ordered
+
+
+def _columns_of(call: ast.Call) -> list[ast.Call]:
+    return [
+        item for item in call.args
+        if isinstance(item, ast.Call)
+        and isinstance(item.func, ast.Attribute)
+        and item.func.attr == "Column"
+    ]
+
+
+def _keyword(call: ast.Call, name: str):
+    for keyword in call.keywords:
+        if keyword.arg == name:
+            return keyword.value
+    return None
+
+
+# The operations the fold understands. Anything else in an `upgrade()` fails
+# the fold rather than being skipped, for the reason the old single-migration
+# fixture gave: a skipped check reads exactly like a passed one.
+_FOLDED = {"create_table", "add_column", "drop_column", "alter_column",
+           "create_index", "drop_index"}
+
+
+def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[str, str | None]]:
+    """
+    ``({table: {columns}}, {index: predicate})`` after applying each revision's
+    ``upgrade()`` calls in order.
+
+    **A fold over six operations, not a reimplementation of Alembic.** It
+    tracks names, and the one index predicate this schema has, because those
+    are what an edit that skipped autogenerate gets wrong. Types, defaults and
+    nullability are asserted against literals for the map's revision only,
+    below, and the live empty-autogenerate check is still the only thing that
+    sees the database.
+    """
+    tables: dict[str, set[str]] = {}
+    indexes: dict[str, str | None] = {}
+    for calls in revisions:
+        for call in calls:
+            op = call.func.attr
+            if op == "f":
+                # `op.f('pk_…')` marks a name as final; it is an argument to
+                # another call, never an operation of its own.
                 continue
-            table = _name_argument(call.args[0])
-            created[table] = {
-                item.args[0].value
-                for item in call.args[1:]
-                if isinstance(item, ast.Call)
-                and isinstance(item.func, ast.Attribute)
-                and item.func.attr == "Column"
-            }
-    return created
+            assert op in _FOLDED, f"op.{op} is not folded by this test"
+            if op == "create_table":
+                tables[_name_argument(call.args[0])] = {
+                    column.args[0].value for column in _columns_of(call)
+                }
+            elif op == "add_column":
+                (column,) = _columns_of(call)
+                tables[_name_argument(call.args[0])].add(column.args[0].value)
+            elif op == "drop_column":
+                tables[_name_argument(call.args[0])].remove(call.args[1].value)
+            elif op == "alter_column":
+                renamed = _keyword(call, "new_column_name")
+                if renamed is not None:
+                    columns = tables[_name_argument(call.args[0])]
+                    columns.remove(call.args[1].value)
+                    columns.add(renamed.value)
+            elif op == "create_index":
+                where = _keyword(call, "postgresql_where")
+                indexes[_name_argument(call.args[0])] = (
+                    where.args[0].value if where is not None else None
+                )
+            elif op == "drop_index":
+                indexes.pop(_name_argument(call.args[0]))
+    return tables, indexes
+
+
+def _schema() -> tuple[dict[str, set[str]], dict[str, str | None]]:
+    return _fold([_op_calls(_module(path), "upgrade") for path in _chain()])
+
+
+def _created_tables() -> dict[str, set[str]]:
+    """``{table name: {column names}}`` after every revision in the chain."""
+    return _schema()[0]
 
 
 def _constraint_names() -> set[str]:
@@ -144,35 +247,28 @@ def _constraint_names() -> set[str]:
 
 
 def _created_indexes() -> set[str]:
-    return {
-        _name_argument(call.args[0])
-        for path in _version_files()
-        for call in _op_calls(_module(path), "upgrade")
-        if call.func.attr == "create_index"
-    }
+    """The index names standing after every revision in the chain."""
+    return set(_schema()[1])
 
 
-@pytest.fixture(autouse=True)
-def _single_migration_assumption():
-    """
-    The model-versus-migration tests below fold ``create_table`` calls and
-    nothing else, so they describe the schema correctly only while the chain is
-    the initial migration alone. The second migration will be an ``add_column``
-    or an ``alter_column``, and folding those means reimplementing Alembic
-    inside the test suite — which is not worth it and would not be trustworthy.
+# The second revision, by id. Written out so that the tests below pin *this*
+# revision's contents rather than whatever the newest file happens to be.
+MAP_REVISION = "6c0e1d2a9b47"
 
-    So this fails, loudly and with an explanation, the moment the assumption
-    stops holding. **A skip would be wrong**: a skipped check reads exactly like
-    a passed one in a summary line, which is a mistake this project has already
-    made once with its mutation sweep. Whoever writes migration number two
-    should delete the three tests that depend on this and rely on the live
-    empty-autogenerate check, which by then is the only honest one.
-    """
-    count = len(_version_files())
-    assert count == 1, (
-        f"{count} migrations found. The model-versus-migration comparison in "
-        "this file understands create_table only — see the fixture's docstring."
-    )
+
+def _revision_file(revision: str) -> Path:
+    (path,) = [p for p in _version_files() if _assignment(_module(p), "revision") == revision]
+    return path
+
+
+def _added_columns(revision: str) -> dict[tuple[str, str], ast.Call]:
+    """``{(table, column): the sa.Column(...) call}`` for every ``add_column``."""
+    added = {}
+    for call in _op_calls(_module(_revision_file(revision)), "upgrade"):
+        if call.func.attr == "add_column":
+            (column,) = _columns_of(call)
+            added[(_name_argument(call.args[0]), column.args[0].value)] = column
+    return added
 
 
 def test_alembic_ini_points_at_the_migration_directory():
@@ -266,6 +362,30 @@ def test_every_model_index_is_created_by_a_migration():
     assert _created_indexes() == expected
 
 
+def test_every_model_index_has_the_predicate_its_migration_created():
+    """
+    The pair, compared. Before #428's review, the index comparison above read
+    names only. The model's predicate was pinned by a substring and the
+    migration's by a literal, so the two could disagree with every test green
+    (round 1, G3). An index with no predicate must have none on either side.
+
+    Both sides are text: the migration's is `sa.text('…')` read out of the AST,
+    the model's is the `postgresql_where` it was declared with.
+    """
+    standing = _schema()[1]
+    partial = set()
+    for table in Base.metadata.tables.values():
+        for index in table.indexes:
+            where = index.dialect_options["postgresql"]["where"]
+            model = None if where is None else str(where)
+            assert standing[index.name] == model, index.name
+            if model is not None:
+                partial.add(index.name)
+    # Written out, so the comparison cannot pass vacuously by having no partial
+    # index left to compare.
+    assert partial == {"ix_llm_attempt_pending_enrichment"}
+
+
 def test_the_naming_convention_reached_the_migration():
     """
     Spot-checked against literals, because this is the property that had to be
@@ -335,3 +455,240 @@ def test_every_created_table_is_dropped_by_the_downgrade():
         if call.func.attr == "drop_table"
     }
     assert dropped == set(_created_tables())
+
+# --------------------------------------------------------------------------
+# The map's column set (#427, #428), pinned against literals
+# --------------------------------------------------------------------------
+
+# Every column the second revision adds, written out whole: name, type with its
+# arguments, server default and nullability, as `ast.unparse` spells the
+# `sa.Column(...)` call. Written out from #24's table, #34, #385, #387 and #15
+# rather than read off the models, so that a column dropped from the revision
+# *and* the models together still goes red here.
+#
+# **The whole call, not the type's name.** The first version compared
+# `func.attr` alone, so `sa.DateTime(timezone=True)` → `sa.DateTime()` stayed
+# green, and `timestamptz` → `timestamp` is a different Postgres type (#428,
+# review round 1, G2). Pinning only type and nullability would still leave a
+# server default added to a column that must have none unread, and the
+# no-default `NOT NULL` columns rely on having none: a writer that forgets one
+# has to be refused.
+MAP_COLUMNS = {
+    ("llm_attempt", "run_id"):
+        "sa.Column('run_id', sa.Uuid(), nullable=False)",
+    ("llm_attempt", "generation_id_header"):
+        "sa.Column('generation_id_header', sa.String(), nullable=True)",
+    ("llm_attempt", "served_provider_source"):
+        "sa.Column('served_provider_source', sa.String(), nullable=True)",
+    ("llm_attempt", "served_provider_alt"):
+        "sa.Column('served_provider_alt', sa.String(), nullable=True)",
+    ("llm_attempt", "requested_slug"):
+        "sa.Column('requested_slug', sa.String(), nullable=True)",
+    ("llm_attempt", "system_fingerprint"):
+        "sa.Column('system_fingerprint', sa.String(), nullable=True)",
+    ("llm_attempt", "endpoints"):
+        "sa.Column('endpoints', postgresql.JSONB(astext_type=sa.Text()), nullable=True)",
+    ("llm_attempt", "openrouter_attempt"):
+        "sa.Column('openrouter_attempt', sa.SmallInteger(), nullable=True)",
+    ("llm_attempt", "metadata_header"):
+        "sa.Column('metadata_header', sa.String(), nullable=False)",
+    ("llm_attempt", "error_type"):
+        "sa.Column('error_type', sa.String(), nullable=True)",
+    ("llm_attempt", "generation_record"):
+        "sa.Column('generation_record', postgresql.JSONB(astext_type=sa.Text()), nullable=True)",
+    ("llm_attempt", "enrichment_outcome"):
+        "sa.Column('enrichment_outcome', sa.String(), nullable=True)",
+    ("llm_attempt", "enrich_attempts"):
+        "sa.Column('enrich_attempts', sa.Integer(), server_default=sa.text('0'), nullable=False)",
+    ("llm_attempt", "last_enrich_attempt_at"):
+        "sa.Column('last_enrich_attempt_at', sa.DateTime(timezone=True), nullable=True)",
+    ("llm_call", "seam_matched"):
+        "sa.Column('seam_matched', sa.Integer(), nullable=False)",
+    ("llm_call", "outer_deadline_seconds"):
+        "sa.Column('outer_deadline_seconds', sa.Float(), nullable=True)",
+    ("llm_call", "outer_deadline_declared"):
+        "sa.Column('outer_deadline_declared', sa.Boolean(), nullable=False)",
+    ("llm_call", "request_timeouts"):
+        "sa.Column('request_timeouts', postgresql.JSONB(astext_type=sa.Text()), nullable=False)",
+    ("llm_run", "seam_matched"):
+        "sa.Column('seam_matched', sa.Integer(), nullable=True)",
+    ("llm_run", "seam_unmatched"):
+        "sa.Column('seam_unmatched', sa.Integer(), nullable=True)",
+}
+
+
+def test_the_map_revision_adds_exactly_the_map_columns():
+    assert set(_added_columns(MAP_REVISION)) == set(MAP_COLUMNS)
+
+
+@pytest.mark.parametrize("key", sorted(MAP_COLUMNS), ids=lambda k: ".".join(k))
+def test_each_map_column_is_the_column_its_ticket_fixed(key):
+    assert ast.unparse(_added_columns(MAP_REVISION)[key]) == MAP_COLUMNS[key]
+
+
+def test_enrich_attempts_defaults_to_zero_in_the_database():
+    """
+    `NOT NULL` with a server default, so the socket's insert need not name it
+    and a row nobody has looked at reads 0 rather than being refused.
+    """
+    column = _added_columns(MAP_REVISION)[("llm_attempt", "enrich_attempts")]
+    default = _keyword(column, "server_default")
+
+    assert default is not None
+    assert ast.unparse(default) == "sa.text('0')"
+
+
+def _altered(revision: str, function: str) -> dict[tuple[str, str], ast.Call]:
+    return {
+        (_name_argument(call.args[0]), call.args[1].value): call
+        for call in _op_calls(_module(_revision_file(revision)), function)
+        if call.func.attr == "alter_column"
+    }
+
+
+def test_routing_chain_becomes_jsonb_with_an_explicit_cast():
+    """
+    `String` → JSONB (#18), and the only column the revision alters.
+
+    **The `USING` clause is the hand edit in this revision, and the reason it is
+    pinned.** Autogenerate writes the type change without one, and Postgres has
+    no implicit cast from `varchar` to `jsonb`, so the bare form is refused at
+    `upgrade` — on an empty table too.
+    """
+    altered = _altered(MAP_REVISION, "upgrade")
+    assert set(altered) == {("llm_attempt", "routing_chain")}
+
+    call = altered[("llm_attempt", "routing_chain")]
+    assert ast.unparse(_keyword(call, "type_")) == "postgresql.JSONB(astext_type=sa.Text())"
+    assert ast.unparse(_keyword(call, "existing_type")) == "sa.VARCHAR()"
+    assert ast.literal_eval(_keyword(call, "postgresql_using")) == "routing_chain::jsonb"
+
+
+def test_the_downgrade_takes_routing_chain_back_to_text():
+    call = _altered(MAP_REVISION, "downgrade")[("llm_attempt", "routing_chain")]
+
+    assert ast.unparse(_keyword(call, "type_")) == "sa.VARCHAR()"
+    assert ast.literal_eval(_keyword(call, "postgresql_using")) == "routing_chain::text"
+
+
+def test_the_map_revision_downgrade_drops_every_column_it_adds():
+    dropped = {
+        (_name_argument(call.args[0]), call.args[1].value)
+        for call in _op_calls(_module(_revision_file(MAP_REVISION)), "downgrade")
+        if call.func.attr == "drop_column"
+    }
+    assert dropped == set(MAP_COLUMNS)
+
+
+def test_the_pending_enrichment_predicate_is_unchanged_by_the_map_revision():
+    """
+    The 60 s floor is query-only (#24): `now() - interval` is not immutable, so
+    Postgres refuses it in an index predicate. So the map revision must not
+    touch this index at all. What the predicate became afterwards is the
+    header revision's (#467), below.
+    """
+    touched = {
+        _name_argument(call.args[0])
+        for function in ("upgrade", "downgrade")
+        for call in _op_calls(_module(_revision_file(MAP_REVISION)), function)
+        if call.func.attr in ("create_index", "drop_index")
+    }
+    assert "ix_llm_attempt_pending_enrichment" not in touched
+
+
+# --------------------------------------------------------------------------
+# The header id's revision (#467), pinned against literals
+# --------------------------------------------------------------------------
+
+HEADER_REVISION = "9e4a467c0d21"
+
+# Both predicates written out, from #467's brief and from the first revision,
+# never read off the model: the model's is compared with the chain's by
+# `test_every_model_index_has_the_predicate_its_migration_created`, and these
+# literals are what keep the two from agreeing on a wrong one.
+BODY_ID_PREDICATE = "enriched_at IS NULL AND generation_id IS NOT NULL"
+HEADER_PREDICATE = (
+    "enriched_at IS NULL AND (generation_id IS NOT NULL "
+    "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
+    "AND http_status IS NULL))"
+)
+
+
+def _index_ops(revision: str, function: str) -> list[tuple[str, str, str | None]]:
+    """``(op, index name, predicate)`` for each index op, in order."""
+    ops = []
+    for call in _op_calls(_module(_revision_file(revision)), function):
+        if call.func.attr not in ("create_index", "drop_index"):
+            continue
+        where = _keyword(call, "postgresql_where")
+        ops.append((
+            call.func.attr,
+            _name_argument(call.args[0]),
+            where.args[0].value if where is not None else None,
+        ))
+    return ops
+
+
+def test_the_header_revision_follows_the_map_revision():
+    module = _module(_revision_file(HEADER_REVISION))
+    assert _assignment(module, "down_revision") == MAP_REVISION
+
+
+def test_the_header_revision_recreates_the_index_with_the_header_arm():
+    """
+    #467: a header-only row with no response joins the working set, so the
+    index's predicate takes the same disjunction, or the query's `WHERE` would
+    no longer imply it and the planner could not use it. A partial index's
+    predicate cannot be altered in place, so it is dropped and created, and
+    the revision does nothing else.
+    """
+    assert _index_ops(HEADER_REVISION, "upgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "upgrade")) == 2
+
+
+def test_the_header_revision_downgrade_restores_the_body_id_predicate():
+    assert _index_ops(HEADER_REVISION, "downgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "downgrade")) == 2
+
+
+def test_the_predicate_standing_after_the_chain_carries_the_header_arm():
+    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == HEADER_PREDICATE
+
+
+def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
+    """
+    What the chain up to the map revision builds, which is what the live
+    instance holds and what the header revision's downgrade must restore.
+    Before #467 the fold of the whole chain was pinned to this literal; once
+    the header revision joined the chain, that fold became the header
+    predicate, and nothing held what ``f5c1763874f3`` created: an upgrade to
+    ``6c0e1d2a9b47`` could build a different index with every test green
+    (review round 2 of #514, G1, measured). The header revision's
+    ``drop_index`` literal does not stand in for this: ``DROP INDEX`` never
+    reads it.
+    """
+    chain = _chain()
+    upto_map = chain[: chain.index(_revision_file(MAP_REVISION)) + 1]
+    standing = _fold([_op_calls(_module(path), "upgrade") for path in upto_map])[1]
+    assert standing["ix_llm_attempt_pending_enrichment"] == BODY_ID_PREDICATE
+
+
+def test_the_attempt_run_id_index_is_named_by_the_convention():
+    assert "ix_llm_attempt_run_id" in _created_indexes()
+
+
+def test_the_fold_refuses_an_operation_it_does_not_understand():
+    """
+    The fold's guard, checked. A revision carrying an op the fold skipped would
+    pass every comparison above while describing a schema they never read.
+    """
+    unknown = ast.parse("op.execute('SELECT 1')").body[0].value
+
+    with pytest.raises(AssertionError, match="op.execute is not folded"):
+        _fold([[unknown]])

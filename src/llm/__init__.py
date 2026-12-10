@@ -20,11 +20,14 @@ Layout
 =================  =========================================================
 module             holds
 =================  =========================================================
+``attribution``    the app attribution every OpenRouter request carries
+                   (``APP_URL``, ``APP_TITLE``); two constants
 ``channels``       how a model is asked to return a schema; three constants
-``structured``     ``build_structured_llm``, ``StructuredPayload`` — the only
-                   ``ai_common`` touchpoint, and the only expensive import
-``call``           ``llm_call`` — invoke, time, log, unwrap; ``CallRecord``,
-                   ``LlmResponse``, ``sum_costs``
+``structured``     ``build_structured_llm``, ``StructuredPayload`` — the
+                   tier's only ``ai_common`` touchpoint, and its only
+                   expensive import
+``call``           ``llm_call`` / ``llm_call_sync`` — invoke, time, log,
+                   unwrap; ``CallRecord``, ``LlmResponse``, ``sum_costs``
 =================  =========================================================
 
 **This file exports nothing**, for the reason

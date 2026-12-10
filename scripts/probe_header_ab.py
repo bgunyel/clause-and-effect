@@ -62,9 +62,11 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 import httpx
 from pydantic import BaseModel, Field
 
+from src.db.capture.context import with_deadline
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
 from src.logging_setup import setup_logging
+from src.call_log_run import call_log_run
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +216,10 @@ async def one_call(
 
     try:
         llm = build_structured_llm(entry, _HeaderCheck)
-        await asyncio.wait_for(llm.ainvoke(_PROMPT), timeout=CALL_TIMEOUT_SECONDS)
+        # Through with_deadline although no call row is written under it: the
+        # rule in tests/test_case_attribution.py is that no outer deadline in
+        # scope is imposed any other way, with no reachability to derive (#435).
+        await with_deadline(CALL_TIMEOUT_SECONDS, llm.ainvoke(_PROMPT))
     except asyncio.TimeoutError:
         status, detail = "TIMEOUT", f"no response within {CALL_TIMEOUT_SECONDS}s"
     except Exception as exc:  # noqa: BLE001 — a provider error is a result here
@@ -568,7 +573,12 @@ def build_report(pairs: List[Tuple[Call, Call]], requested: int, smoke: bool) ->
     return "\n".join(lines)
 
 
-async def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before ``asyncio.run`` and so before the
+    seam is entered (#462), so ``--help`` and an unknown flag leave through
+    argparse's ``SystemExit`` without warming up the call log.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=REGISTERED_PAIRS)
     parser.add_argument(
@@ -577,8 +587,10 @@ async def main() -> None:
         help="label the run as the discarded wiring run of pre-registration §A.2",
     )
     parser.add_argument("--out", type=str, default=None, help="write the report here")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+async def main(args: argparse.Namespace) -> None:
     setup_logging()
     entry = panelist(get_llm_config()["sufficiency_judge"], SUBJECT_MODEL)
 
@@ -604,5 +616,22 @@ async def main() -> None:
         logger.info("report written to %s", args.out)
 
 
+async def _run(args: argparse.Namespace) -> None:
+    """
+    ``main(args)`` inside the call-log seam, which must open inside the loop, with
+    the seam's socket patch left off. This probe's own wrapper of ``send``
+    measures whether ``X-OpenRouter-Metadata`` is on the wire and how long the
+    send took, and the patch would sit inside that wrapper: it writes the same
+    header on the baseline arm and awaits a database write inside the timer
+    (``src/call_log_run.py`` has the measurement).
+    """
+    async with call_log_run(capture_attempts=False):
+        await main(args)
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Parsed before the loop and the seam, so `--help` or a refused argument
+    # leaves through argparse's `SystemExit` before the call log warms up and
+    # without the seam's report lines (#462).
+    arguments = parse_args()
+    asyncio.run(_run(arguments))

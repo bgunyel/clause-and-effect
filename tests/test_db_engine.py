@@ -179,6 +179,28 @@ def test_safe_target_survives_an_absent_url(db_url):
     assert safe_target() == "<no DB_URL>"
 
 
+def _unreadable_settings():
+    raise RuntimeError("settings defect")
+
+
+def test_safe_target_survives_settings_that_cannot_be_read(monkeypatch):
+    """
+    #449, review round 1 (G1): the gate raises only when settings cannot be
+    read, and the count of that failure asked this for its target, which read
+    the same settings and raised, so the count was lost.
+    """
+    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    assert safe_target() == "<DB_URL unreadable>"
+
+
+def test_redact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
+    """Nothing to strip it against, so nothing of it is let through."""
+    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    assert engine_module.redact(f"auth failed for {FAKE_URL}") == (
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>"
+    )
+
+
 def testredact_removes_the_password_from_a_driver_error(db_url):
     db_url()
     message = f'connection to server failed: password "{FAKE_PASSWORD}" rejected'
@@ -204,6 +226,682 @@ def testredact_accepts_an_exception_rather_than_a_string(db_url):
 def testredact_leaves_an_unrelated_message_alone(db_url):
     db_url()
     assert engine_module.redact("connection timed out") == "connection timed out"
+
+
+# --------------------------------------------------------------------------
+# Bound values — #464
+#
+# The fixtures are driver output, captured and pasted, never written from
+# memory, but for two marked SYNTHETIC that say why. Captured 2026-12-04
+# against a throwaway PostgreSQL 17.4 (Ubuntu 17.4-1.pgdg22.04+2) on
+# localhost, through SQLAlchemy 2.1.4 with psycopg 3.3.6 and asyncpg 0.32.0,
+# `hide_parameters=False` so the `[parameters: …]` line is in the text unless
+# a fixture says otherwise beside it, or was taken from a driver with no
+# engine; the probe asserted `data_directory` was its own before it wrote.
+# The statements that produced them are named beside each.
+# --------------------------------------------------------------------------
+
+# `SELECT raise464(:x)` with `x='MARKER-x'`, after
+# `SET log_parameter_max_length_on_error = -1`, where `raise464(x text)` is a
+# PL/pgSQL function running `RAISE EXCEPTION 'raised for a reason' USING
+# DETAIL = 'detail quotes ' || x, HINT = 'hint quotes ' || x`. The second
+# CONTEXT line is Postgres quoting the bound value whole: a server whose
+# `log_parameter_max_length_on_error` is -1 does that for any refused
+# statement (at its default of 0 the line is there with the value elided, as
+# in PSYCOPG_JSONB), which is why a field's continuation lines go with it.
+PSYCOPG_RAISE = (
+    "(psycopg.errors.RaiseException) raised for a reason\n"
+    "DETAIL:  detail quotes MARKER-x\n"
+    "HINT:  hint quotes MARKER-x\n"
+    "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
+    "unnamed portal with parameters: $1 = 'MARKER-x'\n"
+    "[SQL: SELECT raise464(%(x)s)]\n"
+    "[parameters: {'x': 'MARKER-x'}]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/f405)"
+)
+
+# `UPDATE t464 SET j = CAST(:j AS JSONB)`, `j` a JSON text holding `\u0000`
+# and `"workspace_id": "MARKER-ws"` — the enrichment sweep's refusal, the one
+# this issue was filed on. Server defaults, so the portal line is `'...'`.
+PSYCOPG_JSONB = (
+    "(psycopg.errors.UntranslatableCharacter) unsupported Unicode escape sequence\n"
+    "DETAIL:  \\u0000 cannot be converted to text.\n"
+    'CONTEXT:  JSON data, line 1: {"note": "nul\\u0000...\n'
+    "unnamed portal parameter $1 = '...'\n"
+    "[SQL: UPDATE t464 SET j = CAST(%(j)s AS JSONB)]\n"
+    "[parameters: {'j': '{\"note\": \"nul\\\\u0000\", \"workspace_id\": \"MARKER-ws\"}'}]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/9h9h)"
+)
+
+# `SELECT exec464(:x)` with `x='MARKER +'`, where `exec464(x text)` runs
+# `EXECUTE 'SELECT ' || x`. `LINE 1:` and `QUERY:` quote the *internal*
+# query, which a value built — not the statement the `[SQL: …]` line keeps.
+PSYCOPG_EXECUTE = (
+    "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+    "LINE 1: SELECT MARKER +\n"
+    "                       ^\n"
+    "QUERY:  SELECT MARKER +\n"
+    "CONTEXT:  PL/pgSQL function exec464(text) line 3 at EXECUTE\n"
+    "[SQL: SELECT exec464(%(x)s)]\n"
+    "[parameters: {'x': 'MARKER +'}]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/f405)"
+)
+
+# The same `jsonb` statement with `hide_parameters=True`, as the engines now
+# build: the server's fields are still there, which is why the engine
+# setting alone does not close #464.
+PSYCOPG_JSONB_HIDDEN = (
+    "(psycopg.errors.UntranslatableCharacter) unsupported Unicode escape sequence\n"
+    "DETAIL:  \\u0000 cannot be converted to text.\n"
+    'CONTEXT:  JSON data, line 1: {"note": "nul\\u0000...\n'
+    "unnamed portal parameter $1 = '...'\n"
+    "[SQL: UPDATE t464 SET j = CAST(%(j)s AS JSONB)]\n"
+    "[SQL parameters hidden due to hide_parameters=True]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/9h9h)"
+)
+
+
+def testredact_withholds_every_server_field_of_a_psycopg_error(db_url):
+    """
+    DETAIL, HINT, CONTEXT with its continuation line, and the parameters, go;
+    the main line, the statement and the background link stay byte for byte.
+    """
+    db_url()
+    assert engine_module.redact(PSYCOPG_RAISE) == (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT raise464(%(x)s)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_withholds_the_json_the_sweep_was_refused_on(db_url):
+    db_url()
+    redacted = engine_module.redact(PSYCOPG_JSONB)
+    assert "MARKER-ws" not in redacted
+    assert "nul" not in redacted
+    assert redacted == (
+        "(psycopg.errors.UntranslatableCharacter) unsupported Unicode escape sequence\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: UPDATE t464 SET j = CAST(%(j)s AS JSONB)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/9h9h)"
+    )
+
+
+def testredact_withholds_an_internal_query_and_its_line_pointer(db_url):
+    db_url()
+    assert engine_module.redact(PSYCOPG_EXECUTE) == (
+        "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT exec464(%(x)s)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_withholds_the_fields_hide_parameters_leaves_behind(db_url):
+    db_url()
+    assert engine_module.redact(PSYCOPG_JSONB_HIDDEN) == (
+        "(psycopg.errors.UntranslatableCharacter) unsupported Unicode escape sequence\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: UPDATE t464 SET j = CAST(%(j)s AS JSONB)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/9h9h)"
+    )
+
+
+@pytest.mark.parametrize(
+    "captured,statement",
+    [
+        # `SELECT ctx464(:x)`, a function raising with no DETAIL or HINT, so
+        # CONTEXT is the first field; its second line quotes the value whole.
+        (
+            "(psycopg.errors.RaiseException) raised for a reason\n"
+            "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+            "unnamed portal with parameters: $1 = 'MARKER-x'\n"
+            "[SQL: SELECT ctx464(%(x)s)]\n"
+            "[SQL parameters hidden due to hide_parameters=True]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/f405)",
+            "[SQL: SELECT ctx464(%(x)s)]\n",
+        ),
+        # `SELECT hint464(:x)`, raising with a HINT and no DETAIL.
+        (
+            "(psycopg.errors.RaiseException) raised for a reason\n"
+            "HINT:  hint quotes MARKER-x\n"
+            "CONTEXT:  PL/pgSQL function hint464(text) line 3 at RAISE\n"
+            "unnamed portal with parameters: $1 = 'MARKER-x'\n"
+            "[SQL: SELECT hint464(%(x)s)]\n"
+            "[SQL parameters hidden due to hide_parameters=True]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/f405)",
+            "[SQL: SELECT hint464(%(x)s)]\n",
+        ),
+    ],
+    ids=["context-first", "hint-first"],
+)
+def testredact_withholds_a_field_that_is_the_first_one(db_url, captured, statement):
+    """
+    The strip cuts from the *first* field's label, so each label needs a
+    capture in which it is first, or removing it from the pattern changes
+    nothing a test can see: with DETAIL in front, DETAIL's cut takes the rest.
+    Both captures with `hide_parameters=True` and the portal setting of
+    PSYCOPG_RAISE.
+    """
+    db_url()
+    assert engine_module.redact(captured) == (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "[server message fields withheld (#464)]\n"
+        + statement
+        + "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_is_not_stopped_early_by_a_value_that_spells_the_statement_line(db_url):
+    """
+    `SELECT ctx464(:x)` with `x = 'x\\n[SQL: MARKER-x'`, captured with the
+    portal setting of PSYCOPG_RAISE and `hide_parameters=True`. Postgres
+    quotes the value raw, newline and all, so the server's text holds a line
+    that reads like SQLAlchemy's statement line. The cut runs to the *last*
+    one, which SQLAlchemy appended after everything the server said.
+    """
+    db_url()
+    assert engine_module.redact(
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'x\n"
+        "[SQL: MARKER-x'\n"
+        "[SQL: SELECT ctx464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    ) == (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT ctx464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_withholds_bound_values_with_no_url_configured(db_url):
+    """
+    The DSN strip needs a URL; this one does not. A message that cannot quote
+    the DSN can still quote a bound value.
+    """
+    db_url("")
+    assert engine_module.redact(PSYCOPG_JSONB_HIDDEN) == (
+        "(psycopg.errors.UntranslatableCharacter) unsupported Unicode escape sequence\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: UPDATE t464 SET j = CAST(%(j)s AS JSONB)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/9h9h)"
+    )
+
+
+# The `raise464` statement of PSYCOPG_RAISE, portal setting included, through
+# asyncpg. **SQLAlchemy's wrapping of it carries no DETAIL, HINT or CONTEXT
+# at all**: asyncpg's own `str()` has DETAIL and HINT, but SQLAlchemy 2.1.4's
+# adapter builds its message from `exc.args[0]`, the main line alone. The
+# unwrapped text is pinned separately below. So through the engine it is the
+# parameters that leak, and
+# `hide_parameters` that closes it; the field strip has nothing to do here,
+# which the expected output below pins rather than assumes.
+ASYNCPG_RAISE = (
+    "(sqlalchemy.dialects.postgresql.asyncpg.Error) raised for a reason\n"
+    "[SQL: SELECT raise464($1)]\n"
+    "[parameters: ('MARKER-x',)]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/dbapi)"
+)
+
+# PSYCOPG_JSONB's statement through asyncpg: the same refusal, no CONTEXT.
+ASYNCPG_JSONB = (
+    "(sqlalchemy.dialects.postgresql.asyncpg.Error) unsupported Unicode escape sequence\n"
+    "[SQL: UPDATE t464 SET j = CAST($1 AS JSONB)]\n"
+    "[parameters: ('{\"note\": \"nul\\\\u0000\", \"workspace_id\": \"MARKER-ws\"}',)]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/dbapi)"
+)
+
+
+def testredact_withholds_the_parameters_of_an_asyncpg_error(db_url):
+    db_url()
+    assert engine_module.redact(ASYNCPG_RAISE) == (
+        "(sqlalchemy.dialects.postgresql.asyncpg.Error) raised for a reason\n"
+        "[SQL: SELECT raise464($1)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)"
+    )
+
+
+def testredact_withholds_the_json_the_sweep_was_refused_on_through_asyncpg(db_url):
+    db_url()
+    redacted = engine_module.redact(ASYNCPG_JSONB)
+    assert "MARKER-ws" not in redacted
+    assert redacted == (
+        "(sqlalchemy.dialects.postgresql.asyncpg.Error) unsupported Unicode escape sequence\n"
+        "[SQL: UPDATE t464 SET j = CAST($1 AS JSONB)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)"
+    )
+
+
+@pytest.mark.parametrize(
+    "captured",
+    [
+        # psycopg: `INSERT INTO t464 (i) VALUES (CAST(CAST(:v AS text) AS
+        # integer))`, `v='MARKER-abc'`, `hide_parameters=True`.
+        "(psycopg.errors.InvalidTextRepresentation) invalid input syntax for "
+        'type integer: "MARKER-abc"\n'
+        "[SQL: INSERT INTO t464 (i) VALUES (CAST(CAST(%(v)s AS text) AS integer))]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/9h9h)",
+        # asyncpg, the same statement: the server's main line again.
+        "(sqlalchemy.dialects.postgresql.asyncpg.Error) invalid input syntax "
+        'for type integer: "MARKER-abc"\n'
+        "[SQL: INSERT INTO t464 (i) VALUES (CAST(CAST($1 AS text) AS integer))]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)",
+        # asyncpg, `CAST(:v AS integer)`: asyncpg refuses to encode the str
+        # client-side and quotes it in a main line of its own making.
+        "(sqlalchemy.dialects.postgresql.asyncpg.Error) invalid input for "
+        "query argument $1: 'MARKER-abc' ('str' object cannot be interpreted "
+        "as an integer)\n"
+        "[SQL: INSERT INTO t464 (i) VALUES (CAST($1 AS integer))]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)",
+    ],
+    ids=["psycopg-server", "asyncpg-server", "asyncpg-client-encode"],
+)
+def test_accepted_residual_a_value_quoted_in_the_main_error_line_survives(
+    db_url, captured
+):
+    """
+    **The accepted trade, pinned so it stays a decision and not a gap** (#464).
+    The main line is the error; stripping it removes what a failure report
+    exists to say. A value the server or the driver quotes *there* survives
+    redaction, and this test goes red if a change starts removing it —
+    which would be a different decision, to be taken on purpose.
+    """
+    db_url()
+    assert engine_module.redact(captured) == captured
+    assert "MARKER-abc" in engine_module.redact(captured)
+
+
+# Errors SQLAlchemy did not wrap: each driver's own `str(exc)`, as a caller
+# that catches below SQLAlchemy would log it. Captured with the driver alone,
+# no engine, on the same server with `log_parameter_max_length_on_error = -1`.
+@pytest.mark.parametrize(
+    "captured",
+    [
+        # psycopg, `SELECT raise464(%s)` with `'MARKER-x'`.
+        "raised for a reason\n"
+        "DETAIL:  detail quotes MARKER-x\n"
+        "HINT:  hint quotes MARKER-x\n"
+        "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'MARKER-x'",
+        # asyncpg, `SELECT raise464($1)` with `'MARKER-x'`. Its own `str()`
+        # carries DETAIL and HINT, though not CONTEXT (that is `exc.context`);
+        # SQLAlchemy's wrapper drops both because it takes `exc.args[0]`.
+        "raised for a reason\n"
+        "DETAIL:  detail quotes MARKER-x\n"
+        "HINT:  hint quotes MARKER-x",
+        # psycopg, `SELECT ctx464(%s)` with `'x\n[SQL: MARKER-x'`: the value
+        # spells a statement line, and no SQLAlchemy line follows it, so it
+        # is not taken for one.
+        "raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'x\n"
+        "[SQL: MARKER-x'",
+        # psycopg, `SELECT ctx464(%s)` with `'x\n[parameters: y\n[SQL:
+        # MARKER-p1'` (#464's review round 1): a parameters line that comes
+        # *before* the statement line is not SQLAlchemy's, whose parameters
+        # follow its statement, so it does not vouch for one.
+        "raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'x\n"
+        "[parameters: y\n"
+        "[SQL: MARKER-p1'",
+    ],
+    ids=[
+        "psycopg", "asyncpg", "psycopg-value-spells-a-statement",
+        "psycopg-value-spells-parameters-then-a-statement",
+    ],
+)
+def testredact_withholds_the_fields_of_a_driver_error_sqlalchemy_did_not_wrap(
+    db_url, captured
+):
+    """With no trailer of SQLAlchemy's to stop at, everything after the main line goes."""
+    db_url()
+    assert engine_module.redact(captured) == (
+        "raised for a reason\n"
+        "[server message fields withheld (#464)]"
+    )
+
+
+def testredact_keeps_the_trailer_of_a_statement_that_binds_nothing(db_url):
+    """
+    A statement with no parameters gets no parameters line, so the background
+    link alone marks the trailer as SQLAlchemy's. Captured from
+    `SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')`, `hide_parameters=True`.
+    """
+    db_url()
+    assert engine_module.redact(
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+        "[SQL: SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    ) == (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT ctx464('x' || chr(10) || '[SQL: MARKER-x')]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_withholds_the_parameters_of_an_error_with_no_background_link(db_url):
+    """
+    A ``StatementError`` has no error code, so SQLAlchemy writes no background
+    link and the parameters line ends the text. Captured from `SELECT
+    :v` through a `TypeDecorator` whose `process_bind_param` raises
+    `ValueError("refused")`, `v='MARKER-v'`, `hide_parameters=False` — the
+    second line of defence, for a parameters line the engine setting missed.
+    """
+    db_url()
+    assert engine_module.redact(
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[parameters: [{'v': 'MARKER-v'}]]"
+    ) == (
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[parameters withheld (#464)]"
+    )
+
+
+def testredact_keeps_a_statement_error_whose_parameters_are_hidden(db_url):
+    """The same statement with `hide_parameters=True`, as the engines build."""
+    db_url()
+    captured = (
+        "(builtins.ValueError) refused\n"
+        "[SQL: SELECT %(v)s::VARCHAR AS anon_1]\n"
+        "[SQL parameters hidden due to hide_parameters=True]"
+    )
+    assert engine_module.redact(captured) == captured
+
+
+# Captured in #464's review round 1, on the same day, server and versions as
+# the fixtures above, on a fresh throwaway cluster whose `data_directory` the
+# probe asserted before it wrote.
+
+def testredact_withholds_a_line_pointer_past_the_first_line(db_url):
+    """
+    libpq's pointer names the line the error is on, so `LINE n:` is a number
+    and not a literal `1`: with every capture on line 1, narrowing the label
+    to `LINE 1` stays green while a value on line 2 leaks. Captured from
+    `SELECT built464(:x)`, `x='MARKER +'`, `hide_parameters=True`, where
+    `built464(x text)` runs `EXECUTE 'SELECT 1,' || chr(10) || x`: the
+    internal query is refused on its second line, which is the value.
+    """
+    db_url()
+    redacted = engine_module.redact(
+        "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+        "LINE 2: MARKER +\n"
+        "                ^\n"
+        "QUERY:  SELECT 1,\n"
+        "MARKER +\n"
+        "CONTEXT:  PL/pgSQL function built464(text) line 2 at EXECUTE\n"
+        "[SQL: SELECT built464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+    assert "MARKER" not in redacted
+    assert redacted == (
+        "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT built464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def testredact_withholds_a_query_field_that_is_the_first_one(db_url):
+    """
+    **SYNTHETIC — not captured.** No statement tried made libpq write
+    `QUERY:` as the first field: in every capture a `LINE n:` pointer into the
+    same internal query stood in front of it, and that cut took `QUERY:` too.
+    So nothing captured tells the label from its removal. This is
+    PSYCOPG_EXECUTE with its pointer and caret lines deleted — the shape a
+    `QUERY:` with no position to point at would take — and it exists so that
+    dropping `QUERY` from the pattern goes red (#464's review round 1, A1).
+    """
+    db_url()
+    redacted = engine_module.redact(
+        "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+        "QUERY:  SELECT MARKER +\n"
+        "CONTEXT:  PL/pgSQL function exec464(text) line 3 at EXECUTE\n"
+        "[SQL: SELECT exec464(%(x)s)]\n"
+        "[parameters: {'x': 'MARKER +'}]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+    assert "MARKER" not in redacted
+    assert redacted == (
+        "(psycopg.errors.SyntaxError) syntax error at end of input\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT exec464(%(x)s)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+@pytest.mark.parametrize(
+    "captured,expected",
+    [
+        # psycopg: `INSERT INTO child464 VALUES (:c)`, `c='MARKER-commit'`,
+        # into a `DEFERRABLE INITIALLY DEFERRED` foreign key, then COMMIT,
+        # `hide_parameters=True`. The refusal comes at COMMIT, which has no
+        # statement, so SQLAlchemy writes no `[SQL:` line and the background
+        # link alone is its trailer.
+        (
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            'DETAIL:  Key (c)=(MARKER-commit) is not present in table "parent464".\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            "[server message fields withheld (#464)]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+        ),
+        # asyncpg, the same: the main line alone, kept byte for byte.
+        (
+            "(sqlalchemy.dialects.postgresql.asyncpg.ForeignKeyViolationError) insert "
+            'or update on table "child464" violates foreign key constraint '
+            '"child464_c_fkey"\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+            "(sqlalchemy.dialects.postgresql.asyncpg.ForeignKeyViolationError) insert "
+            'or update on table "child464" violates foreign key constraint '
+            '"child464_c_fkey"\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+        ),
+    ],
+    ids=["psycopg", "asyncpg"],
+)
+def testredact_keeps_the_link_of_an_error_with_no_statement(db_url, captured, expected):
+    """
+    An error at connect, COMMIT or rollback has no statement: the server's
+    fields run up to the background link, and the link stays.
+    """
+    db_url()
+    assert engine_module.redact(captured) == expected
+
+
+def testredact_does_not_take_a_link_a_value_spells_for_sqlalchemys(db_url):
+    """
+    psycopg's own `str()` of `SELECT raise464(%s)` with
+    `'x\\n(Background on this error at: MARKER-c1)'` and the portal setting of
+    PSYCOPG_RAISE, no engine. The value spells SQLAlchemy's link three times,
+    and none ends the text, so none is taken for it: a link counts only as
+    the last line.
+    """
+    db_url()
+    assert engine_module.redact(
+        "raised for a reason\n"
+        "DETAIL:  detail quotes x\n"
+        "(Background on this error at: MARKER-c1)\n"
+        "HINT:  hint quotes x\n"
+        "(Background on this error at: MARKER-c1)\n"
+        "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'x\n"
+        "(Background on this error at: MARKER-c1)'"
+    ) == "raised for a reason\n[server message fields withheld (#464)]"
+
+
+@pytest.mark.parametrize(
+    "captured,expected",
+    [
+        # (i) psycopg through the engine: `INSERT INTO child464 VALUES (:c)`,
+        # `c='x\n[SQL: MARKER-f1'`, into the deferred foreign key, then
+        # COMMIT, `hide_parameters=True`. With no statement there is no real
+        # `[SQL:` line, so the one DETAIL spells is the last, and a background
+        # link closes the text.
+        (
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            "DETAIL:  Key (c)=(x\n"
+            '[SQL: MARKER-f1) is not present in table "parent464".\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            "[server message fields withheld (#464)]\n"
+            '[SQL: MARKER-f1) is not present in table "parent464".\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+        ),
+        # (ii) asyncpg's own `str()` of `SELECT hint464($1)` with
+        # `'x\n(Background on this error at: MARKER-f2)'`, no engine: asyncpg
+        # writes HINT last and no CONTEXT, so the value ends the text.
+        (
+            "raised for a reason\n"
+            "HINT:  hint quotes x\n"
+            "(Background on this error at: MARKER-f2)",
+            "raised for a reason\n"
+            "[server message fields withheld (#464)]\n"
+            "(Background on this error at: MARKER-f2)",
+        ),
+        # (iii) psycopg's own `str()` of `SELECT ctx464(%s)` with
+        # `'x\n[SQL: MARKER-f3]\n[parameters: y'` and the portal setting of
+        # PSYCOPG_RAISE, no engine: a statement line with a parameters line
+        # after it.
+        (
+            "raised for a reason\n"
+            "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+            "unnamed portal with parameters: $1 = 'x\n"
+            "[SQL: MARKER-f3]\n"
+            "[parameters: y'",
+            "raised for a reason\n"
+            "[server message fields withheld (#464)]\n"
+            "[SQL: MARKER-f3]\n"
+            "[parameters withheld (#464)]",
+        ),
+    ],
+    ids=["no-statement-spells-a-statement", "unwrapped-spells-a-link", "unwrapped-spells-a-trailer"],
+)
+def test_accepted_forgery_a_value_that_spells_sqlalchemys_trailer_survives(
+    db_url, captured, expected
+):
+    """
+    **Accepted, and pinned so it stays a decision** (#464's review round 1,
+    class B; the fix is #508). The trailer is found by reading text, and a
+    value Postgres quotes raw can spell its lines; these are the three
+    spellings the reading takes for SQLAlchemy's, each captured. What the
+    forged line carries survives. This goes red when #508 closes one, which
+    is the point: the change is then taken on purpose.
+    """
+    db_url()
+    assert engine_module.redact(captured) == expected
+    assert "MARKER-f" in engine_module.redact(captured)
+
+
+@pytest.mark.parametrize(
+    "captured,expected",
+    [
+        # psycopg's own `str()` of `SELECT ctx464(%s)` with
+        # `'x\n[SQL: a\n(Background on this error at: b\n[parameters: MARKER-p2'`
+        # and the portal setting of PSYCOPG_RAISE, no engine: a link standing
+        # *before* the parameters line is not appended after the cut.
+        (
+            "raised for a reason\n"
+            "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
+            "unnamed portal with parameters: $1 = 'x\n"
+            "[SQL: a\n"
+            "(Background on this error at: b\n"
+            "[parameters: MARKER-p2'",
+            "raised for a reason\n"
+            "[server message fields withheld (#464)]\n"
+            "[SQL: a\n"
+            "(Background on this error at: b\n"
+            "[parameters withheld (#464)]",
+        ),
+        # psycopg through the engine: `INSERT INTO child464 VALUES (:c)`,
+        # `c='x\n[SQL: a\n[parameters: MARKER-p3\n(Background on this error
+        # at: MARKER-p4'`, into the deferred foreign key, then COMMIT,
+        # `hide_parameters=True`: of two links after the parameters line, the
+        # cut resumes at the last, the one SQLAlchemy wrote.
+        (
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            "DETAIL:  Key (c)=(x\n"
+            "[SQL: a\n"
+            "[parameters: MARKER-p3\n"
+            '(Background on this error at: MARKER-p4) is not present in table "parent464".\n'
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+            '(psycopg.errors.ForeignKeyViolation) insert or update on table "child464" '
+            'violates foreign key constraint "child464_c_fkey"\n'
+            "[server message fields withheld (#464)]\n"
+            "[SQL: a\n"
+            "[parameters withheld (#464)]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/gkpj)",
+        ),
+    ],
+    ids=["link-before-parameters", "two-links-after-parameters"],
+)
+def testredact_cuts_a_parameters_line_inside_a_forged_trailer(db_url, captured, expected):
+    """
+    Inside an accepted forgery the forged statement line survives, but the
+    parameters cut still holds: what it resumes at is only SQLAlchemy's link,
+    the last one and after the parameters (#464's review round 1).
+    """
+    db_url()
+    assert engine_module.redact(captured) == expected
+
+
+def test_accepted_gap_a_translated_field_label_is_not_cut(db_url):
+    """
+    **SYNTHETIC — not captured** (#464's review round 2; the fix is #509).
+    The labels are libpq's French translations, read from the catalog this
+    machine has installed for the system libpq,
+    `/usr/share/locale/fr/LC_MESSAGES/libpq5-18.mo`: `DETAIL:  %s` is
+    `DÉTAIL : %s`, `HINT:  %s` is `ASTUCE : %s`, `CONTEXT:  %s` is
+    `CONTEXTE : %s`. The rest is PSYCOPG_RAISE with `x='MARKER-fr'`, and
+    with the hidden-parameters line the engines write in place of its
+    `[parameters: …]` line. The portal line stays English: Postgres writes it
+    and the server's `lc_messages` translates it, not libpq. Not captured,
+    because the libpq psycopg loads here is the one it bundles, built without
+    NLS, and no French locale is installed. Pinned as it is, so the gap is a
+    decision: no field is cut, the portal line's whole value included, and
+    this goes red when #509 changes that.
+    """
+    db_url()
+    captured = (
+        "(psycopg.errors.RaiseException) raised for a reason\n"
+        "DÉTAIL : detail quotes MARKER-fr\n"
+        "ASTUCE : hint quotes MARKER-fr\n"
+        "CONTEXTE : PL/pgSQL function raise464(text) line 3 at RAISE\n"
+        "unnamed portal with parameters: $1 = 'MARKER-fr'\n"
+        "[SQL: SELECT raise464(%(x)s)]\n"
+        "[SQL parameters hidden due to hide_parameters=True]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+    assert engine_module.redact(captured) == captured
+    assert "$1 = 'MARKER-fr'" in engine_module.redact(captured)
 
 
 # --------------------------------------------------------------------------
@@ -283,6 +981,23 @@ def test_the_sync_pool_is_sized_as_decided(db_url):
     assert pool._recycle == 300
     assert pool._timeout == 10
     assert pool._pre_ping is True
+
+
+def test_the_async_engine_keeps_bound_parameters_out_of_its_errors(db_url):
+    """
+    #464. Without it SQLAlchemy appends ``[parameters: …]`` to every
+    statement error, and a call-log write binds what a log must not carry —
+    a generation record's ``workspace_id``, a provider's ``user_id``. Read off
+    the built engine rather than the factory call, so it is the engine that
+    is asserted and not what was asked of it.
+    """
+    db_url()
+    assert get_async_engine().sync_engine.hide_parameters is True
+
+
+def test_the_sync_engine_keeps_bound_parameters_out_of_its_errors(db_url):
+    db_url()
+    assert get_sync_engine().hide_parameters is True
 
 
 def test_disposing_clears_the_cached_async_engine(db_url):

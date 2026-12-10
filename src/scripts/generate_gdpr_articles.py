@@ -39,6 +39,7 @@ from typing import Any, Dict, List
 
 from src.config import get_settings
 from src.clause_and_effect.parsers import GDPRParser
+from src.call_log_run import call_log_run_sync
 
 # The number of articles the GDPR has. Not a heuristic — a known constant, and
 # the single strongest check available on the whole pipeline.
@@ -190,7 +191,12 @@ def _load_articles(source: str, paths: Dict[str, Path], parser: GDPRParser) -> L
     return parser.get_articles(file_path=paths["pdf"])
 
 
-def main(argv: List[str] | None = None) -> int:
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--source",
@@ -206,8 +212,10 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="validate and report, but do not write the output file",
     )
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(args: argparse.Namespace) -> int:
     settings = get_settings()
     paths = {
         "pdf": Path(settings.REGULATIONS_DIR) / "gdpr.pdf",
@@ -250,4 +258,11 @@ def main(argv: List[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
+    with call_log_run_sync():
+        code = main(arguments)
+    sys.exit(code)

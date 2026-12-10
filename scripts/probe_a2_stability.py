@@ -91,7 +91,9 @@ from src.llm.call import CallRecord, sum_costs
 from ai_common.enums import ModelNames
 
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case, without_deadline
 from src.llm_config import get_llm_config, panelist
+from src.call_log_run import call_log_run
 
 # Runs per case.
 #
@@ -309,9 +311,9 @@ async def main() -> None:
     for run in range(1, RUNS + 1):
         outputs = await asyncio.gather(
             *[
-                tag_claims(
+                with_case(c.case_id, tag_claims(
                     loaded[c.case_id].question, loaded[c.case_id].answer, model_params
-                )
+                ))
                 for c in CASES
             ],
             return_exceptions=True,
@@ -564,5 +566,15 @@ async def main() -> None:
     print(f"\nreport written to {path}")
 
 
+async def _run() -> None:
+    """
+    ``main()`` inside the call-log seam, which must open inside the loop, and
+    under a declaration of no outer deadline: none is imposed above ``main()``,
+    and saying so is what lets an *undeclared* row mean *forgotten* (#435).
+    """
+    async with call_log_run():
+        await without_deadline(main())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(_run())

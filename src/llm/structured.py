@@ -1,8 +1,19 @@
 """
 Building the structured-output model a call runs on.
 
-The only module in this repository that reaches ``ai_common``, and therefore the
-only one that can cost langchain → transformers → torch. Keeping it alone here
+The only module on the judge's path or the generator's that reaches
+``ai_common``'s model layer — ``get_llm``, the import that costs langchain →
+transformers → torch. Not ``ai_common`` as a whole: the judge imports
+``llm_config.py``, which loads ``ai_common.enums`` (0.14–0.18s and 146
+modules over five runs on 2026-12-01, and no torch — each a fresh
+``uv run python -c``, ``sys.modules`` and ``time.perf_counter()`` read just
+before ``import ai_common.enums`` and just after). Nor is it the repository's
+only route to ``get_llm``: ``tests/test_openrouter_attribution.py`` lists
+every file outside ``tests/`` and ``scripts/probe_*.py`` that imports or
+names it. And other modules import ``ai_common``
+themselves —
+``git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts`` lists
+every importer. Keeping it alone here
 is what lets the judge's dataclasses, every stage's prompt builder and all of
 their tests be imported for free.
 
@@ -24,21 +35,133 @@ either way.
 
 **The channel constants are imported at module scope and that is a change.**
 While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
-because that module imports ``ai_common.enums`` — 0.24s and 195 modules — to
+because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
+measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
-now cost nothing to name where they are used.
+now cost nothing to name where they are used. :mod:`src.llm.attribution`, the
+other module-scope import here (#25), imports nothing either.
 """
 from __future__ import annotations
+
+import logging
 
 from typing import TYPE_CHECKING, Any, Dict, Generic, TypeVar, TypedDict, cast
 
 from pydantic import BaseModel, ValidationError
 
+from src.llm.attribution import APP_TITLE, APP_URL
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA, TOOL_CALL_AUTO
 
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.runnables import Runnable
+
+logger = logging.getLogger(__name__)
+
+# Lowered once per process by `_warn_outside_the_seam`; see it.
+_warned_outside_the_seam = False
+
+# What the seam check's failure line says in place of a message it cannot
+# redact. `src.call_log_run._failed`'s words, restated rather than imported:
+# that module's import is the check's first step, so it can be what failed
+# (#452). `test_the_seam_checks_withheld_wording_matches_faileds` holds the two
+# to one literal.
+WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
+WITHHELD_NO_REDACTOR_MODULE = (
+    "<message withheld: the redactor could not be loaded>; the import named {name}"
+)
+
+
+def _warn_outside_the_seam() -> None:
+    """
+    Warn, once per process, when a model is built with the call log enabled and
+    no entry-point seam open (#12, #433).
+
+    **Here, and not in** :func:`~src.llm.call.llm_call`: the probes under
+    ``scripts/`` that build here call the model themselves and never reach the
+    wrapper — ``git grep "build_structured_llm(" scripts/`` lists them; no
+    count is given, because the last one written here was wrong by two (#450
+    review round 2) — and ``get_llm`` beneath this is ``ai_common``'s and not
+    ours to edit. **It is not total.** Three sites call ``get_llm`` directly and
+    reach neither this nor the wrapper — ``src/main_dev.py``,
+    ``src/scripts/gdpr_test_data_generation.py`` and
+    ``scripts/probe_three_shape_pool.py`` — so a process that builds its models
+    only there is never warned. ``gdpr_test_data_generation.py`` is such a
+    process. ``main_dev.py`` and ``probe_three_shape_pool`` are not, because
+    each also builds through here and is warned on that path — ``main_dev.py``
+    through ``generator.py``, which has built here since #434 and was the
+    fourth direct site before it. #12 recorded that blind spot; for entry points the static
+    net closes it, and for anything else nothing does. It asks :func:`src.call_log_run.entered` — the seam's own
+    flag, not the installer's, because a hand-rolled install would satisfy
+    ``installed()`` while skipping the run's finish and its report.
+
+    Needs no list of entry points: one that never builds a model never asks.
+    The static net beside it, ``tests/test_call_log_run_adoption.py``, catches
+    the omission before a probe spends money; this one catches what a static
+    check cannot — a notebook, an interactive session, an entry point outside
+    ``src/`` and ``scripts/`` — as long as it builds its model here.
+
+    **The order of the three checks is the cost order.** The flag and
+    :func:`entered` are free; ``is_enabled()`` imports :mod:`src.db.engine`
+    (SQLAlchemy, 0.28 s), which the ``get_llm`` import after it dwarfs. Gated on
+    ``is_enabled()``, so the suite and a fresh clone stay quiet. The entry point
+    is named by ``_entry_point()`` and not by the run row, whose construction
+    shells out to git. **Never raises**: it is on every model build's path.
+
+    **A check that fails says so once, redacted** (#452). The failure lowers the
+    flag before it logs, as the warning does: a failure that persists — an
+    ``is_enabled()`` that keeps raising — would otherwise log on every build,
+    and a panel run builds a model on every stage call of every case. **The
+    trade:** it is one flag, so a failure that was only transient also silences
+    the warning above for the rest of the process, which a later build outside
+    the seam would have logged before #452. A check that failed once is not one
+    to trust on the next build, and the failure line has already said the seam
+    was not checked; ``test_a_seam_check_that_failed_once_silences_the_warning_for_good``
+    pins it. Its message goes through
+    :func:`~src.db.engine.redact`, as every other call-log failure line's does,
+    because a driver's error can quote ``DB_URL``. The redactor is imported
+    inside a guard, as :func:`src.call_log_run._failed` imports it (#451): the
+    failure being handled can be :mod:`src.db.engine` failing to import, and an
+    unguarded import would raise out of the handler. Then the message is
+    withheld in ``_failed``'s words, naming ``exc.name`` for an ``ImportError``
+    that carries one, and the exception's class is still named.
+    """
+    global _warned_outside_the_seam
+    if _warned_outside_the_seam:
+        return
+    try:
+        from src.call_log_run import entered
+
+        if entered():
+            return
+        from src.db import engine as engine_module
+
+        if not engine_module.is_enabled():
+            return
+        from src.db.capture.context import _entry_point
+
+        _warned_outside_the_seam = True
+        logger.warning(
+            "%s built a model with the call log enabled and no call_log_run() "
+            "open: its attempts are not captured, and its run is neither "
+            "finished nor reported. Enter the seam around the entry point's main().",
+            _entry_point(),
+        )
+    except Exception as exc:  # noqa: BLE001 — a diagnostic never fails a build
+        _warned_outside_the_seam = True
+        try:
+            from src.db.engine import redact
+
+            detail = redact(exc)
+        except Exception:  # noqa: BLE001 — a failure path's helper; see above
+            name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+            detail = (
+                WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+            )
+        logger.warning(
+            "Could not check for the call log seam (%s: %s).", type(exc).__name__, detail
+        )
+
 
 # The structured-output shape one call returns. Each call site has its own.
 _SchemaT = TypeVar("_SchemaT", bound=BaseModel)
@@ -158,6 +281,8 @@ def build_structured_llm(
             f"— it is a measurement about the model, not a default."
         )
 
+    _warn_outside_the_seam()
+
     # Deferred deliberately — see the module docstring. This is the line that
     # costs langchain → transformers → torch, and it is paid on first call
     # rather than by every importer of a stage module.
@@ -186,6 +311,10 @@ def build_structured_llm(
         # panelist rewriting another's sampling. That cannot help here: this is
         # a single entry eroding across repeated builds of *itself*.
         model_args=dict(model_params["model_args"]),
+        # This project's OpenRouter attribution rather than LangChain's
+        # defaults; ignored by every other provider. See src.llm.attribution.
+        app_url=APP_URL,
+        app_title=APP_TITLE,
     )
     if mode == JSON_SCHEMA:
         # `response_format` rather than tools. `include_raw` behaves identically

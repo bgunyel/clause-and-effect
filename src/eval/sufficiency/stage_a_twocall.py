@@ -50,6 +50,7 @@ from src.llm.call import sum_costs
 from src.eval.sufficiency.models import Decomposition
 from src.eval.sufficiency.stage_a1 import write_shortest_answer
 from src.eval.sufficiency.stage_a2 import tag_claims
+from src.db.capture.context import with_case
 
 
 async def decompose(
@@ -80,9 +81,12 @@ async def decompose(
         twice the calls of the combined stage, which is the trade it is being
         measured on, so its price has to be either right or absent.
     """
+    # The case is unpacked above so that neither call takes a `TestCase`, which
+    # is the blinding guarantee; it is also where case identity would be lost to
+    # the log, and these two wraps re-attach it (#21).
     a1, a2 = await asyncio.gather(
-        write_shortest_answer(case.question, case.answer, model_params),
-        tag_claims(case.question, case.answer, model_params),
+        with_case(case.case_id, write_shortest_answer(case.question, case.answer, model_params)),
+        with_case(case.case_id, tag_claims(case.question, case.answer, model_params)),
     )
     total, unpriced = sum_costs([a1.cost, a2.cost])
     return StageResponse(

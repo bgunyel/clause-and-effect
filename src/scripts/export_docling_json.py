@@ -38,6 +38,7 @@ from typing import Any, Dict
 
 from src.config import get_settings
 from src.clause_and_effect.parsers import GDPRParser
+from src.call_log_run import call_log_run_sync
 
 
 def _describe(document: Dict[str, Any]) -> str:
@@ -78,15 +79,22 @@ def _report_differences(existing: Dict[str, Any], new: Dict[str, Any]) -> None:
         print("   -> 'origin' changed: the source PDF is not the one exported before.")
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """
+    The command line, parsed. Called before the seam is entered (#462), so
+    ``--help`` and an unknown flag leave through argparse's ``SystemExit``
+    without warming up the call log.
+    """
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
         "--force",
         action="store_true",
         help="overwrite an existing export whose content differs",
     )
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(args: argparse.Namespace) -> int:
     settings = get_settings()
     pdf_path = Path(settings.REGULATIONS_DIR) / "gdpr.pdf"
     out_path = Path(settings.REGULATIONS_DIR) / "gdpr.docling.json"
@@ -138,4 +146,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Parsed before the seam, so `--help` or an argument argparse refuses
+    # leaves through its `SystemExit` before the call log warms up and without
+    # the seam's report lines (#462). The exit code leaves after the seam: a
+    # `sys.exit` inside it would read as a run that did not finish.
+    arguments = parse_args()
+    with call_log_run_sync():
+        code = main(arguments)
+    sys.exit(code)
