@@ -1,0 +1,52 @@
+# This repository's own pytest suite (#530). Until #529 its CI ran only the
+# hook suite, which has moved to agent-guards, and the tests under tests/ ran
+# in no CI at all. Among them is the check that every dev-log entry's heading
+# agrees with its file name (tests/test_dev_log_entries.py, #162), which no
+# guard does for an entry a person writes.
+#
+# The environment is the whole lock, every group: tests/test_environment_sync.py
+# fails on an environment that is not exactly uv.lock, and the migrations group
+# is part of it. torch brings its CUDA packages with it, so the install is
+# several gigabytes and is most of the job's time. No secret is needed: the
+# suite runs without a .env, and reads only committed data.
+#
+# Measured locally on dev-08 at 5baf945, a clean clone with an empty HOME and
+# no .env: 2,352 passed, 5 xfailed, in about 35 s; the environment is 6.3 GB.
+#
+# The check name is `tests`; main's ruleset requires it by that name.
+name: tests
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+      && format('#{0} tests: {1}', github.event.pull_request.number, github.event.pull_request.title)
+      || format('tests on {0}', github.ref_name) }}
+
+on:
+  pull_request:
+    branches: ['dev-*', main]
+  push:
+    branches: ['dev-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: false
+      - name: install the locked environment, every group
+        run: uv sync --frozen --all-groups
+      - name: tests
+        run: uv run --frozen --group test pytest -q tests
