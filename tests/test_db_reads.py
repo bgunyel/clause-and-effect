@@ -404,6 +404,51 @@ def test_no_bypass_over_no_attempts_is_told_apart_from_no_bypass_over_some():
 
 
 # --------------------------------------------------------------------------
+# The routing a call asked for: one classifier for every regime read (ADR 0009)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "llm_server, requested_provider, expected",
+    [
+        # Organic is one closed shape, on OpenRouter, and nothing else (ADR 0009).
+        ("openrouter", {"require_parameters": True}, ("organic", None)),
+        ("openrouter", {}, ("other", None)),
+        ("openrouter", {"sort": "price"}, ("other", None)),
+        ("openrouter", {"allow_fallbacks": True}, ("other", None)),
+        ("openrouter", None, ("other", None)),
+        ("openrouter", {"require_parameters": False}, ("other", None)),
+        ("openrouter", {"require_parameters": 1}, ("other", None)),
+        ("openrouter", {"require_parameters": True, "order": ["Venice"]}, ("other", None)),
+        ("openrouter", {"require_parameters": True, "quantizations": ["fp8"]}, ("other", None)),
+        ("openrouter", {"require_parameters": True, "only": None}, ("other", None)),
+        ("openrouter", {"order": ["Venice"], "allow_fallbacks": False}, ("other", None)),
+        ("openrouter", {"ignore": ["Venice"]}, ("other", None)),
+        # A pin: forced only with exactly one provider and no fallbacks.
+        ("openrouter", {"only": ["Venice"], "allow_fallbacks": False}, ("forced", "Venice")),
+        ("openrouter", {"only": ["Venice"]}, ("other", None)),
+        ("openrouter", {"only": ["Venice"], "allow_fallbacks": True}, ("other", None)),
+        ("openrouter", {"only": ["Venice", "Baidu"], "allow_fallbacks": False}, ("other", None)),
+        # Unknown: an unreadable request, or an empty `only` (#439).
+        ("openrouter", {"only": []}, ("unknown", None)),
+        ("openrouter", {"only": "Venice"}, ("unknown", None)),
+        ("openrouter", "only Venice", ("unknown", None)),
+        # No other server applies the `provider` object, whatever it holds.
+        ("groq", {"require_parameters": True}, ("other", None)),
+        ("groq", {"only": ["Venice"], "allow_fallbacks": False}, ("other", None)),
+        ("groq", None, ("other", None)),
+        ("groq", "only Venice", ("other", None)),
+    ],
+)
+def test_one_classifier_reads_the_routing_off_the_server_and_the_whole_request(
+    llm_server, requested_provider, expected
+):
+    kind, pinned = reads._routing(llm_server, requested_provider)
+
+    assert (kind.value, pinned) == expected
+
+
+# --------------------------------------------------------------------------
 # Provider variance within a run (#7 read 6)
 # --------------------------------------------------------------------------
 
@@ -418,11 +463,12 @@ def test_variance_groups_attempts_by_run_model_routing_and_served_provider():
 
     assert sql(statement) == (
         "SELECT llm_attempt.run_id, llm_call.call_id IS NULL AS unattributed, "
-        "llm_call.model, llm_call.requested_provider, llm_attempt.metadata_header, "
-        "llm_attempt.served_provider, count(*) AS n \n"
+        "llm_call.model, llm_call.llm_server, llm_call.requested_provider, "
+        "llm_attempt.metadata_header, llm_attempt.served_provider, count(*) AS n \n"
         "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id "
         "GROUP BY llm_attempt.run_id, llm_call.call_id IS NULL, llm_call.model, "
-        "llm_call.requested_provider, llm_attempt.metadata_header, llm_attempt.served_provider"
+        "llm_call.llm_server, llm_call.requested_provider, llm_attempt.metadata_header, "
+        "llm_attempt.served_provider"
     )
     assert statement.compile(dialect=postgresql.dialect()).params == {}
 
@@ -433,19 +479,19 @@ PIN_AB = {"only": ["Baidu", "Relace"], "allow_fallbacks": True}
 def test_a_pin_in_force_is_verified_against_k_and_against_only():
     """
     ``COUNT(DISTINCT served_provider) <= k``, and the set a subset of ``only``
-    (#7 §5). ``only``'s order and its other keys do not split a group: the
-    partition is on its contents (#7 §3).
+    (#7 §5). ``only``'s order and its other keys do not split a group within
+    one routing class: the partition is on the class and ``only``'s contents
+    (#7 §3, ADR 0009).
     """
     rows = [
-        (RUN_A, False, "deepseek-v4-flash-0731", PIN_AB, "injected", "Baidu", 6),
-        (RUN_A, False, "deepseek-v4-flash-0731",
-         {"only": ["Relace", "Baidu"]}, "caller_enabled", "Relace", 2),
+        (RUN_A, False, "deepseek-v4-flash-0731", "openrouter", PIN_AB, "injected", "Baidu", 6),
+        (RUN_A, False, "deepseek-v4-flash-0731", "openrouter", {"only": ["Relace", "Baidu"]}, "caller_enabled", "Relace", 2),
     ]
 
     variance = reads.shape_provider_variance(rows)
 
     assert variance.groups == {
-        (RUN_A, "deepseek-v4-flash-0731", ("Baidu", "Relace")): reads.VarianceGroup(
+        (RUN_A, "deepseek-v4-flash-0731", "other", ("Baidu", "Relace")): reads.VarianceGroup(
             served_providers=("Baidu", "Relace"),
             n_attempts=8,
             k=2,
@@ -462,11 +508,11 @@ def test_a_provider_outside_the_pin_fails_the_subset_check_verbatim():
     reported on #429, made loud rather than folded away.
     """
     rows = [
-        (RUN_A, False, "m", {"only": ["baidu"]}, "injected", "Baidu", 1),
-        (RUN_A, False, "m", {"only": ["baidu"]}, "injected", "Venice", 1),
+        (RUN_A, False, "m", "openrouter", {"only": ["baidu"]}, "injected", "Baidu", 1),
+        (RUN_A, False, "m", "openrouter", {"only": ["baidu"]}, "injected", "Venice", 1),
     ]
 
-    group = reads.shape_provider_variance(rows).groups[(RUN_A, "m", ("baidu",))]
+    group = reads.shape_provider_variance(rows).groups[(RUN_A, "m", "other", ("baidu",))]
 
     assert group == reads.VarianceGroup(
         served_providers=("Baidu", "Venice"),
@@ -479,11 +525,11 @@ def test_a_provider_outside_the_pin_fails_the_subset_check_verbatim():
 
 def test_unconstrained_routing_reports_its_spread_with_no_k_to_hold_it_to():
     rows = [
-        (RUN_B, False, "m", {"require_parameters": True}, "injected", "Baidu", 3),
-        (RUN_B, False, "m", {"require_parameters": True}, "injected", "Relace", 1),
+        (RUN_B, False, "m", "openrouter", {"require_parameters": True}, "injected", "Baidu", 3),
+        (RUN_B, False, "m", "openrouter", {"require_parameters": True}, "injected", "Relace", 1),
     ]
 
-    group = reads.shape_provider_variance(rows).groups[(RUN_B, "m", None)]
+    group = reads.shape_provider_variance(rows).groups[(RUN_B, "m", "organic", None)]
 
     assert group == reads.VarianceGroup(
         served_providers=("Baidu", "Relace"),
@@ -494,28 +540,89 @@ def test_unconstrained_routing_reports_its_spread_with_no_k_to_hold_it_to():
     )
 
 
-def test_a_call_that_sent_no_provider_object_is_organic_routing():
+def test_a_call_that_sent_no_provider_object_is_another_routing_not_organic():
     """
-    The recorder writes ``requested_provider`` from ``model_args["provider"]``,
-    and nothing else puts a ``provider`` object on the request, so SQL NULL is a
-    call that sent none: organic routing, a known regime (#439, decision 1).
-    The trade: it did not send ``require_parameters``, and it pools with calls
-    that did (#473).
+    SQL NULL is a call that sent no ``provider`` object, and so no
+    ``require_parameters``. #439 read it as organic; ADR 0009 reverses that
+    (#473). It is its own group, beside organic and never in it, and it is
+    not an unknown regime.
     """
-    rows = [(RUN_A, False, "m", None, "injected", "Baidu", 3)]
+    rows = [
+        (RUN_A, False, "m", "openrouter", None, "injected", "Baidu", 3),
+        (RUN_A, False, "m", "openrouter", {"require_parameters": True}, "injected", "Baidu", 5),
+    ]
 
     variance = reads.shape_provider_variance(rows)
 
     assert variance.groups == {
-        (RUN_A, "m", None): reads.VarianceGroup(
+        (RUN_A, "m", "other", None): reads.VarianceGroup(
             served_providers=("Baidu",),
             n_attempts=3,
             k=None,
             within_k=None,
             subset_of_only=None,
-        )
+        ),
+        (RUN_A, "m", "organic", None): reads.VarianceGroup(
+            served_providers=("Baidu",),
+            n_attempts=5,
+            k=None,
+            within_k=None,
+            subset_of_only=None,
+        ),
     }
     assert variance.n_unknown_regime == 0
+
+
+def test_a_forced_pin_and_a_one_provider_pin_with_fallbacks_are_two_groups():
+    """
+    ``only`` alone put both in one ``("Venice",)`` group of 5, measured at
+    ``03ae850``; the pin read kept them apart as forced and other (ADR 0009, #473 (f)).
+    """
+    rows = [
+        (RUN_A, False, "m", "openrouter", {"only": ["Venice"], "allow_fallbacks": False},
+         "injected", "Venice", 2),
+        (RUN_A, False, "m", "openrouter", {"only": ["Venice"]}, "injected", "Venice", 3),
+    ]
+
+    variance = reads.shape_provider_variance(rows)
+
+    assert variance.groups == {
+        (RUN_A, "m", "forced", ("Venice",)): reads.VarianceGroup(
+            served_providers=("Venice",),
+            n_attempts=2,
+            k=1,
+            within_k=True,
+            subset_of_only=True,
+        ),
+        (RUN_A, "m", "other", ("Venice",)): reads.VarianceGroup(
+            served_providers=("Venice",),
+            n_attempts=3,
+            k=1,
+            within_k=True,
+            subset_of_only=True,
+        ),
+    }
+
+
+def test_the_organic_request_on_another_server_is_not_organic():
+    """No server but OpenRouter applies the ``provider`` object (ADR 0009, #473 (c))."""
+    rows = [
+        (RUN_A, False, "m", "groq", {"require_parameters": True}, "injected", "Baidu", 4),
+        (RUN_A, False, "m", "groq", {"only": ["Baidu"], "allow_fallbacks": False}, "injected", "Baidu", 2),
+    ]
+
+    variance = reads.shape_provider_variance(rows)
+
+    # A pin sent to a server that ignores it was never in force: no `only`, no k.
+    assert variance.groups == {
+        (RUN_A, "m", "other", None): reads.VarianceGroup(
+            served_providers=("Baidu",),
+            n_attempts=6,
+            k=None,
+            within_k=None,
+            subset_of_only=None,
+        ),
+    }
 
 
 def test_an_empty_only_is_an_unknown_regime_until_openrouter_is_observed():
@@ -525,7 +632,7 @@ def test_an_empty_only_is_an_unknown_regime_until_openrouter_is_observed():
     nothing violated (``k=0``). The trade: an observed probe could relax this
     to organic routing or to a refusal; none is filed (#439, decision 2).
     """
-    rows = [(RUN_A, False, "m", {"only": []}, "injected", "Baidu", 2)]
+    rows = [(RUN_A, False, "m", "openrouter", {"only": []}, "injected", "Baidu", 2)]
 
     variance = reads.shape_provider_variance(rows)
 
@@ -538,7 +645,7 @@ def test_a_headerless_null_request_falls_through_to_headerless():
     The first-ground test below says a null request would fall through to
     *headerless*; this row makes that a driven claim (#471 round 5, M14).
     """
-    rows = [(RUN_A, False, "m", None, "absent", None, 4)]
+    rows = [(RUN_A, False, "m", "openrouter", None, "absent", None, 4)]
 
     variance = reads.shape_provider_variance(rows)
 
@@ -554,15 +661,15 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     attempt is read, and the other 2 + 4 + 8 + 16 + 32 are all accounted for.
 
     The unknown-regime row is a request that is not an object. A null one
-    would be organic routing and fall through to *headerless* (#439).
+    would be another routing and fall through to *headerless* (ADR 0009).
     """
     rows = [
-        (RUN_A, False, "m", PIN_AB, "injected", "Baidu", 1),
-        (RUN_A, True, None, None, "absent", None, 2),
-        (RUN_A, False, "m", "Baidu", "absent", None, 4),
-        (RUN_A, False, "m", PIN_AB, "absent", None, 8),
-        (RUN_A, False, "m", PIN_AB, "caller_other", "Baidu", 16),
-        (RUN_A, False, "m", PIN_AB, "injected", None, 32),
+        (RUN_A, False, "m", "openrouter", PIN_AB, "injected", "Baidu", 1),
+        (RUN_A, True, None, None, None, "absent", None, 2),
+        (RUN_A, False, "m", "openrouter", "Baidu", "absent", None, 4),
+        (RUN_A, False, "m", "openrouter", PIN_AB, "absent", None, 8),
+        (RUN_A, False, "m", "openrouter", PIN_AB, "caller_other", "Baidu", 16),
+        (RUN_A, False, "m", "openrouter", PIN_AB, "injected", None, 32),
     ]
 
     variance = reads.shape_provider_variance(rows)
@@ -581,9 +688,9 @@ def test_an_unreadable_only_is_an_unknown_regime_and_never_split_into_letters():
     not say what the call asked for, so it is an unknown regime.
     """
     rows = [
-        (RUN_A, False, "m", {"only": "Baidu"}, "injected", "Baidu", 1),
-        (RUN_A, False, "m", {"only": [3]}, "injected", "Baidu", 2),
-        (RUN_A, False, "m", ["only"], "injected", "Baidu", 4),
+        (RUN_A, False, "m", "openrouter", {"only": "Baidu"}, "injected", "Baidu", 1),
+        (RUN_A, False, "m", "openrouter", {"only": [3]}, "injected", "Baidu", 2),
+        (RUN_A, False, "m", "openrouter", ["only"], "injected", "Baidu", 4),
     ]
 
     variance = reads.shape_provider_variance(rows)
@@ -607,10 +714,12 @@ def test_joint_refusal_reads_each_attempts_chain_with_its_calls_routing():
 
     assert sql(statement) == (
         "SELECT llm_call.call_id IS NULL AS unattributed, llm_call.model, "
-        "llm_call.requested_provider, llm_attempt.enriched_at IS NULL AS unswept, "
+        "llm_call.llm_server, llm_call.requested_provider, "
+        "llm_attempt.enriched_at IS NULL AS unswept, "
         "llm_attempt.routing_chain, count(*) AS n \n"
         "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id "
-        "GROUP BY llm_call.call_id IS NULL, llm_call.model, llm_call.requested_provider, "
+        "GROUP BY llm_call.call_id IS NULL, llm_call.model, llm_call.llm_server, "
+        "llm_call.requested_provider, "
         "llm_attempt.enriched_at IS NULL, llm_attempt.routing_chain"
     )
     assert statement.compile(dialect=postgresql.dialect()).params == {}
@@ -641,10 +750,10 @@ def test_a_429_inside_one_attempts_chain_is_a_refusal_at_one_instant():
     nothing about the set, and is counted as not covering it.
     """
     rows = [
-        (False, MINIMAX, ORGANIC, False, [entry("Parasail", 429), entry("Venice", 200)], 3),
-        (False, MINIMAX, ORGANIC, False,
+        (False, MINIMAX, "openrouter", ORGANIC, False, [entry("Parasail", 429), entry("Venice", 200)], 3),
+        (False, MINIMAX, "openrouter", ORGANIC, False,
          [entry("Parasail", 429), entry("Venice", 429), entry("CoreWeave", 200)], 2),
-        (False, MINIMAX, ORGANIC, False, [entry("CoreWeave", 200)], 5),
+        (False, MINIMAX, "openrouter", ORGANIC, False, [entry("CoreWeave", 200)], 5),
     ]
 
     read = reads.shape_joint_refusal(
@@ -652,10 +761,10 @@ def test_a_429_inside_one_attempts_chain_is_a_refusal_at_one_instant():
     )
 
     assert read.groups == {
-        (MINIMAX, None, ("Parasail", "Venice")): reads.RefusalCount(
+        (MINIMAX, "organic", None, ("Parasail", "Venice")): reads.RefusalCount(
             n_covering=5, n_joint_refusal=2, n_not_covering=5
         ),
-        (MINIMAX, None, ("Parasail",)): reads.RefusalCount(
+        (MINIMAX, "organic", None, ("Parasail",)): reads.RefusalCount(
             n_covering=5, n_joint_refusal=5, n_not_covering=5
         ),
     }
@@ -664,12 +773,12 @@ def test_a_429_inside_one_attempts_chain_is_a_refusal_at_one_instant():
 def test_a_provider_that_also_answered_in_the_same_chain_did_not_refuse():
     """Refused means every one of its tries in the chain was a 429."""
     rows = [
-        (False, MINIMAX, ORGANIC, False, [entry("Venice", 429), entry("Venice", 200)], 1),
+        (False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429), entry("Venice", 200)], 1),
     ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
-    assert read.groups[(MINIMAX, None, ("Venice",))] == reads.RefusalCount(
+    assert read.groups[(MINIMAX, "organic", None, ("Venice",))] == reads.RefusalCount(
         n_covering=1, n_joint_refusal=0, n_not_covering=0
     )
 
@@ -680,40 +789,40 @@ def test_a_provider_refused_only_if_every_one_of_its_tries_was_a_429():
     that failed once without refusing, so it did not refuse every time.
     """
     rows = [
-        (False, MINIMAX, ORGANIC, False,
+        (False, MINIMAX, "openrouter", ORGANIC, False,
          [entry("Venice", 503), entry("Venice", 429), entry("Baidu", 200)], 1),
     ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
-    assert read.groups[(MINIMAX, None, ("Venice",))] == reads.RefusalCount(
+    assert read.groups[(MINIMAX, "organic", None, ("Venice",))] == reads.RefusalCount(
         n_covering=1, n_joint_refusal=0, n_not_covering=0
     )
 
 
 def test_a_5xx_is_not_a_refusal():
-    rows = [(False, MINIMAX, ORGANIC, False, [entry("Venice", 503), entry("Baidu", 200)], 1)]
+    rows = [(False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 503), entry("Baidu", 200)], 1)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
-    assert read.groups[(MINIMAX, None, ("Venice",))].n_joint_refusal == 0
+    assert read.groups[(MINIMAX, "organic", None, ("Venice",))].n_joint_refusal == 0
 
 
 def test_forced_and_organic_chains_are_never_pooled():
-    """Partitioned on ``only``'s contents, as the variance read is."""
+    """Partitioned on the routing class and ``only``'s contents, as the variance read is."""
     forced = {"only": ["Venice"], "allow_fallbacks": False, "require_parameters": True}
     rows = [
-        (False, MINIMAX, ORGANIC, False, [entry("Venice", 429), entry("Baidu", 200)], 1),
-        (False, MINIMAX, forced, False, [entry("Venice", 200)], 4),
+        (False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429), entry("Baidu", 200)], 1),
+        (False, MINIMAX, "openrouter", forced, False, [entry("Venice", 200)], 4),
     ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
     assert read.groups == {
-        (MINIMAX, None, ("Venice",)): reads.RefusalCount(
+        (MINIMAX, "organic", None, ("Venice",)): reads.RefusalCount(
             n_covering=1, n_joint_refusal=1, n_not_covering=0
         ),
-        (MINIMAX, ("Venice",), ("Venice",)): reads.RefusalCount(
+        (MINIMAX, "forced", ("Venice",), ("Venice",)): reads.RefusalCount(
             n_covering=4, n_joint_refusal=0, n_not_covering=0
         ),
     }
@@ -733,30 +842,30 @@ def test_every_attempt_without_a_readable_chain_is_counted_once_under_its_first_
     are distinct powers of two, and read plus excluded is all 8191 attempts.
 
     The unknown-regime rows carry a request that is not an object. A null one
-    would be organic routing and fall through to *unswept* (#439).
+    would be another routing and fall through to *unswept* (ADR 0009).
     """
     unreadable = "Parasail:429 -> Venice:200"
     rows = [
-        (True, None, None, True, None, 1),
-        (True, None, None, True, unreadable, 2),
-        (False, "other", "Venice", True, None, 4),
-        (False, "other", "Venice", True, unreadable, 8),
-        (False, "other", ORGANIC, True, None, 16),
-        (False, "other", ORGANIC, True, unreadable, 32),
-        (False, "other", ORGANIC, False, None, 64),
-        (False, "other", ORGANIC, False, [], 128),
-        (False, "other", ORGANIC, False, unreadable, 256),
-        (False, "other", ORGANIC, False, [{"provider_name": "Venice"}], 512),
-        (False, "other", ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1024),
-        (False, "other", ORGANIC, False, [entry("Venice", 429)], 2048),
-        (False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 4096),
+        (True, None, None, None, True, None, 1),
+        (True, None, None, None, True, unreadable, 2),
+        (False, "other", "openrouter", "Venice", True, None, 4),
+        (False, "other", "openrouter", "Venice", True, unreadable, 8),
+        (False, "other", "openrouter", ORGANIC, True, None, 16),
+        (False, "other", "openrouter", ORGANIC, True, unreadable, 32),
+        (False, "other", "openrouter", ORGANIC, False, None, 64),
+        (False, "other", "openrouter", ORGANIC, False, [], 128),
+        (False, "other", "openrouter", ORGANIC, False, unreadable, 256),
+        (False, "other", "openrouter", ORGANIC, False, [{"provider_name": "Venice"}], 512),
+        (False, "other", "openrouter", ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1024),
+        (False, "other", "openrouter", ORGANIC, False, [entry("Venice", 429)], 2048),
+        (False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429)], 4096),
     ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
     assert read == reads.JointRefusal(
         groups={
-            (MINIMAX, None, ("Venice",)): reads.RefusalCount(
+            (MINIMAX, "organic", None, ("Venice",)): reads.RefusalCount(
                 n_covering=4096, n_joint_refusal=4096, n_not_covering=0
             )
         },
@@ -775,7 +884,7 @@ def test_a_boolean_status_is_an_unreadable_chain_and_not_a_try_that_served():
     ``isinstance(True, int)`` holds in Python. Read as an int, a JSON ``true``
     status is a try that did not refuse, which is the permitting direction.
     """
-    rows = [(False, MINIMAX, ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1)]
+    rows = [(False, MINIMAX, "openrouter", ORGANIC, False, [{"provider_name": "Venice", "status": True}], 1)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
@@ -783,23 +892,61 @@ def test_a_boolean_status_is_an_unreadable_chain_and_not_a_try_that_served():
     assert read.n_unreadable_chain == 1
 
 
-def test_a_chain_of_a_call_that_sent_no_provider_object_is_read_as_organic():
+def test_a_chain_of_a_call_that_sent_no_provider_object_is_another_routing():
     """
-    SQL NULL is a call that sent no ``provider`` object: organic (#439). The
-    trade: it did not send ``require_parameters``, and it pools with calls that
-    did (#473).
+    SQL NULL is a call that sent no ``provider`` object, and so no
+    ``require_parameters``: another routing, not organic (ADR 0009, which
+    reverses #439's reading). Its chains are their own group.
     """
-    rows = [(False, "m", None, False, [entry("Parasail", 429), entry("Venice", 429)], 3)]
+    rows = [
+        (False, "m", "openrouter", None, False, [entry("Parasail", 429), entry("Venice", 429)], 3),
+        (False, "m", "openrouter", ORGANIC, False, [entry("Venice", 200)], 2),
+    ]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={"m": [{"Venice"}]})
 
     assert read.groups == {
-        ("m", None, ("Venice",)): reads.RefusalCount(
+        ("m", "other", None, ("Venice",)): reads.RefusalCount(
             n_covering=3, n_joint_refusal=3, n_not_covering=0
-        )
+        ),
+        ("m", "organic", None, ("Venice",)): reads.RefusalCount(
+            n_covering=2, n_joint_refusal=0, n_not_covering=0
+        ),
     }
     assert read.n_unknown_regime == 0
-    assert read.n_read == 3
+
+
+def test_a_forced_pin_and_a_one_provider_pin_with_fallbacks_never_pool_their_chains():
+    """``only`` alone keyed both ``("Venice",)``; the class splits them (ADR 0009, #473 (f))."""
+    rows = [
+        (False, "m", "openrouter", {"only": ["Venice"], "allow_fallbacks": False}, False,
+         [entry("Venice", 429)], 2),
+        (False, "m", "openrouter", {"only": ["Venice"]}, False, [entry("Venice", 200)], 3),
+    ]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={"m": [{"Venice"}]})
+
+    assert read.groups == {
+        ("m", "forced", ("Venice",), ("Venice",)): reads.RefusalCount(
+            n_covering=2, n_joint_refusal=2, n_not_covering=0
+        ),
+        ("m", "other", ("Venice",), ("Venice",)): reads.RefusalCount(
+            n_covering=3, n_joint_refusal=0, n_not_covering=0
+        ),
+    }
+
+
+def test_a_chain_of_the_organic_request_on_another_server_is_not_organic():
+    """No server but OpenRouter applies the ``provider`` object (ADR 0009, #473 (c))."""
+    rows = [(False, "m", "groq", ORGANIC, False, [entry("Venice", 429)], 4)]
+
+    read = reads.shape_joint_refusal(rows, candidate_sets={"m": [{"Venice"}]})
+
+    assert read.groups == {
+        ("m", "other", None, ("Venice",)): reads.RefusalCount(
+            n_covering=4, n_joint_refusal=4, n_not_covering=0
+        ),
+    }
 
 
 def test_an_unswept_null_request_falls_through_to_unswept():
@@ -807,7 +954,7 @@ def test_an_unswept_null_request_falls_through_to_unswept():
     The first-ground test above says a null request would fall through to
     *unswept*; this row makes that a driven claim (#471 round 5, M15).
     """
-    rows = [(False, MINIMAX, None, True, None, 2)]
+    rows = [(False, MINIMAX, "openrouter", None, True, None, 2)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
@@ -820,7 +967,7 @@ def test_a_chain_under_an_empty_only_is_an_unknown_regime_until_observed():
     What OpenRouter does with ``only: []`` is not observed, so the chain is
     not classified. A probe could relax this; none is filed (#439).
     """
-    rows = [(False, MINIMAX, {"only": []}, False, [entry("Venice", 429)], 1)]
+    rows = [(False, MINIMAX, "openrouter", {"only": []}, False, [entry("Venice", 429)], 1)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
@@ -829,7 +976,7 @@ def test_a_chain_under_an_empty_only_is_an_unknown_regime_until_observed():
 
 
 def test_a_chain_under_an_unreadable_only_is_an_unknown_regime():
-    rows = [(False, MINIMAX, {"only": "Venice"}, False, [entry("Venice", 429)], 1)]
+    rows = [(False, MINIMAX, "openrouter", {"only": "Venice"}, False, [entry("Venice", 429)], 1)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={MINIMAX: [{"Venice"}]})
 
@@ -843,7 +990,7 @@ def test_a_model_with_no_candidate_set_named_yields_no_group_and_is_counted():
     Uncounted, a log full of chains read as an empty result with every
     exclusion at 0 (#438 round 1, W2b).
     """
-    rows = [(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 7)]
+    rows = [(False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429)], 7)]
 
     read = reads.shape_joint_refusal(rows, candidate_sets={"other-model": [{"Venice"}]})
 
@@ -863,14 +1010,14 @@ def test_a_model_given_as_an_enum_member_is_read_as_its_value():
     ``llm_call.model`` holds ``member.value``. Keyed by the member itself, no
     chain matched, and the read was empty (#438 round 1, W2).
     """
-    rows = [(False, MINIMAX, ORGANIC, False, [entry("Parasail", 429), entry("Venice", 429)], 5)]
+    rows = [(False, MINIMAX, "openrouter", ORGANIC, False, [entry("Parasail", 429), entry("Venice", 429)], 5)]
 
     read = reads.shape_joint_refusal(
         rows, candidate_sets={_Models.MINIMAX: [{"Parasail", "Venice"}]}
     )
 
     assert read.groups == {
-        (MINIMAX, None, ("Parasail", "Venice")): reads.RefusalCount(
+        (MINIMAX, "organic", None, ("Parasail", "Venice")): reads.RefusalCount(
             n_covering=5, n_joint_refusal=5, n_not_covering=0
         )
     }
@@ -1186,14 +1333,14 @@ def test_candidate_sets_given_as_a_generator_are_read_and_not_used_up(
     generator consumed by the first pass would leave the second with nothing,
     and the model would silently yield no group.
     """
-    answering(monkeypatch, flavour, [[(False, MINIMAX, ORGANIC, False, [entry("Venice", 429)], 1)]])
+    answering(monkeypatch, flavour, [[(False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429)], 1)]])
 
     read = resolve(flavour().joint_refusal(
         candidate_sets={MINIMAX: (members for members in [{"Venice"}])}
     ))
 
     assert read.groups == {
-        (MINIMAX, None, ("Venice",)): reads.RefusalCount(
+        (MINIMAX, "organic", None, ("Venice",)): reads.RefusalCount(
             n_covering=1, n_joint_refusal=1, n_not_covering=0
         )
     }

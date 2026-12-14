@@ -322,7 +322,7 @@ T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
 # code if the code reorders.
 COLUMNS = (
     "attempt_id", "call_id", "run_id", "commit_sha", "seq", "started_at",
-    "channel", "case_id", "status", "requested_provider",
+    "channel", "case_id", "status", "llm_server", "requested_provider",
     "outer_deadline_declared", "outer_deadline_seconds", "metadata_header",
     "served_provider", "http_status", "error_type", "endpoints",
     "routing_chain", "requested_slug", "model_alias", "system_fingerprint",
@@ -350,6 +350,7 @@ def attempt(**fields) -> tuple:
         "channel": CHANNEL,
         "case_id": None,
         "status": "OK",
+        "llm_server": "openrouter",
         "requested_provider": FORCED_PIN,
         "outer_deadline_declared": True,
         "outer_deadline_seconds": None,
@@ -423,7 +424,7 @@ def test_the_pin_read_reads_every_attempt_of_the_model_in_scope_in_time_order():
     assert sql(statement) == (
         "SELECT llm_attempt.attempt_id, llm_attempt.call_id, llm_attempt.run_id, "
         "llm_run.commit_sha, llm_attempt.seq, llm_attempt.started_at, llm_call.channel, "
-        "llm_call.case_id, llm_call.status, llm_call.requested_provider, "
+        "llm_call.case_id, llm_call.status, llm_call.llm_server, llm_call.requested_provider, "
         "llm_call.outer_deadline_declared, llm_call.outer_deadline_seconds, "
         "llm_attempt.metadata_header, llm_attempt.served_provider, llm_attempt.http_status, "
         "llm_attempt.error_type, llm_attempt.endpoints, llm_attempt.routing_chain, "
@@ -515,7 +516,7 @@ def test_a_config_pin_not_naming_the_cell_does_not_touch_it():
 def test_a_pass_is_declined_when_only_an_unknown_regime_is_present():
     """
     A request whose ``only`` is a string. A null request would not do: it is a
-    call that sent no ``provider`` object, which is organic routing (#439).
+    call that sent no ``provider`` object, which is another routing (ADR 0009).
     """
     unreadable = {"only": VENICE}
     rows = cell() + [attempt(requested_provider=unreadable, served_provider=None, endpoints=None, routing_chain=None)]
@@ -732,26 +733,175 @@ def test_an_unreadable_routing_request_is_an_unknown_regime(routing):
     assert result.n == 0
 
 
-def test_a_call_that_sent_no_provider_object_is_organic_routing():
+def test_a_call_that_sent_no_provider_object_is_another_routing_not_organic():
     """
     SQL NULL is a call that sent no ``provider`` object, since the recorder is
-    the column's only writer and copies ``model_args["provider"]`` (#439). In
-    an organic read it is the cell's; in a forced read it is the other regime.
-    The trade: these 29 calls did not send ``require_parameters``, and they
-    count toward an organic cell's n beside calls that did (#473).
+    the column's only writer and copies ``model_args["provider"]``, so it did
+    not send ``require_parameters``. #439 read it as organic; ADR 0009 reverses
+    that (#473). Beside 29 organic calls, its 5 are not in the organic cell's
+    n, are another routing, and are not an unknown regime.
     """
+    rows = cell(requested_provider=ORGANIC) + cell(5, requested_provider=None)
+
+    organic = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 5)
+    assert organic.admissibility.regime_uniform is False
+
+
+def test_another_routing_that_never_touched_the_cell_is_not_counted_against_it():
+    """
+    A null request names no ``only``, so it touches a cell only by being
+    served there. Served by Parasail, it is not Venice's cell's concern.
+    """
+    rows = cell(requested_provider=ORGANIC) + cell(3, requested_provider=None, served_provider=PARASAIL)
+
+    organic = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
+
+
+def test_a_pin_sent_to_another_server_touches_no_cell_by_naming_it():
+    """
+    No server but OpenRouter applies the ``provider`` object, so a pin sent to
+    one was never in force, as provider variance reads it (ADR 0009). Served
+    by Parasail, it is not Venice's cell's concern, whatever ``only`` named.
+    """
+    to_groq = {"only": [VENICE], "allow_fallbacks": False}
+    rows = cell(requested_provider=ORGANIC) + cell(
+        3, llm_server="groq", requested_provider=to_groq, served_provider=PARASAIL
+    )
+
+    organic = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
+
+
+UNPLACED = [
+    ({}, None),
+    (None, None),
+    (ORGANIC, "groq"),
+    ({"only": [VENICE], "allow_fallbacks": False}, "groq"),
+]
+UNPLACED_IDS = ["empty", "null", "organic-on-groq", "pin-on-groq"]
+
+
+def unplaced(routing, server) -> list[tuple]:
+    """Ten unserved attempts of another routing with no ``only`` in force."""
+    fields = {"requested_provider": routing}
+    if server is not None:
+        fields["llm_server"] = server
+    return [unserved(**fields) for _ in range(10)]
+
+
+@pytest.mark.parametrize("routing, server", UNPLACED, ids=UNPLACED_IDS)
+def test_an_unserved_attempt_of_another_routing_with_no_only_in_force_is_counted_by_an_organic_read(
+    routing, server
+):
+    """
+    Served nowhere and naming no ``only`` in force, it cannot be placed, so it
+    touches every cell of its family (#536 round 1, F1). Before #473 a null or
+    ``{}`` one was organic and in the share's A; it is not pooled now, and it
+    is not dropped either: it is another routing, and it declines the pass.
+    """
+    rows = unplaced(routing, server) + cell(requested_provider=ORGANIC)
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (result.n, result.n_unknown_regime, result.n_other_regime) == (29, 0, 10)
+    assert result.admissibility.regime_uniform is False
+    assert (result.share.non_served, result.share.attempts) == (0, 29)
+    assert result.non_served == {}
+
+
+@pytest.mark.parametrize("routing, server", UNPLACED, ids=UNPLACED_IDS)
+def test_an_unserved_attempt_of_another_routing_with_no_only_in_force_declines_a_forced_pass(
+    routing, server
+):
+    """
+    The same attempt touches a forced cell too. Before #473 a pin sent to groq
+    was read as forced and stopped this cell early; with it dropped from every
+    count the cell read as a passed member (#536 round 1). The trade: a null or
+    ``{}`` one, which was organic and touched no forced cell, now declines one.
+    """
+    rows = unplaced(routing, server) + cell()
+
+    result = read(rows)
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.admissibility == holding_all_but("regime_uniform")
+    assert result.n_other_regime == 10
+    assert result.passed is False
+
+
+def test_an_unserved_attempt_whose_only_in_force_leaves_the_cell_out_does_not_touch_it():
+    """Placed by its ``only``: Venice is not in it, so neither read counts it."""
+    rows = [unserved(requested_provider={"only": [PARASAIL, "Baidu"]})]
+
+    organic = read(rows + cell(requested_provider=ORGANIC), regime=pr.Regime.ORGANIC)
+    forced = read(rows + cell())
+
+    assert (organic.n_other_regime, organic.admissibility.regime_uniform) == (0, True)
+    assert (forced.n_other_regime, forced.admissibility) == (0, ALL_HOLD)
+
+
+def test_an_unserved_organic_attempt_does_not_touch_a_forced_cell():
+    """
+    Unchanged by #473: the forced read's A is its own pin's, and an unserved
+    organic attempt is the organic read's, in its A family-wide.
+    """
+    rows = [unserved(requested_provider=ORGANIC) for _ in range(10)] + cell()
+
+    result = read(rows)
+
+    assert (result.n_other_regime, result.admissibility) == (0, ALL_HOLD)
+    assert result.passed is True
+
+
+def test_null_routing_alone_never_reaches_an_organic_cell():
+    """SQL NULL is another routing, never organic (ADR 0009)."""
     organic = read(cell(requested_provider=None), regime=pr.Regime.ORGANIC)
     forced = read(cell(requested_provider=None))
 
-    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (0, 0, 29)
     assert (forced.n, forced.n_unknown_regime, forced.n_other_regime) == (0, 0, 29)
 
 
-def test_an_only_key_holding_null_is_organic_routing():
-    result = read(cell(requested_provider={"only": None}), regime=pr.Regime.ORGANIC)
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {},
+        {"only": None},
+        {"require_parameters": False},
+        {"sort": "price"},
+        {"require_parameters": True, "only": None},
+        {"require_parameters": True, "order": [VENICE]},
+        {"require_parameters": True, "ignore": [PARASAIL]},
+        {"require_parameters": True, "quantizations": ["fp8"]},
+    ],
+    ids=["empty", "only-null", "no-require", "sort", "only-null-beside", "order", "ignore", "quantizations"],
+)
+def test_organic_is_the_one_closed_request_and_every_other_shape_is_another_routing(routing):
+    """Organic is ``{"require_parameters": true}`` and nothing else (ADR 0009)."""
+    result = read(cell(requested_provider=routing), regime=pr.Regime.ORGANIC)
 
-    assert result.n == 29
-    assert result.n_other_regime == 0
+    assert (result.n, result.n_unknown_regime, result.n_other_regime) == (0, 0, 29)
+
+
+def test_the_organic_request_on_another_server_is_counted_in_no_organic_cell():
+    """No server but OpenRouter applies the ``provider`` object (ADR 0009, #473 (c))."""
+    rows = cell(requested_provider=ORGANIC) + cell(4, requested_provider=ORGANIC, llm_server="groq")
+
+    organic = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 4)
+
+
+def test_a_forced_pin_on_another_server_is_not_a_forced_pin():
+    """Whatever the request holds, another server's call is another routing."""
+    result = read(cell(llm_server="groq"))
+
+    assert (result.n, result.n_unknown_regime, result.n_other_regime) == (0, 0, 29)
 
 
 def test_attempts_on_another_channel_are_another_cell():
@@ -1350,20 +1500,36 @@ def test_with_no_planted_pin_the_control_is_unchecked_not_run_or_passed():
     assert control(rows).outcome is pr.ControlOutcome.ATTRIBUTION_UNCHECKED
 
 
-def test_the_control_reads_a_call_that_sent_no_provider_object_as_organic():
+def test_the_control_reads_a_call_that_sent_no_provider_object_as_another_routing():
     """
-    Every organic row here is SQL NULL, a call that sent no ``provider``
-    object. Read as an unknown regime, the control would be *not run* (#439).
-    The trade: such a call did not send ``require_parameters``, and it pools
-    with calls that did (#473).
+    SQL NULL is a call that sent no ``provider`` object, and so no
+    ``require_parameters``: another routing, not organic (ADR 0009, which
+    reverses #439's reading). Parasail's NULL rows, two of them structure
+    failures, are in no rate, and are counted as another routing.
     """
-    rows = PLANTED + organic(PARASAIL, 2, status="STRUCTURE_PROBLEM", requested_provider=None) + organic(PARASAIL, 2, requested_provider=None) + organic(VENICE, 4, requested_provider=None) + organic(CORE, 3, requested_provider=None) + organic(CORE, 1, status="STRUCTURE_PROBLEM", requested_provider=None)
+    rows = (
+        PLANTED
+        + organic(PARASAIL, 2, status="STRUCTURE_PROBLEM", requested_provider=None)
+        + organic(PARASAIL, 1, status="STRUCTURE_PROBLEM") + organic(PARASAIL, 3)
+        + organic(VENICE, 4) + organic(CORE, 4)
+    )
 
     result = control(rows)
 
     assert result.outcome is pr.ControlOutcome.AGREES
-    assert result.rates == {PARASAIL: (2, 4), VENICE: (0, 4), CORE: (1, 4)}
-    assert result.n_unknown_regime == 0
+    assert result.rates == {PARASAIL: (1, 4), VENICE: (0, 4), CORE: (0, 4)}
+    assert (result.n_unknown_regime, result.n_other_routing) == (0, 2)
+
+
+def test_the_control_counts_the_organic_request_on_another_server_in_no_rate():
+    """No server but OpenRouter applies the ``provider`` object (ADR 0009, #473 (c))."""
+    rows = PLANTED + organic(PARASAIL, 4, llm_server="groq") + organic(VENICE, 4) + organic(CORE, 4)
+
+    result = control(rows)
+
+    assert result.outcome is pr.ControlOutcome.NOT_RUN
+    assert result.unserved == (PARASAIL,)
+    assert (result.n_unknown_regime, result.n_other_routing) == (0, 4)
 
 
 def test_an_empty_only_on_the_reference_is_an_unknown_regime_and_does_not_run_the_control():
@@ -1468,8 +1634,10 @@ def words(quote: str) -> int:
     return len(quote.split())
 
 
-def served(case_id, *, status="OK", seq=1, call="new", routing=ORGANIC, provider=VENICE, http=200):
-    return (uuid.uuid4() if call == "new" else call, seq, case_id, status, routing, provider, http, None)
+def served(
+    case_id, *, status="OK", seq=1, call="new", server="openrouter", routing=ORGANIC, provider=VENICE, http=200
+):
+    return (uuid.uuid4() if call == "new" else call, seq, case_id, status, server, routing, provider, http, None)
 
 
 def test_failure_against_difficulty_reads_attempts_with_their_call_case():
@@ -1477,15 +1645,17 @@ def test_failure_against_difficulty_reads_attempts_with_their_call_case():
     The id is ``llm_call.call_id``, the call row's, and not the attempt's
     (#471 round 1, G1). An attempt naming a call whose row never landed has
     every call column NULL from the join, and with the attempt's own id it
-    reached the regime read as a call that sent no provider object: organic
-    ``n_no_case``, or forced ``n_other_regime``. With the call row's id it
+    reached the regime read as a recorded call: under #439 organic
+    ``n_no_case``, and since ADR 0009 ``n_other_regime`` in either regime,
+    which is a count of the wrong thing all the same. With the call row's id it
     arrives with none, and the shaping counts it under ``n_unattributed``.
     The shaping cannot tell the two apart from what it is given, so this
     statement is where the decision is pinned.
     """
     assert sql(pr.difficulty_attempts([RUN])) == (
         "SELECT llm_call.call_id, llm_attempt.seq, llm_call.case_id, llm_call.status, "
-        "llm_call.requested_provider, llm_attempt.served_provider, llm_attempt.http_status, "
+        "llm_call.llm_server, llm_call.requested_provider, llm_attempt.served_provider, "
+        "llm_attempt.http_status, "
         "llm_attempt.error_type \n"
         "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id \n"
         "WHERE llm_attempt.run_id IN (__[POSTCOMPILE_run_id_1]) "
@@ -1511,7 +1681,7 @@ def test_failures_are_pooled_across_providers_per_case_in_difficulty_order():
 
 def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     rows = [
-        (None, 1, None, None, None, None, 200, None),
+        (None, 1, None, None, None, None, None, 200, None),
         served("gdpr_art5_case1", routing={"only": VENICE}),
         served("gdpr_art5_case1", routing={"only": [VENICE], "allow_fallbacks": False}),
         served("gdpr_art5_case1", provider=None, http=None),
@@ -1530,18 +1700,28 @@ def test_every_excluded_attempt_is_counted_once_under_its_first_ground():
     assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
 
 
-def test_difficulty_reads_a_call_that_sent_no_provider_object_as_organic():
+def test_difficulty_reads_a_call_that_sent_no_provider_object_as_another_routing():
     """
-    SQL NULL is a call that sent no ``provider`` object (#439). The trade: it
-    did not send ``require_parameters``, and it pools with calls that did
-    (#473).
+    SQL NULL is a call that sent no ``provider`` object, and so no
+    ``require_parameters``: another routing, not organic (ADR 0009, which
+    reverses #439's reading). It is not in the organic point's n.
     """
-    rows = [served("gdpr_art5_case1", routing=None)]
+    rows = [served("gdpr_art5_case1", routing=None), served("gdpr_art5_case1")]
 
     result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
 
     assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
-    assert (result.n_unknown_regime, result.n_other_regime) == (0, 0)
+    assert (result.n_unknown_regime, result.n_other_regime) == (0, 1)
+
+
+def test_difficulty_counts_the_organic_request_on_another_server_as_another_routing():
+    """No server but OpenRouter applies the ``provider`` object (ADR 0009, #473 (c))."""
+    rows = [served("gdpr_art5_case1", server="groq"), served("gdpr_art5_case1")]
+
+    result = pr.shape_failure_by_difficulty(rows, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
+
+    assert result.points == (pr.DifficultyPoint("gdpr_art5_case1", 3, 1, 0),)
+    assert (result.n_unknown_regime, result.n_other_regime) == (0, 1)
 
 
 def test_difficulty_counts_an_empty_only_as_an_unknown_regime_until_observed():

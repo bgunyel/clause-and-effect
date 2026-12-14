@@ -504,10 +504,12 @@ def shape_bypass(rows: Iterable[tuple[Any, ...]]) -> Bypass:
 @dataclass(frozen=True)
 class VarianceGroup:
     """
-    The distinct served providers of one ``(run_id, model, only)`` group.
+    The distinct served providers of one ``(run_id, model, routing, only)``
+    group.
 
     ``k`` is the number of distinct providers ``only`` named, or ``None`` when
-    the calls sent no ``only``. With no ``k`` there is no pin to verify, so
+    no ``only`` was in force: the calls sent none, or sent one to a server
+    that does not apply it (:func:`_group_key`). With no ``k`` there is no pin to verify, so
     ``within_k`` and ``subset_of_only`` are ``None`` and not ``True``.
 
     ``subset_of_only`` compares **verbatim** strings. ``served_provider`` is
@@ -529,28 +531,33 @@ class VarianceGroup:
 class ProviderVariance:
     """
     ``COUNT(DISTINCT served_provider)`` per ``(run_id, model)``, partitioned by
-    ``only``'s contents, so that a pin in force is verified and not merely
-    configured (#7 §5).
+    the routing the calls asked for, so that a pin in force is verified and not
+    merely configured (#7 §5).
 
-    The key is ``(run_id, model, only)``. ``model`` is ``llm_call.model``, the
-    ``ModelNames`` value, as an acceptance cell reads it. ``only`` is the sorted
-    distinct providers the calls sent, or ``None`` for routing with no ``only``.
-    The partition is on ``only``'s **contents**, not on whether the key is
-    present, since production sends ``only`` too once a pin ships (#7 §3). Its
-    order and the other routing keys do not split a group.
+    The key is ``(run_id, model, routing, only)``. ``model`` is
+    ``llm_call.model``, the ``ModelNames`` value, as an acceptance cell reads
+    it. ``routing`` is :func:`_routing`'s class, ``"forced"``, ``"organic"`` or
+    ``"other"``, the one every regime read takes (#473, ADR 0009). So a forced
+    pin and a one-provider ``only`` that allows fallbacks are two groups, and
+    so are organic and another routing with no ``only``, a NULL request among
+    it. ``only`` is the sorted distinct providers the calls sent, or ``None``
+    for routing with no ``only``: on its **contents**, not on whether the key
+    is present, since production sends ``only`` too once a pin ships (#7 §3).
+    Within *other*, every shape with the same ``only`` shares a group: NULL,
+    ``{}``, a call on another server. The class keeps them out of organic and
+    forced, which is what a verdict here is read against; their spread is
+    reported, never a pin's verification.
 
     Excluded, each attempt once, under the first ground in this order:
 
     - ``n_unattributed``: no call row to reach the model through. That is a
       bypass, which the bypass read reports, or a call write that has not
       landed.
-    - ``n_unknown_regime``: ``requested_provider`` holds no readable ``only``
-      (see ``_only_of``), so what the call asked for is not known. A null
-      request is not one of them: it is a call that sent no ``provider``
-      object, which is organic routing, grouped with requests that sent
-      ``require_parameters`` (a trade ``_only_of`` states, #473). An empty
-      ``only`` is one, because what OpenRouter does with it has not been
-      observed (#439).
+    - ``n_unknown_regime``: an OpenRouter call whose ``requested_provider``
+      holds no readable ``only`` (see ``_only_of``), so what it asked for is
+      not known. A null request is not one: it is another routing, in a group
+      of its own (ADR 0009). An empty ``only`` is one, because what OpenRouter
+      does with it has not been observed (#439).
     - ``n_headerless``: the request did not carry the header. Under it,
       ``served_provider`` may be read from the body alone, a different
       observation state, so the two conditions are not pooled.
@@ -558,7 +565,7 @@ class ProviderVariance:
       no-response attempt or an error body.
     """
 
-    groups: dict[tuple[Any, str, tuple[str, ...] | None], VarianceGroup]
+    groups: dict[tuple[Any, str, str, tuple[str, ...] | None], VarianceGroup]
     n_unattributed: int
     n_unknown_regime: int
     n_headerless: int
@@ -567,8 +574,9 @@ class ProviderVariance:
 
 def provider_variance() -> Select:
     """
-    Attempts grouped by run, call model, routing request, header condition and
-    served provider, all raw.
+    Attempts grouped by run, call model, server, routing request, header
+    condition and served provider, all raw. The server is selected because the
+    regime is read off it as well as the request (ADR 0009).
 
     *Header carried* and ``only``'s contents are left to the shaping, because
     each is an expression with a bind parameter. A parameter in both the
@@ -583,6 +591,7 @@ def provider_variance() -> Select:
             attempt.run_id,
             unattributed.label("unattributed"),
             call.model,
+            call.llm_server,
             call.requested_provider,
             attempt.metadata_header,
             attempt.served_provider,
@@ -595,6 +604,7 @@ def provider_variance() -> Select:
             attempt.run_id,
             unattributed,
             call.model,
+            call.llm_server,
             call.requested_provider,
             attempt.metadata_header,
             attempt.served_provider,
@@ -607,56 +617,38 @@ def provider_variance() -> Select:
 # routing with no `only`, a SQL NULL request among it.
 _UNREADABLE = object()
 
+# The `llm_server` an OpenRouter call is recorded under: `LlmServers.OPENROUTER`'s
+# value, which the recorder writes, spelt as the column holds it. A literal, as
+# `sweep.LLM_SERVER` is, so the repository layer takes no import of `ai_common`.
+OPENROUTER = "openrouter"
+
+# The sole key of the one request organic routing is, `{"require_parameters":
+# true}`, what every config sends today (`llm_config.py`, `model_args`).
+# `_routing` compares its value with `is True`, because
+# `{"require_parameters": 1} == {"require_parameters": True}` in Python.
+_REQUIRE_PARAMETERS = "require_parameters"
+
 
 def _only_of(requested_provider: Any) -> Any:
     """
     ``only``'s contents as a sorted tuple of distinct names, ``None`` when the
     request sent no ``only``, or ``_UNREADABLE``.
 
-    Every read that classifies a regime takes ``only`` from this function and
-    from nothing else, the pin read included, so no two of them can disagree
-    on an unreadable, a null or an empty ``only`` (#439). ``only`` is not the
-    whole regime. ``pin_read._routing`` also reads ``allow_fallbacks``, which
-    separates a forced pin from another routing, and the pin read, the
-    positive control and the difficulty read classify through it. Provider
-    variance and joint refusal read ``only`` alone. So
-    ``{"only": ["Venice"], "allow_fallbacks": false}`` and
-    ``{"only": ["Venice"]}`` are one variance group but forced and other in
-    the pin read. That is older than #439 and is #473's.
+    Every read takes ``only`` from this function and from nothing else, and
+    takes the regime from :func:`_routing`, which reads ``only`` here, so no
+    two reads can disagree on an unreadable, a null or an empty ``only``
+    (#439), nor on the regime as a whole (#473, ADR 0009).
 
-    **SQL NULL is organic routing, not an unknown regime.** The recorder is
-    the column's only writer and copies ``model_args["provider"]`` as the
-    config holds it, ``model_args["provider"]`` reaches the request body as
-    ``provider``, and nothing else puts a ``provider`` object on the request.
-    ``model_args`` is not the body as a whole: ``get_llm`` pops
-    ``temperature``, ``top_p`` and ``reasoning_effort`` and rebuilds them, so
-    ``reasoning_effort`` arrives as ``reasoning.effort``. The ``provider`` step
-    is observed, not only read off the code:
-    ``scripts/probe_wire_params.py`` kept the wire body of
-    8 of 8 panelists on both channels, each carrying ``"provider":
-    {"require_parameters": true}``, and its control, one entry with
-    ``provider`` removed from ``model_args``, sent a body with none
-    (``docs/dev-log/devlog_2026-08-25_session-1.md``, item 2). That is the
-    judge's construction path on OpenRouter; the recorder's copy is still
-    code-read. So NULL is a call that sent none, which is routing with no
-    ``only``. Nor is an older row NULL for want of recording: the column was
-    created in ``b54661c`` (migration ``f5c1763874f3``), nothing outside
-    ``src/db/`` wrote call rows until the recorder arrived in ``321ad90`` an
-    hour later, and the recorder wrote the column from that commit on (#439,
-    decision 1).
-
-    **That is a trade too.** Organic pools every request with no ``only``, so
-    NULL now pools with ``{"require_parameters": true}``, the request every
-    config sends (``llm_config.py``, ``model_args``). A call that sent no
-    ``provider`` object did not send ``require_parameters``, so it could be
-    routed to a provider that ignores ``response_format`` and answers in
-    prose, which is the failure that constraint keeps out. Before #439 such a
-    call was refused as an unknown regime. No row should be NULL: the config
-    has sent the object since ``b2c92df`` (2026-08-23), before the recorder's
-    ``321ad90`` (2026-08-26); ``git log -S`` finds it added once and never
-    removed; and the recorder is the only writer. That is derived from
-    history, not counted in the table.
-    Whether organic should split on ``require_parameters`` is #473's.
+    ``None`` is not organic. It says only that the request named no ``only``:
+    SQL NULL, ``{}`` and ``{"require_parameters": true}`` all return it, and
+    :func:`_routing` tells them apart. The recorder is the column's only
+    writer and copies ``model_args["provider"]`` as the config holds it, so a
+    NULL request is a call that sent no ``provider`` object, and with it no
+    ``require_parameters``. ``scripts/probe_wire_params.py`` observed that
+    step on the wire: 8 of 8 panelists' bodies carried ``"provider":
+    {"require_parameters": true}``, and its control, with ``provider``
+    removed from ``model_args``, sent none
+    (``docs/dev-log/devlog_2026-08-25_session-1.md``, item 2).
 
     Unreadable is a request that is neither NULL nor an object, an ``only``
     that is not a list of strings, and an **empty** ``only``.
@@ -683,24 +675,116 @@ def _only_of(requested_provider: Any) -> Any:
     return tuple(sorted(set(only)))
 
 
+class _Routing(Enum):
+    """
+    The four routings a call can have asked for. Every regime read classifies
+    through :func:`_routing` and nothing else (#473, ADR 0009).
+    """
+
+    FORCED = "forced"
+    ORGANIC = "organic"
+    OTHER = "other"
+    UNKNOWN = "unknown"
+
+
+def _routing(llm_server: Any, requested_provider: Any) -> tuple[_Routing, str | None]:
+    """
+    The routing a call asked for, and for a measurement pin the provider pinned.
+
+    Read off the server and the **whole** request, not off ``only`` alone
+    (#473, ADR 0009), in this order:
+
+    - **another routing** for any server but OpenRouter, whatever the request
+      holds, an unreadable one included: no other server applies the
+      ``provider`` object, so what it says was never in force.
+    - **unknown regime** for a request ``_only_of`` cannot read, an empty
+      ``only`` among them (#439).
+    - **forced** for ``only`` naming exactly one provider with
+      ``allow_fallbacks`` false, as §6 plants it (unchanged by #473).
+    - **organic** for the request every config sends,
+      ``{"require_parameters": true}``, and nothing else: an object whose sole
+      key is ``require_parameters``, holding JSON ``true``. A closed shape, not
+      "no ``only``, ``order`` or ``ignore``", because OpenRouter's ``provider``
+      object has other keys that narrow the pool (``quantizations``,
+      ``data_collection``, ``max_price``, ``zdr``), and an open rule would pool
+      each of them into organic.
+    - **another routing** for everything else: SQL NULL, ``{}``, any request
+      without ``require_parameters`` true, ``order``, ``ignore`` or any other
+      key beside it, a config pin of two or more providers, and a
+      one-provider ``only`` that allows fallbacks.
+
+    **The trade, and a reversal.** #439 and #471 read a NULL request as
+    organic. It is another routing now: a call that sent no ``provider``
+    object did not send ``require_parameters``, so OpenRouter could route it
+    to a provider that ignores ``response_format``, whose prose reply is a
+    ``STRUCTURE_PROBLEM``, the rate the acceptance reads measure. Pooled into
+    organic it would be a second condition in one rate. It is counted as
+    another routing, never refused as an unknown regime, so it blocks only
+    the pin reads it touches: served, the cell of the provider that served
+    it; not served, every cell of its family, since nothing places it
+    (ADR 0009). No recorded row should be NULL or another shape
+    today: every config is OpenRouter and sends the organic request, and the
+    recorder is the column's only writer. That is derived from the code and
+    its history, not counted in the table.
+    """
+    if llm_server != OPENROUTER:
+        return _Routing.OTHER, None
+    only = _only_of(requested_provider)
+    if only is _UNREADABLE:
+        return _Routing.UNKNOWN, None
+    if only is not None:
+        if len(only) == 1 and requested_provider.get("allow_fallbacks") is False:
+            return _Routing.FORCED, only[0]
+        return _Routing.OTHER, None
+    if (
+        isinstance(requested_provider, dict)
+        and requested_provider.keys() == {_REQUIRE_PARAMETERS}
+        and requested_provider[_REQUIRE_PARAMETERS] is True
+    ):
+        return _Routing.ORGANIC, None
+    return _Routing.OTHER, None
+
+
+def _group_key(llm_server: Any, requested_provider: Any) -> tuple[str, tuple[str, ...] | None] | None:
+    """
+    The ``(routing, only)`` a call's attempts are grouped by, or ``None`` for
+    an unknown regime.
+
+    ``routing`` is :func:`_routing`'s class. ``only`` is the ``only`` in
+    force: read off an OpenRouter request, and ``None`` for a call to any
+    other server, since no other server applies the ``provider`` object and a
+    pin sent to one was never in force. Provider variance and joint refusal
+    key their groups on this, and the pin read asks it whether another
+    routing's ``only`` names the cell, so no two of them disagree on which
+    ``only`` a call ran under.
+    """
+    kind, _ = _routing(llm_server, requested_provider)
+    if kind is _Routing.UNKNOWN:
+        return None
+    if kind is _Routing.OTHER and llm_server != OPENROUTER:
+        return kind.value, None
+    return kind.value, _only_of(requested_provider)
+
+
 def shape_provider_variance(rows: Iterable[tuple[Any, ...]]) -> ProviderVariance:
-    served: dict[tuple[Any, str, tuple[str, ...] | None], dict[str, int]] = {}
+    served: dict[tuple[Any, str, str, tuple[str, ...] | None], dict[str, int]] = {}
     n_unattributed = n_unknown_regime = n_headerless = n_no_served_provider = 0
-    for run_id, unattributed, model, requested_provider, header, provider, n in rows:
+    for run_id, unattributed, model, llm_server, requested_provider, header, provider, n in rows:
         if unattributed:
             n_unattributed += n
-        elif _only_of(requested_provider) is _UNREADABLE:
+        elif (routing := _group_key(llm_server, requested_provider)) is None:
             n_unknown_regime += n
         elif header not in HEADER_CARRIED:
             n_headerless += n
         elif provider is None:
             n_no_served_provider += n
         else:
-            counts = served.setdefault((run_id, model, _only_of(requested_provider)), {})
+            key = (run_id, model, *routing)
+            counts = served.setdefault(key, {})
             counts[provider] = counts.get(provider, 0) + n
     groups = {}
     for key, counts in served.items():
-        only = key[2]
+        only = key[3]
         providers = tuple(sorted(counts))
         k = None if only is None else len(only)
         groups[key] = VarianceGroup(
@@ -763,9 +847,11 @@ class JointRefusal:
     never a retry we made, so this counts chains, which are attempts, and never
     calls.
 
-    The key is ``(model, only, candidate_set)``. ``model`` is
-    ``llm_call.model``. ``only`` is partitioned on its contents, as in
-    :class:`ProviderVariance`, so forced and organic chains never pool. The
+    The key is ``(model, routing, only, candidate_set)``. ``model`` is
+    ``llm_call.model``. ``routing`` and ``only`` are
+    :class:`ProviderVariance`'s, read through the one classifier, so forced,
+    organic and another routing never pool, and a forced pin never pools with
+    a one-provider ``only`` that allows fallbacks (#473, ADR 0009). The
     candidate set is sorted. Provider names are compared verbatim, and the
     chain's ``provider_name`` is the same display name ``served_provider``
     records.
@@ -773,8 +859,8 @@ class JointRefusal:
     Excluded, each attempt once, under the first ground in this order:
     ``n_unattributed`` (no call row), ``n_unknown_regime`` (no readable
     ``only``, an empty one included, as in :class:`ProviderVariance`; a null
-    ``requested_provider`` is organic, the trade ``_only_of`` states, and is
-    not counted here), ``n_unswept``
+    ``requested_provider`` is another routing, read in a group of its own,
+    and is not counted here), ``n_unswept``
     (``enriched_at`` null, since the chain is phase 2), ``n_no_chain`` (swept
     and no chain, or an empty one), ``n_unreadable_chain`` (not a list of
     objects each with a string ``provider_name`` and an integer ``status``),
@@ -790,7 +876,7 @@ class JointRefusal:
     exclusion at 0 (#438 round 1, W2).
     """
 
-    groups: dict[tuple[str, tuple[str, ...] | None, tuple[str, ...]], RefusalCount]
+    groups: dict[tuple[str, str, tuple[str, ...] | None, tuple[str, ...]], RefusalCount]
     n_read: int
     n_unattributed: int
     n_unknown_regime: int
@@ -802,7 +888,8 @@ class JointRefusal:
 
 def joint_refusal() -> Select:
     """
-    Attempts grouped by call model, routing request, swept state and chain.
+    Attempts grouped by call model, server, routing request, swept state and
+    chain.
 
     Identical chains collapse into one row with its count, and every other
     column is raw for the reason :func:`provider_variance` gives.
@@ -815,6 +902,7 @@ def joint_refusal() -> Select:
         select(
             unattributed.label("unattributed"),
             call.model,
+            call.llm_server,
             call.requested_provider,
             unswept.label("unswept"),
             attempt.routing_chain,
@@ -824,7 +912,12 @@ def joint_refusal() -> Select:
             LlmAttempt.__table__.outerjoin(LlmCall.__table__, call.call_id == attempt.call_id)
         )
         .group_by(
-            unattributed, call.model, call.requested_provider, unswept, attempt.routing_chain
+            unattributed,
+            call.model,
+            call.llm_server,
+            call.requested_provider,
+            unswept,
+            attempt.routing_chain,
         )
     )
 
@@ -919,15 +1012,15 @@ def shape_joint_refusal(
     ``n_no_candidate_set``.
     """
     named = validate_candidate_sets(candidate_sets)
-    counts: dict[tuple[str, tuple[str, ...] | None, tuple[str, ...]], list[int]] = {}
+    counts: dict[tuple[str, str, tuple[str, ...] | None, tuple[str, ...]], list[int]] = {}
     n_unattributed = n_unknown_regime = n_unswept = n_no_chain = n_unreadable = 0
     n_no_candidate_set = n_read = 0
-    for unattributed, model, requested_provider, unswept, chain, n in rows:
+    for unattributed, model, llm_server, requested_provider, unswept, chain, n in rows:
         if unattributed:
             n_unattributed += n
             continue
-        only = _only_of(requested_provider)
-        if only is _UNREADABLE:
+        routing = _group_key(llm_server, requested_provider)
+        if routing is None:
             n_unknown_regime += n
             continue
         if unswept:
@@ -945,7 +1038,7 @@ def shape_joint_refusal(
             continue
         n_read += n
         for members in named[model]:
-            tally = counts.setdefault((model, only, members), [0, 0, 0])
+            tally = counts.setdefault((model, *routing, members), [0, 0, 0])
             if all(member in refused for member in members):
                 tally[0] += n
                 if all(refused[member] for member in members):
