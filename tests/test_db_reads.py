@@ -404,7 +404,7 @@ def test_no_bypass_over_no_attempts_is_told_apart_from_no_bypass_over_some():
 
 
 # --------------------------------------------------------------------------
-# The routing a call asked for: one classifier for every regime read (#473)
+# The routing a call asked for: one classifier for every regime read (ADR 0009)
 # --------------------------------------------------------------------------
 
 
@@ -809,7 +809,7 @@ def test_a_5xx_is_not_a_refusal():
 
 
 def test_forced_and_organic_chains_are_never_pooled():
-    """Partitioned on ``only``'s contents, as the variance read is."""
+    """Partitioned on the routing class and ``only``'s contents, as the variance read is."""
     forced = {"only": ["Venice"], "allow_fallbacks": False, "require_parameters": True}
     rows = [
         (False, MINIMAX, "openrouter", ORGANIC, False, [entry("Venice", 429), entry("Baidu", 200)], 1),

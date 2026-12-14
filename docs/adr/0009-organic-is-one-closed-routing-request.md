@@ -16,9 +16,10 @@ the positive control measure. A read that mixed calls with and without it
 would pool two conditions into one rate. The pre-registration says
 observations of different conditions never pool.
 
-No recorded row is affected today. Every config is `LlmServers.OPENROUTER` and
-sends `{"require_parameters": true}`, and the recorder is the column's only
-writer. The exposure is future.
+No recorded row should be affected today. Every config is
+`LlmServers.OPENROUTER` and sends `{"require_parameters": true}`, and the
+recorder is the column's only writer. That is derived from the code and its
+history, not counted in the table. The exposure is future.
 
 ## Decision
 
@@ -85,7 +86,10 @@ not make the whole family inadmissible the way an unknown regime does.
   server, all with no `only`, share one *other* group per run and model, or
   per model. That group is reported, but nothing verifies a pin against it.
   A call on another server is keyed with `only` as `None`, because a pin it
-  carried was never in force.
+  carried was never in force. The pin read asks the same key, `_group_key`,
+  whether another routing's `only` names its cell, so such a pin touches a
+  cell only by being served on it, and no two reads disagree on which `only`
+  a call ran under.
 - **The server comes before the request.** A non-OpenRouter call with an
   unreadable request is another routing, not an unknown regime. That follows
   (c)'s "whatever its request holds". It also keeps a call to a server that

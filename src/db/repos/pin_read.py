@@ -48,7 +48,7 @@ from src.db.capture.response import HOISTED_PERMASLUG
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
-from src.db.repos.reads import HEADER_CARRIED, _only_of, _routing, _Routing, canonical_name
+from src.db.repos.reads import HEADER_CARRIED, _group_key, _routing, _Routing, canonical_name
 
 # --------------------------------------------------------------------------
 # The statistics
@@ -1207,13 +1207,13 @@ def shape_pin_read(
         if a.served_provider == d.provider or pinned == d.provider:
             return True
         if kind is _Routing.OTHER:
-            # ``only`` through the one reader, as every read here takes it
-            # (#471 round 4, G6). OTHER is not always a pin since ADR 0009: a
-            # null request or ``{}`` names no ``only``, and a request to
-            # another server may be one ``_only_of`` cannot read. Only a tuple
-            # of names is a membership question.
-            only = _only_of(a.requested_provider)
-            return isinstance(only, tuple) and d.provider in only
+            # The ``only`` in force, through the key provider variance and
+            # joint refusal group by (#471 round 4, G6; ADR 0009). OTHER is
+            # not always a pin: a null request or ``{}`` names no ``only``,
+            # and a pin sent to another server was never in force, so both
+            # read ``None`` here and touch the cell only by being served on it.
+            _, only = _group_key(a.llm_server, a.requested_provider)
+            return only is not None and d.provider in only
         return False
 
     n_unknown_regime = sum(kind is _Routing.UNKNOWN for _, kind, _ in family)
@@ -1702,9 +1702,9 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
     and a NULL ``requested_provider`` read as a recorded one is a call that
     sent no provider object, a routing it never asked for (#471 round 1, G1;
     ADR 0009). Selecting the call row's id makes such an orphan arrive with no
-    id, so the shaping counts it
-    with the bypasses under ``n_unattributed`` before it reads any call
-    column, which is how ``reads.py`` derives ``unattributed``.
+    id, so the shaping counts it with the bypasses under ``n_unattributed``
+    before it reads any call column, which is how ``reads.py`` derives
+    ``unattributed``.
     """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c

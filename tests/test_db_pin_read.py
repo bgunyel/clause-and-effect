@@ -761,7 +761,24 @@ def test_another_routing_that_never_touched_the_cell_is_not_counted_against_it()
     assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
 
 
+def test_a_pin_sent_to_another_server_touches_no_cell_by_naming_it():
+    """
+    No server but OpenRouter applies the ``provider`` object, so a pin sent to
+    one was never in force, as provider variance reads it (ADR 0009). Served
+    by Parasail, it is not Venice's cell's concern, whatever ``only`` named.
+    """
+    to_groq = {"only": [VENICE], "allow_fallbacks": False}
+    rows = cell(requested_provider=ORGANIC) + cell(
+        3, llm_server="groq", requested_provider=to_groq, served_provider=PARASAIL
+    )
+
+    organic = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
+
+
 def test_null_routing_alone_never_reaches_an_organic_cell():
+    """SQL NULL is another routing, never organic (ADR 0009)."""
     organic = read(cell(requested_provider=None), regime=pr.Regime.ORGANIC)
     forced = read(cell(requested_provider=None))
 
@@ -1418,6 +1435,7 @@ def test_the_control_reads_a_call_that_sent_no_provider_object_as_another_routin
 
     result = control(rows)
 
+    assert result.outcome is pr.ControlOutcome.AGREES
     assert result.rates == {PARASAIL: (1, 4), VENICE: (0, 4), CORE: (0, 4)}
     assert (result.n_unknown_regime, result.n_other_routing) == (0, 2)
 

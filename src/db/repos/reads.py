@@ -508,7 +508,8 @@ class VarianceGroup:
     group.
 
     ``k`` is the number of distinct providers ``only`` named, or ``None`` when
-    the calls sent no ``only``. With no ``k`` there is no pin to verify, so
+    no ``only`` was in force: the calls sent none, or sent one to a server
+    that does not apply it (:func:`_group_key`). With no ``k`` there is no pin to verify, so
     ``within_k`` and ``subset_of_only`` are ``None`` and not ``True``.
 
     ``subset_of_only`` compares **verbatim** strings. ``served_provider`` is
@@ -621,10 +622,11 @@ _UNREADABLE = object()
 # `sweep.LLM_SERVER` is, so the repository layer takes no import of `ai_common`.
 OPENROUTER = "openrouter"
 
-# The one request organic routing is: what every config sends today
-# (`llm_config.py`, `model_args`). Compared key by key and with `is True`,
-# because `{"require_parameters": 1} == {"require_parameters": True}` in Python.
-_ORGANIC_KEY = "require_parameters"
+# The sole key of the one request organic routing is, `{"require_parameters":
+# true}`, what every config sends today (`llm_config.py`, `model_args`).
+# `_routing` compares its value with `is True`, because
+# `{"require_parameters": 1} == {"require_parameters": True}` in Python.
+_REQUIRE_PARAMETERS = "require_parameters"
 
 
 def _only_of(requested_provider: Any) -> Any:
@@ -718,8 +720,10 @@ def _routing(llm_server: Any, requested_provider: Any) -> tuple[_Routing, str | 
     ``STRUCTURE_PROBLEM``, the rate the acceptance reads measure. Pooled into
     organic it would be a second condition in one rate. It is counted as
     another routing, never refused as an unknown regime, so it blocks no read
-    it does not touch. No recorded row is NULL or another shape today, so no
-    read's number moves.
+    it does not touch. No recorded row should be NULL or another shape
+    today: every config is OpenRouter and sends the organic request, and the
+    recorder is the column's only writer. That is derived from the code and
+    its history, not counted in the table.
     """
     if llm_server != OPENROUTER:
         return _Routing.OTHER, None
@@ -732,22 +736,30 @@ def _routing(llm_server: Any, requested_provider: Any) -> tuple[_Routing, str | 
         return _Routing.OTHER, None
     if (
         isinstance(requested_provider, dict)
-        and requested_provider.keys() == {_ORGANIC_KEY}
-        and requested_provider[_ORGANIC_KEY] is True
+        and requested_provider.keys() == {_REQUIRE_PARAMETERS}
+        and requested_provider[_REQUIRE_PARAMETERS] is True
     ):
         return _Routing.ORGANIC, None
     return _Routing.OTHER, None
 
 
-def _routing_key(llm_server: Any, requested_provider: Any) -> tuple[str, tuple[str, ...] | None]:
+def _group_key(llm_server: Any, requested_provider: Any) -> tuple[str, tuple[str, ...] | None] | None:
     """
-    The ``(routing, only)`` a variance or refusal group is keyed by, for a
-    request :func:`_routing` did not call unknown. ``only`` is read off any
-    readable request, and ``None`` off one sent to another server: there it
-    is no pin that could be verified.
+    The ``(routing, only)`` a call's attempts are grouped by, or ``None`` for
+    an unknown regime.
+
+    ``routing`` is :func:`_routing`'s class. ``only`` is the ``only`` in
+    force: read off an OpenRouter request, and ``None`` for a call to any
+    other server, since no other server applies the ``provider`` object and a
+    pin sent to one was never in force. Provider variance and joint refusal
+    key their groups on this, and the pin read asks it whether another
+    routing's ``only`` names the cell, so no two of them disagree on which
+    ``only`` a call ran under.
     """
     kind, _ = _routing(llm_server, requested_provider)
-    if llm_server != OPENROUTER:
+    if kind is _Routing.UNKNOWN:
+        return None
+    if kind is _Routing.OTHER and llm_server != OPENROUTER:
         return kind.value, None
     return kind.value, _only_of(requested_provider)
 
@@ -758,14 +770,14 @@ def shape_provider_variance(rows: Iterable[tuple[Any, ...]]) -> ProviderVariance
     for run_id, unattributed, model, llm_server, requested_provider, header, provider, n in rows:
         if unattributed:
             n_unattributed += n
-        elif _routing(llm_server, requested_provider)[0] is _Routing.UNKNOWN:
+        elif (routing := _group_key(llm_server, requested_provider)) is None:
             n_unknown_regime += n
         elif header not in HEADER_CARRIED:
             n_headerless += n
         elif provider is None:
             n_no_served_provider += n
         else:
-            key = (run_id, model, *_routing_key(llm_server, requested_provider))
+            key = (run_id, model, *routing)
             counts = served.setdefault(key, {})
             counts[provider] = counts.get(provider, 0) + n
     groups = {}
@@ -1005,10 +1017,10 @@ def shape_joint_refusal(
         if unattributed:
             n_unattributed += n
             continue
-        if _routing(llm_server, requested_provider)[0] is _Routing.UNKNOWN:
+        routing = _group_key(llm_server, requested_provider)
+        if routing is None:
             n_unknown_regime += n
             continue
-        routing = _routing_key(llm_server, requested_provider)
         if unswept:
             n_unswept += n
             continue
