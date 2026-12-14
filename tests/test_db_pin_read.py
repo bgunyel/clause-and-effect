@@ -777,6 +777,87 @@ def test_a_pin_sent_to_another_server_touches_no_cell_by_naming_it():
     assert (organic.n, organic.n_unknown_regime, organic.n_other_regime) == (29, 0, 0)
 
 
+UNPLACED = [
+    ({}, None),
+    (None, None),
+    (ORGANIC, "groq"),
+    ({"only": [VENICE], "allow_fallbacks": False}, "groq"),
+]
+UNPLACED_IDS = ["empty", "null", "organic-on-groq", "pin-on-groq"]
+
+
+def unplaced(routing, server) -> list[tuple]:
+    """Ten unserved attempts of another routing with no ``only`` in force."""
+    fields = {"requested_provider": routing}
+    if server is not None:
+        fields["llm_server"] = server
+    return [unserved(**fields) for _ in range(10)]
+
+
+@pytest.mark.parametrize("routing, server", UNPLACED, ids=UNPLACED_IDS)
+def test_an_unserved_attempt_of_another_routing_with_no_only_in_force_is_counted_by_an_organic_read(
+    routing, server
+):
+    """
+    Served nowhere and naming no ``only`` in force, it cannot be placed, so it
+    touches every cell of its family (#536 round 1, F1). Before #473 a null or
+    ``{}`` one was organic and in the share's A; it is not pooled now, and it
+    is not dropped either: it is another routing, and it declines the pass.
+    """
+    rows = unplaced(routing, server) + cell(requested_provider=ORGANIC)
+
+    result = read(rows, regime=pr.Regime.ORGANIC)
+
+    assert (result.n, result.n_unknown_regime, result.n_other_regime) == (29, 0, 10)
+    assert result.admissibility.regime_uniform is False
+    assert (result.share.non_served, result.share.attempts) == (0, 29)
+    assert result.non_served == {}
+
+
+@pytest.mark.parametrize("routing, server", UNPLACED, ids=UNPLACED_IDS)
+def test_an_unserved_attempt_of_another_routing_with_no_only_in_force_declines_a_forced_pass(
+    routing, server
+):
+    """
+    The same attempt touches a forced cell too. Before #473 a pin sent to groq
+    was read as forced and stopped this cell early; with it dropped from every
+    count the cell read as a passed member (#536 round 1). The trade: a null or
+    ``{}`` one, which was organic and touched no forced cell, now declines one.
+    """
+    rows = unplaced(routing, server) + cell()
+
+    result = read(rows)
+
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.admissibility == holding_all_but("regime_uniform")
+    assert result.n_other_regime == 10
+    assert result.passed is False
+
+
+def test_an_unserved_attempt_whose_only_in_force_leaves_the_cell_out_does_not_touch_it():
+    """Placed by its ``only``: Venice is not in it, so neither read counts it."""
+    rows = [unserved(requested_provider={"only": [PARASAIL, "Baidu"]})]
+
+    organic = read(rows + cell(requested_provider=ORGANIC), regime=pr.Regime.ORGANIC)
+    forced = read(rows + cell())
+
+    assert (organic.n_other_regime, organic.admissibility.regime_uniform) == (0, True)
+    assert (forced.n_other_regime, forced.admissibility) == (0, ALL_HOLD)
+
+
+def test_an_unserved_organic_attempt_does_not_touch_a_forced_cell():
+    """
+    Unchanged by #473: the forced read's A is its own pin's, and an unserved
+    organic attempt is the organic read's, in its A family-wide.
+    """
+    rows = [unserved(requested_provider=ORGANIC) for _ in range(10)] + cell()
+
+    result = read(rows)
+
+    assert (result.n_other_regime, result.admissibility) == (0, ALL_HOLD)
+    assert result.passed is True
+
+
 def test_null_routing_alone_never_reaches_an_organic_cell():
     """SQL NULL is another routing, never organic (ADR 0009)."""
     organic = read(cell(requested_provider=None), regime=pr.Regime.ORGANIC)

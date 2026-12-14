@@ -76,8 +76,21 @@ routing.
 **This reverses #439 and #471's "a NULL `requested_provider` is organic".**
 The trade it makes: a NULL request is no longer pooled into organic. It is
 counted as another routing, and it is not refused as an unknown regime. So in
-the pin read it blocks `regime_uniform` only for a cell it touches. It does
-not make the whole family inadmissible the way an unknown regime does.
+the pin read it blocks `regime_uniform` only for a cell it touches. A served
+one touches the cell of the provider that served it. An unserved one with no
+`only` in force cannot be placed, so it touches every cell of its family,
+forced and organic. That is the pin read's rule for what it cannot tell: not
+knowing is never read as *did not touch*. Read as touching nothing, it fell
+out of every count: it left the organic share's A, as it should, and was
+counted nowhere else, and a forced cell beside unserved pins sent to another
+server read as a passed member (#536 round 1). The cost: an unserved NULL or
+`{}` call, organic before this decision and so no forced cell's concern,
+now declines a forced pass, and one unserved call declines every cell of its
+family. An unserved *organic* attempt still touches no forced cell, because
+it is the organic read's, in its A family-wide. Even unserved, another
+routing is not an unknown regime: it is counted in `n_other_regime`, and a
+served one, or one whose `only` in force leaves the cell out, still blocks no
+cell it did not touch.
 
 ## Consequences
 
@@ -87,9 +100,10 @@ not make the whole family inadmissible the way an unknown regime does.
   per model. That group is reported, but nothing verifies a pin against it.
   A call on another server is keyed with `only` as `None`, because a pin it
   carried was never in force. The pin read asks the same key, `_group_key`,
-  whether another routing's `only` names its cell, so such a pin touches a
-  cell only by being served on it, and no two reads disagree on which `only`
-  a call ran under.
+  whether another routing's `only` names its cell, so such a pin places a
+  call only by where it was served, and no two reads disagree on which `only`
+  a call ran under. Unserved, it is placed nowhere, and it touches every cell
+  of its family.
 - **The server comes before the request.** A non-OpenRouter call with an
   unreadable request is another routing, not an unknown regime. That follows
   (c)'s "whatever its request holds". It also keeps a call to a server that
@@ -114,7 +128,10 @@ not make the whole family inadmissible the way an unknown regime does.
 - **Refuse a whole read once its scope holds a call that did not send
   `require_parameters`.** That would turn a readable, different request into
   an unknown regime, against (d). One stray call would then block every read
-  of its scope, including cells it never touched.
+  of its scope, including cells it never touched. A served call is placed by
+  its provider, and it is not charged to other cells. Only an unserved one
+  with no `only` in force is charged to every cell of its family, because
+  nothing says which it touched.
 - **Read the regime off `only` alone**, which was the state before this
   decision. It pools calls with and without `require_parameters`, and calls
   to servers that do not apply the `provider` object. It also treats

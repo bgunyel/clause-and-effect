@@ -2493,7 +2493,9 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   it; a config pin; and an `only` of one provider that allows fallbacks. #439
   and #471 read a null request as organic, and ADR 0009 reverses that. It is
   counted as another routing, not refused as an unknown regime, so it blocks
-  only what it touches. No recorded row should be null or another shape today,
+  only what it touches: served, the cell of the provider that served it; not
+  served and with no `only` in force, every pin read of its family, forced
+  or organic, since nothing places it (#536 round 1). No recorded row should be null or another shape today,
   since every config is OpenRouter and sends the organic request and the
   recorder is the column's only writer; that is derived, not counted. An empty `only` is not another routing but an unknown regime,
   alongside a request that cannot be read, because what OpenRouter does with

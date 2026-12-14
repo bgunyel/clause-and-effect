@@ -719,8 +719,10 @@ def _routing(llm_server: Any, requested_provider: Any) -> tuple[_Routing, str | 
     to a provider that ignores ``response_format``, whose prose reply is a
     ``STRUCTURE_PROBLEM``, the rate the acceptance reads measure. Pooled into
     organic it would be a second condition in one rate. It is counted as
-    another routing, never refused as an unknown regime, so it blocks no read
-    it does not touch. No recorded row should be NULL or another shape
+    another routing, never refused as an unknown regime, so it blocks only
+    the pin reads it touches: served, the cell of the provider that served
+    it; not served, every cell of its family, since nothing places it
+    (ADR 0009). No recorded row should be NULL or another shape
     today: every config is OpenRouter and sends the organic request, and the
     recorder is the column's only writer. That is derived from the code and
     its history, not counted in the table.

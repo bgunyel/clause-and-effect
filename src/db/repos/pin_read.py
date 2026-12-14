@@ -802,7 +802,12 @@ class Admissibility:
     says that every cause the read had to place could be placed.
 
     - ``regime_uniform``: no attempt that touches the cell in scope was under
-      the other regime or another routing.
+      the other regime or another routing. An attempt touches the cell when
+      the cell's provider served it, was its pin, or is in its ``only`` in
+      force. An unserved attempt of another routing with no ``only`` in force
+      cannot be placed, so it touches every cell of its family, forced or
+      organic (ADR 0009). An unserved *organic* attempt touches no forced
+      cell: it is the organic read's, in its A.
     - ``no_unknown_regime``: no OpenRouter attempt of the ``(model, channel)``
       in scope has a routing request ``reads._only_of`` cannot read, an empty
       ``only`` among them. A null request is not one: it is another routing,
@@ -1208,12 +1213,23 @@ def shape_pin_read(
             return True
         if kind is _Routing.OTHER:
             # The ``only`` in force, through the key provider variance and
-            # joint refusal group by (#471 round 4, G6; ADR 0009). OTHER is
-            # not always a pin: a null request or ``{}`` names no ``only``,
-            # and a pin sent to another server was never in force, so both
-            # read ``None`` here and touch the cell only by being served on it.
+            # joint refusal group by (#471 round 4, G6; ADR 0009). An ``only``
+            # in force places the attempt, served or not.
             _, only = _group_key(a.llm_server, a.requested_provider)
-            return only is not None and d.provider in only
+            if only is not None:
+                return d.provider in only
+            # OTHER is not always a pin: a null request or ``{}`` names no
+            # ``only``, and a pin sent to another server was never in force.
+            # Served, such an attempt is placed by its provider, above. Not
+            # served, nothing places it, so it touches every cell of its
+            # family, in either regime: not knowing is never read as *did not
+            # touch* (#536 round 1, F1). Read as touching nothing it fell out
+            # of every count, and a forced cell beside ten unserved pins sent
+            # to groq read as a passed member. The trade: a null or ``{}``
+            # one, organic before #473 and so no forced cell's concern, now
+            # declines a forced pass. An unserved *organic* attempt still
+            # touches no forced cell: it is the organic read's, in its A.
+            return a.served_provider is None
         return False
 
     n_unknown_regime = sum(kind is _Routing.UNKNOWN for _, kind, _ in family)
