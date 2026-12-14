@@ -455,11 +455,21 @@ class Bypass:
     ``n_attributed`` is the attempts that did have a call. It is what tells
     *nothing bypassed* apart from *nothing was watching*.
 
-    ``n_orphaned`` is the attempts that name a call whose row never landed:
-    ``call_id`` set and no ``llm_call`` row to match it (departure 3a, #474).
-    Such an attempt is not a bypass, since its wrapper ran and only the call
-    write failed, so it is in no group; nor did it have a call, so it is not in
-    ``n_attributed``. Each is counted in exactly one of the three.
+    ``n_orphaned`` is the attempts that name a call with no row: ``call_id``
+    set and no ``llm_call`` row to match it (departure 3a, #474). Such an
+    attempt is not a bypass, since its wrapper ran, so it is in no group; nor
+    did it have a call, so it is not in ``n_attributed``. Each is counted in
+    exactly one of the three.
+
+    The trade the pin read records under ``orphan_clean`` holds here too, and
+    wider. The socket writes an attempt while its request is in flight and the
+    wrapper writes the call only after it returns (``call_log.py``), so the
+    attempts of a call in flight when this is read are counted here, though
+    its row is still to land: ``n_orphaned`` holds the call writes that failed
+    and the ones not yet made, and the rows cannot tell them apart. This read
+    takes no run scope, so that is a call in flight in any process writing the
+    log, not only the caller's. It gates nothing, so it counts the attempt
+    rather than block on it; read it when nothing is running.
     """
 
     groups: dict[tuple[str | None, str | None], int]

@@ -401,10 +401,12 @@ def test_every_nonzero_bypass_group_is_reported_however_small():
 
 def test_an_orphaned_attempt_is_counted_apart_from_the_attributed_and_the_bypassed():
     """
-    An orphan names a call whose row never landed (departure 3a, #474). It is
-    not a bypass, since its wrapper ran, so it is no group; and it did not have
-    a call, so ``n_attributed`` does not count it. It is summed over entry
-    point and slug, which the statement groups it by on the way.
+    An orphan names a call with no row (departure 3a, #474): a call write that
+    failed, or one not yet made for a call in flight, which the rows cannot
+    tell apart. It is not a bypass, since its wrapper ran, so it is no group;
+    and it did not have a call, so ``n_attributed`` does not count it. It is
+    summed over entry point and slug, which the statement groups it by on the
+    way.
     """
     rows = [
         (True, False, "main_dev.py", "minimax/minimax-m3", 1),

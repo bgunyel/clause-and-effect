@@ -2555,8 +2555,8 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   R-g and #34: one declared deadline, and the header carried. The last two
   are failed writes the read does not guess past: `commits_known`, every row
   the read had to place against a cause has a commit to place it by, and
-  `orphan_clean`, no attempt in scope names a call whose row never landed
-  (#474).
+  `orphan_clean`, no attempt in scope names a call with no row (#474), which
+  blocks on a call still in flight as well, by the trade below.
 - **Scope is the caller's runs, and ancestry is git's.** Each read takes
   `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
   and a cause's place against the rows, are read by
@@ -2622,7 +2622,10 @@ Decided here, and flagged on the pull request rather than settled silently:
   `Bypass.n_orphaned`, in no group and not in `n_attributed`. The trade: an
   attempt in a run still in flight, whose call row has not landed *yet*,
   blocks too, because the read cannot tell it from one that never will.
-  Read after the run finishes. There is no `finished_at` gate.
+  Read after the run finishes. There is no `finished_at` gate. The bypass
+  read shares the cause and takes no run scope, so `n_orphaned` counts the
+  attempts of a call in flight in any process; it gates nothing, and is read
+  when nothing is running.
 - **The positive control is not run when no organic call ended on one of the
   named providers**, not only the reference. A comparison that never appeared did not
   create the condition either.

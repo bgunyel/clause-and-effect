@@ -707,8 +707,11 @@ def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
 
 def scope_orphans(run_ids: Collection[uuid.UUID]) -> Select:
     """
-    The attempts in the scope's runs whose call row never landed, by run and
-    by the slug off the request body (#474).
+    The attempts in the scope's runs that name a call with no row, by run and
+    by the slug off the request body (#474). That is a call write that failed,
+    or one not yet made for a call still in flight; the rows cannot tell the
+    two apart, and :class:`Admissibility` records the trade under
+    ``orphan_clean``.
 
     ``llm_attempt.call_id`` has no foreign key (departure 3a), and a call write
     that fails does not raise, so an attempt can name a call that is not there.
@@ -1727,7 +1730,7 @@ class FailureByDifficulty:
 
     Excluded, each attempt once, under the first ground in this order:
     ``n_unattributed`` (no call row: a bypass, or an attempt whose call row
-    never landed, and neither has a case to place),
+    has not landed, and neither has a case to place),
     ``n_unknown_regime``, ``n_other_regime``, ``n_not_served`` (no provider
     served it, so it is in no rate, R-g), ``n_no_case`` (a call with no case,
     such as the product path's), and ``n_unresolved_case`` (an id the pinned

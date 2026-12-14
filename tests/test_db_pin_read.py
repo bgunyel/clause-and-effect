@@ -451,7 +451,7 @@ def test_the_scope_bypass_counts_unwrapped_attempts_by_run_and_slug():
     )
 
 
-def test_the_scope_orphans_count_attempts_whose_call_row_never_landed_by_run_and_slug():
+def test_the_scope_orphans_count_attempts_that_name_a_call_with_no_row_by_run_and_slug():
     """
     An orphan names a call that is not there: ``call_id`` set, no ``llm_call``
     row to match (departure 3a, #474). Scope-wide and not filtered by model,
@@ -576,7 +576,7 @@ def test_a_pass_is_declined_when_only_the_bypass_state_is_not_clean():
     assert result.orphans == {}
 
 
-def test_a_pass_is_declined_when_only_an_attempt_in_scope_names_a_call_that_never_landed():
+def test_a_pass_is_declined_when_only_an_attempt_in_scope_names_a_call_with_no_row():
     """
     An orphan (#474): its call write failed, so the read cannot say what the
     attempt was, and it blocks rather than guess, as a failed run write does
