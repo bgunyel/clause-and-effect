@@ -48,7 +48,7 @@ from src.db.capture.response import HOISTED_PERMASLUG
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
-from src.db.repos.reads import _UNREADABLE, HEADER_CARRIED, _only_of, canonical_name
+from src.db.repos.reads import HEADER_CARRIED, _only_of, _routing, _Routing, canonical_name
 
 # --------------------------------------------------------------------------
 # The statistics
@@ -218,55 +218,35 @@ class Regime(Enum):
     """
     The two acquisition regimes, which never pool (§2, R-g).
 
-    Read off a call's routing request by the **contents** of ``only``, never
-    by whether the key is present, because production sends ``only`` too once
-    a config pin ships (#7 §3):
+    Read off a call's server and its whole routing request by the one
+    classifier every regime read shares, ``reads._routing`` (#473, ADR 0009):
 
-    - **forced**: a measurement pin, ``only`` naming exactly one provider and
-      ``allow_fallbacks`` false, as §6 plants it. Its cell is the pinned one.
-    - **organic**: no ``only`` at all. A null routing request is organic: the
-      recorder writes the column from ``model_args["provider"]`` and is its
-      only writer, so null is a call that sent no ``provider`` object (#439).
-      The trade: a null request did not send ``require_parameters``, and it
-      pools with requests that did. No row should be null; ``reads._only_of``
-      states the evidence and the trade, and #473 owns whether to split them.
+    - **forced**: on OpenRouter, a measurement pin, ``only`` naming exactly
+      one provider and ``allow_fallbacks`` false, as §6 plants it. Its cell is
+      the pinned one. Read by ``only``'s **contents**, never by whether the key
+      is present, because production sends ``only`` too once a config pin
+      ships (#7 §3).
+    - **organic**: on OpenRouter, the request every config sends,
+      ``{"require_parameters": true}``, and nothing else. Without
+      ``require_parameters`` OpenRouter may route to a provider that ignores
+      ``response_format``, whose prose reply is a ``STRUCTURE_PROBLEM``, the
+      rate this read measures, so a request without it is a different
+      condition.
 
-    Anything else is neither. An ``only`` of two or more providers is a config
-    pin, the acceptable set, and a one-provider ``only`` that allows fallbacks
-    can be served by anyone. Each is another condition and is counted as one.
-    A routing request that cannot be read is an unknown regime, and so is an
-    **empty** ``only``: what OpenRouter does with ``only: []`` has not been
-    observed, so it is refused rather than guessed at. That is a trade an
-    observed probe could relax, and none is filed (#439).
+    Anything else is neither, and is another routing, counted as one: a call
+    on any other server, a null request (a call that sent no ``provider``
+    object, organic under #439 and no longer, ADR 0009), a request without
+    ``require_parameters`` true or with any other key beside it, ``order``
+    and ``ignore`` among them, a config pin of two or more providers, and a
+    one-provider ``only`` that allows fallbacks. A routing request that cannot
+    be read is an unknown regime, and so is an **empty** ``only``: what
+    OpenRouter does with ``only: []`` has not been observed, so it is refused
+    rather than guessed at. That is a trade an observed probe could relax, and
+    none is filed (#439).
     """
 
     FORCED = "forced"
     ORGANIC = "organic"
-
-
-class _Routing(Enum):
-    FORCED = "forced"
-    ORGANIC = "organic"
-    OTHER = "other"
-    UNKNOWN = "unknown"
-
-
-def _routing(requested_provider: Any) -> tuple[_Routing, str | None]:
-    """
-    The routing a call asked for, and for a measurement pin the provider pinned.
-
-    ``only`` is read by the descriptive reads' own reader, ``reads._only_of``,
-    so the two never disagree on what an unreadable request is, nor on a null
-    one or an empty ``only`` (#439).
-    """
-    only = _only_of(requested_provider)
-    if only is _UNREADABLE:
-        return _Routing.UNKNOWN, None
-    if only is None:
-        return _Routing.ORGANIC, None
-    if len(only) == 1 and requested_provider.get("allow_fallbacks") is False:
-        return _Routing.FORCED, only[0]
-    return _Routing.OTHER, None
 
 
 def _wanted(regime: Regime) -> _Routing:
@@ -285,6 +265,7 @@ class _Attempt(NamedTuple):
     channel: str | None
     case_id: str | None
     status: str
+    llm_server: str
     requested_provider: Any
     outer_deadline_declared: bool
     outer_deadline_seconds: float | None
@@ -680,6 +661,7 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
             call.channel,
             call.case_id,
             call.status,
+            call.llm_server,
             call.requested_provider,
             call.outer_deadline_declared,
             call.outer_deadline_seconds,
@@ -821,9 +803,10 @@ class Admissibility:
 
     - ``regime_uniform``: no attempt that touches the cell in scope was under
       the other regime or another routing.
-    - ``no_unknown_regime``: no attempt of the ``(model, channel)`` in scope has
-      a routing request ``reads._only_of`` cannot read, an empty ``only``
-      among them. A null request is organic and is not one (#439).
+    - ``no_unknown_regime``: no OpenRouter attempt of the ``(model, channel)``
+      in scope has a routing request ``reads._only_of`` cannot read, an empty
+      ``only`` among them. A null request is not one: it is another routing,
+      which ``regime_uniform`` weighs (ADR 0009).
     - ``bypass_clean``: no attempt in the scope's runs was written outside a
       wrapper. Every bypass blocks; naming its cause is the caller's.
     - ``n_declared``: the cell reached exactly its declared n, and under a pin
@@ -1148,7 +1131,7 @@ def shape_pin_read(
        ``n_before_cause``. A row whose run has no commit cannot be placed
        either side, so it is in neither, it is ``n_descent_unknown``, and it
        fails ``commits_known``.
-    2. **Regime**, from ``only``'s contents (:class:`Regime`).
+    2. **Regime**, from the server and the whole request (:class:`Regime`).
     3. **The walk**, in time order. Served attempts count until the n-th, the
        rule-in point. Under the forced regime a non-served attempt before that
        point adds to A, and the attempt that brings A to k\\* is the early stop.
@@ -1215,7 +1198,7 @@ def shape_pin_read(
     else:
         family_rows = on_channel
         n_before_cause = 0
-    family = [(a, *_routing(a.requested_provider)) for a in family_rows]
+    family = [(a, *_routing(a.llm_server, a.requested_provider)) for a in family_rows]
 
     # 2. Regime.
     wanted = _wanted(regime)
@@ -1225,9 +1208,12 @@ def shape_pin_read(
             return True
         if kind is _Routing.OTHER:
             # ``only`` through the one reader, as every read here takes it
-            # (#471 round 4, G6). OTHER means ``_only_of`` returned a
-            # non-empty tuple of names, so this is plain membership.
-            return d.provider in _only_of(a.requested_provider)
+            # (#471 round 4, G6). OTHER is not always a pin since ADR 0009: a
+            # null request or ``{}`` names no ``only``, and a request to
+            # another server may be one ``_only_of`` cannot read. Only a tuple
+            # of names is a membership question.
+            only = _only_of(a.requested_provider)
+            return isinstance(only, tuple) and d.provider in only
         return False
 
     n_unknown_regime = sum(kind is _Routing.UNKNOWN for _, kind, _ in family)
@@ -1487,6 +1473,13 @@ class PositiveControl:
     names the providers no organic call ended on. Agreement is in rank and
     direction only, never in equality of rates (§7), so nothing here compares
     a rate with a number.
+
+    ``n_unknown_regime`` and ``n_other_routing`` count the channel's attempts
+    the control read under neither regime, an unknown regime and another
+    routing. Neither decides the outcome: a call of another routing is in no
+    rate, and is counted so it is not dropped unseen (#473, ADR 0009). The
+    forced rows planted for the ground-truth check are the other regime, not
+    another routing, and are in neither count.
     """
 
     outcome: ControlOutcome
@@ -1494,6 +1487,7 @@ class PositiveControl:
     unserved: tuple[str, ...]
     invariants: Invariants
     n_unknown_regime: int
+    n_other_routing: int
 
 
 def validate_control(
@@ -1530,7 +1524,7 @@ def shape_positive_control(
     channel, reference, others = validate_control(channel, reference, comparisons)
     rows = [_Attempt(*row) for row in attempt_rows]
     last_seq = _last_seqs(rows)
-    family = [(a, *_routing(a.requested_provider)) for a in rows if a.channel == channel]
+    family = [(a, *_routing(a.llm_server, a.requested_provider)) for a in rows if a.channel == channel]
     named = (reference, *others)
     organic = [a for a, kind, _ in family if kind is _Routing.ORGANIC and a.served_provider in named]
     invariants = _invariants(family, organic)
@@ -1576,6 +1570,7 @@ def shape_positive_control(
         unserved=missing,
         invariants=invariants,
         n_unknown_regime=sum(kind is _Routing.UNKNOWN for _, kind, _ in family),
+        n_other_routing=sum(kind is _Routing.OTHER for _, kind, _ in family),
     )
 
 
@@ -1687,6 +1682,7 @@ class _Served(NamedTuple):
     seq: int
     case_id: str | None
     status: str | None
+    llm_server: str | None
     requested_provider: Any
     served_provider: str | None
     http_status: int | None
@@ -1704,8 +1700,9 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
     an attempt can name a call whose row never landed. Its call columns are
     then NULL because the join missed, not because the recorder wrote NULL,
     and a NULL ``requested_provider`` read as a recorded one is a call that
-    sent no provider object: organic (#471 round 1, G1). Selecting the call
-    row's id makes such an orphan arrive with no id, so the shaping counts it
+    sent no provider object, a routing it never asked for (#471 round 1, G1;
+    ADR 0009). Selecting the call row's id makes such an orphan arrive with no
+    id, so the shaping counts it
     with the bypasses under ``n_unattributed`` before it reads any call
     column, which is how ``reads.py`` derives ``unattributed``.
     """
@@ -1717,6 +1714,7 @@ def difficulty_attempts(run_ids: Collection[uuid.UUID]) -> Select:
             attempt.seq,
             call.case_id,
             call.status,
+            call.llm_server,
             call.requested_provider,
             attempt.served_provider,
             attempt.http_status,
@@ -1753,7 +1751,7 @@ def shape_failure_by_difficulty(
     counts: dict[str, list[int]] = {}
     n_unknown = n_other = n_not_served = n_no_case = n_unresolved = 0
     for a in attempts:
-        kind, _ = _routing(a.requested_provider)
+        kind, _ = _routing(a.llm_server, a.requested_provider)
         if kind is _Routing.UNKNOWN:
             n_unknown += 1
         elif kind is not wanted:

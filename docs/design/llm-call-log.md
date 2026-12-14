@@ -2471,40 +2471,45 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `call_log.py` would otherwise import on the judge path. The bound itself is
   printed, by bisection, and no decision reads it.
 - **`regime` has no default**, on the shaping and on both repository methods.
-  It is read off the **contents** of `only`. *Forced* is one provider with
-  `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`, and a
-  null `requested_provider` is organic, since the recorder, its only writer,
-  writes null for a call that sent no `provider` object. That
-  `model_args["provider"]` reaches the body as `provider`, and that removing
-  it from `model_args` sends no `provider`, was observed by
-  `scripts/probe_wire_params.py` and its control (dev-log 2026-08-25 session
-  1, item 2), on the judge's construction path to OpenRouter; the recorder's
-  copy into the column is read off the code. `model_args` is not the body as a
-  whole: `reasoning_effort` arrives as `reasoning.effort`. Pooling
-  null is a trade: a null request did not send `require_parameters`, which is
-  what keeps a provider that ignores `response_format` out, and organic pools
-  it with requests that did. No row should be null, since every config has
-  sent the object since before the recorder's first row (derived from git
-  history, not counted); #473 owns whether organic should split on it.
-  Anything else is another routing, counted and never pooled. That includes a
-  config pin and an `only` of one provider that allows fallbacks. An empty
-  `only` is not another routing but an unknown regime, alongside a request
-  that cannot be read, because what OpenRouter does with `only: []` has not
-  been observed; an observed probe could relax that (#439). The pin read
-  counts an unknown regime family-wide, so one such call makes every pin read
-  of its family inadmissible. A null is the recorder's only where the attempt
-  reached a call row: an attempt whose call row never landed reads
-  null from the join. Provider variance, joint refusal and the difficulty read
-  count it as unattributed before they read `requested_provider` (#471
+  It is read off the call's `llm_server` and its **whole** `requested_provider`
+  by one classifier, `reads._routing`, through which every regime read
+  classifies: the pin read, the positive control, the difficulty read,
+  provider variance and joint refusal (#473, ADR 0009). *Forced* is, on
+  OpenRouter, an `only` of one provider with `allow_fallbacks` false, as §6
+  plants it, read by `only`'s contents and not by the key's presence.
+  *Organic* is, on OpenRouter, exactly `{"require_parameters": true}`, the
+  request every config sends: without `require_parameters` OpenRouter may route
+  to a provider that ignores `response_format`, and its prose reply is the
+  `STRUCTURE_PROBLEM` these reads measure. It is a closed shape, because the
+  `provider` object has other keys that narrow the pool (`quantizations`,
+  `data_collection`, `max_price`, `zdr`) and an open rule would pool each into
+  organic. Anything else is another routing, counted and never pooled: a call
+  on any other server, whatever its request holds, since no other server
+  applies the `provider` object; a null `requested_provider`, which the
+  recorder, the column's only writer, writes for a call that sent no
+  `provider` object (observed on the wire by `scripts/probe_wire_params.py`
+  and its control, dev-log 2026-08-25 session 1, item 2); a request without
+  `require_parameters` true, or with `order`, `ignore` or any other key beside
+  it; a config pin; and an `only` of one provider that allows fallbacks. #439
+  and #471 read a null request as organic, and ADR 0009 reverses that. It is
+  counted as another routing, not refused as an unknown regime, so it blocks
+  only what it touches. No recorded row is null or another shape today, so no
+  number moved. An empty `only` is not another routing but an unknown regime,
+  alongside a request that cannot be read, because what OpenRouter does with
+  `only: []` has not been observed; an observed probe could relax that (#439).
+  The pin read counts an unknown regime family-wide, so one such call makes
+  every pin read of its family inadmissible. A null is the recorder's only
+  where the attempt reached a call row: an attempt whose call row never landed
+  reads null from the join. Provider variance, joint refusal and the
+  difficulty read count it as unattributed before they read the regime (#471
   round 1); the pin read and the positive control never see it, because their
-  join to the call is inner, and #474 owns counting it there. Every read that
-  classifies a regime takes `only` from one reader, `reads._only_of`.
-  `only` is not the whole regime: `allow_fallbacks` is read by
-  `pin_read._routing`, through which the pin read, the positive control and
-  the difficulty read classify, and not by provider variance or joint refusal.
-  So variance groups a forced pin with a one-provider `only` that allows
-  fallbacks, and the pin read does not. That is older than #439 and is
-  #473's.
+  join to the call is inner, and #474 owns counting it there. `only` is read by
+  one reader, `reads._only_of`, which the classifier calls. Provider variance
+  and joint refusal key their groups on the classifier's class as well as on
+  `only`, so a forced pin and a one-provider `only` that allows fallbacks are
+  two groups, and so are organic and another routing with no `only`. The
+  positive control counts the channel's other routings in `n_other_routing`,
+  and decides nothing on it.
 - **The read is sequential**, one row per attempt in time order. The rule-in
   point is the attempt that brings the cell to n. Rule-out is a run of
   consecutive failures whose uncorrected lower bound is above t (R5), which is
