@@ -90,7 +90,9 @@ family. An unserved *organic* attempt still touches no forced cell, because
 it is the organic read's, in its A family-wide. Even unserved, another
 routing is not an unknown regime: it is counted in `n_other_regime`, and a
 served one, or one whose `only` in force leaves the cell out, still blocks no
-cell it did not touch.
+cell it did not touch. Placing an unserved call by its `only` assumes `only`
+is a hard allowlist even where `allow_fallbacks` is not false. That has not
+been observed on OpenRouter, and #539 owns it.
 
 ## Consequences
 
@@ -131,7 +133,8 @@ cell it did not touch.
   of its scope, including cells it never touched. A served call is placed by
   its provider, and it is not charged to other cells. Only an unserved one
   with no `only` in force is charged to every cell of its family, because
-  nothing says which it touched.
+  nothing says which it touched. That an `only` in force says so is an
+  assumption, unobserved where fallbacks are allowed (#539).
 - **Read the regime off `only` alone**, which was the state before this
   decision. It pools calls with and without `require_parameters`, and calls
   to servers that do not apply the `provider` object. It also treats

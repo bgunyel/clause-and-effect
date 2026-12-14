@@ -238,7 +238,9 @@ class Regime(Enum):
     object, organic under #439 and no longer, ADR 0009), a request without
     ``require_parameters`` true or with any other key beside it, ``order``
     and ``ignore`` among them, a config pin of two or more providers, and a
-    one-provider ``only`` that allows fallbacks. A routing request that cannot
+    one-provider ``only`` that allows fallbacks. Whether OpenRouter ever
+    serves such a request from outside its ``only`` has not been observed;
+    the pin read assumes it does not (#539). A routing request that cannot
     be read is an unknown regime, and so is an **empty** ``only``: what
     OpenRouter does with ``only: []`` has not been observed, so it is refused
     rather than guessed at. That is a trade an observed probe could relax, and
@@ -804,7 +806,8 @@ class Admissibility:
     - ``regime_uniform``: no attempt that touches the cell in scope was under
       the other regime or another routing. An attempt touches the cell when
       the cell's provider served it, was its pin, or is in its ``only`` in
-      force. An unserved attempt of another routing with no ``only`` in force
+      force; placing by an ``only`` that allows fallbacks assumes it is a
+      hard allowlist, which is unobserved (#539). An unserved attempt of another routing with no ``only`` in force
       cannot be placed, so it touches every cell of its family, forced or
       organic (ADR 0009). An unserved *organic* attempt touches no forced
       cell: it is the organic read's, in its A.
@@ -1214,7 +1217,9 @@ def shape_pin_read(
         if kind is _Routing.OTHER:
             # The ``only`` in force, through the key provider variance and
             # joint refusal group by (#471 round 4, G6; ADR 0009). An ``only``
-            # in force places the attempt, served or not.
+            # in force places the attempt, served or not. That assumes
+            # ``only`` is a hard allowlist even where ``allow_fallbacks`` is
+            # not false, which has not been observed on OpenRouter (#539).
             _, only = _group_key(a.llm_server, a.requested_provider)
             if only is not None:
                 return d.provider in only

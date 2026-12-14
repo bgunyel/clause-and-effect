@@ -2495,7 +2495,9 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   counted as another routing, not refused as an unknown regime, so it blocks
   only what it touches: served, the cell of the provider that served it; not
   served and with no `only` in force, every pin read of its family, forced
-  or organic, since nothing places it (#536 round 1). No recorded row should be null or another shape today,
+  or organic, since nothing places it (#536 round 1). An `only` in force
+  places an unserved call on the assumption, unobserved where fallbacks are
+  allowed, that `only` is a hard allowlist (#539). No recorded row should be null or another shape today,
   since every config is OpenRouter and sends the organic request and the
   recorder is the column's only writer; that is derived, not counted. An empty `only` is not another routing but an unknown regime,
   alongside a request that cannot be read, because what OpenRouter does with
