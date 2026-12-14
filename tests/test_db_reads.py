@@ -349,21 +349,27 @@ def test_a_server_that_is_not_a_name_is_refused(llm_server):
 
 def test_the_bypass_read_reaches_the_run_through_the_attempts_own_run_id():
     """
-    Through ``llm_attempt.run_id``, never through ``call_id``: the rows this
-    read is about are exactly the ones whose ``call_id`` is null (#7 §7). A
+    Through ``llm_attempt.run_id``, never through ``call_id``: the bypasses
+    this read is about have a null ``call_id`` (#7 §7), and an orphan's
+    ``call_id`` names a call row that is not there (#474). A
     left outer join, because opening the run is a write that can fail, and an
-    attempt whose run never landed must still be counted (#432).
+    attempt whose run never landed must still be counted (#432). A left outer
+    join to ``llm_call`` too, only to tell an orphan, a ``call_id`` that
+    matches no call row, from an attributed attempt (#474).
     """
     compiled = sql(reads.bypass_by_entry_point())
 
     assert compiled == (
-        "SELECT llm_attempt.call_id IS NULL AS bypassed, llm_run.entry_point, "
-        "llm_attempt.requested_slug, count(*) AS n \n"
+        "SELECT llm_attempt.call_id IS NULL AS bypassed, "
+        "llm_attempt.call_id IS NOT NULL AND llm_call.call_id IS NULL AS orphaned, "
+        "llm_run.entry_point, llm_attempt.requested_slug, count(*) AS n \n"
         "FROM llm_attempt LEFT OUTER JOIN llm_run ON llm_run.run_id = llm_attempt.run_id "
-        "GROUP BY llm_attempt.call_id IS NULL, llm_run.entry_point, llm_attempt.requested_slug "
+        "LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id "
+        "GROUP BY llm_attempt.call_id IS NULL, "
+        "llm_attempt.call_id IS NOT NULL AND llm_call.call_id IS NULL, "
+        "llm_run.entry_point, llm_attempt.requested_slug "
         "ORDER BY llm_run.entry_point, llm_attempt.requested_slug"
     )
-    assert "llm_call" not in compiled
 
 
 def test_every_nonzero_bypass_group_is_reported_however_small():
@@ -373,11 +379,11 @@ def test_every_nonzero_bypass_group_is_reported_however_small():
     entry point is a run with no run row, and is a group like any other.
     """
     rows = [
-        (True, "main_dev.py", "deepseek/deepseek-v4-flash-0731", 1),
-        (True, None, "minimax/minimax-m3", 2),
-        (True, "probe_a2_panel.py", None, 1),
-        (False, "probe_a2_panel.py", "minimax/minimax-m3", 40),
-        (False, "main_dev.py", "deepseek/deepseek-v4-flash-0731", 3),
+        (True, False, "main_dev.py", "deepseek/deepseek-v4-flash-0731", 1),
+        (True, False, None, "minimax/minimax-m3", 2),
+        (True, False, "probe_a2_panel.py", None, 1),
+        (False, False, "probe_a2_panel.py", "minimax/minimax-m3", 40),
+        (False, False, "main_dev.py", "deepseek/deepseek-v4-flash-0731", 3),
     ]
 
     bypass = reads.shape_bypass(rows)
@@ -389,6 +395,28 @@ def test_every_nonzero_bypass_group_is_reported_however_small():
             ("probe_a2_panel.py", None): 1,
         },
         n_attributed=43,
+        n_orphaned=0,
+    )
+
+
+def test_an_orphaned_attempt_is_counted_apart_from_the_attributed_and_the_bypassed():
+    """
+    An orphan names a call whose row never landed (departure 3a, #474). It is
+    not a bypass, since its wrapper ran, so it is no group; and it did not have
+    a call, so ``n_attributed`` does not count it. It is summed over entry
+    point and slug, which the statement groups it by on the way.
+    """
+    rows = [
+        (True, False, "main_dev.py", "minimax/minimax-m3", 1),
+        (False, True, "probe_a2_panel.py", "minimax/minimax-m3", 4),
+        (False, True, None, None, 2),
+        (False, False, "probe_a2_panel.py", "minimax/minimax-m3", 40),
+    ]
+
+    assert reads.shape_bypass(rows) == reads.Bypass(
+        groups={("main_dev.py", "minimax/minimax-m3"): 1},
+        n_attributed=40,
+        n_orphaned=6,
     )
 
 
@@ -397,9 +425,9 @@ def test_no_bypass_over_no_attempts_is_told_apart_from_no_bypass_over_some():
     Zero is ambiguous between *nothing bypassed* and *nothing was watching*
     (#7 §7). ``n_attributed`` is what tells them apart.
     """
-    assert reads.shape_bypass([]) == reads.Bypass(groups={}, n_attributed=0)
-    assert reads.shape_bypass([(False, "x.py", "m", 5)]) == reads.Bypass(
-        groups={}, n_attributed=5
+    assert reads.shape_bypass([]) == reads.Bypass(groups={}, n_attributed=0, n_orphaned=0)
+    assert reads.shape_bypass([(False, False, "x.py", "m", 5)]) == reads.Bypass(
+        groups={}, n_attributed=5, n_orphaned=0
     )
 
 

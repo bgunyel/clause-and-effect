@@ -394,16 +394,16 @@ def declaration(**fields) -> pr.PinDeclaration:
     return pr.PinDeclaration(**values)
 
 
-def read(rows, bypass=(), *, regime=pr.Regime.FORCED, **fields) -> pr.PinRead:
+def read(rows, bypass=(), orphans=(), *, regime=pr.Regime.FORCED, **fields) -> pr.PinRead:
     return pr.shape_pin_read(
-        rows, bypass, declaration=declaration(**fields), regime=regime, ancestry=ancestry
+        rows, bypass, orphans, declaration=declaration(**fields), regime=regime, ancestry=ancestry
     )
 
 
 ALL_HOLD = pr.Admissibility(
     regime_uniform=True, no_unknown_regime=True, bypass_clean=True, n_declared=True,
     cases_match=True, invariants_passed=True, deadline_uniform=True, header_carried=True,
-    commits_known=True,
+    commits_known=True, orphan_clean=True,
 )
 
 
@@ -451,6 +451,26 @@ def test_the_scope_bypass_counts_unwrapped_attempts_by_run_and_slug():
     )
 
 
+def test_the_scope_orphans_count_attempts_whose_call_row_never_landed_by_run_and_slug():
+    """
+    An orphan names a call that is not there: ``call_id`` set, no ``llm_call``
+    row to match (departure 3a, #474). Scope-wide and not filtered by model,
+    because an orphan has no ``llm_call.model`` to filter on.
+    """
+    statement = pr.scope_orphans([RUN])
+
+    assert sql(statement) == (
+        "SELECT llm_attempt.run_id, llm_attempt.requested_slug, count(*) AS n \n"
+        "FROM llm_attempt LEFT OUTER JOIN llm_call ON llm_call.call_id = llm_attempt.call_id \n"
+        "WHERE llm_attempt.call_id IS NOT NULL AND llm_call.call_id IS NULL "
+        "AND llm_attempt.run_id IN (__[POSTCOMPILE_run_id_1]) "
+        "GROUP BY llm_attempt.run_id, llm_attempt.requested_slug "
+        "ORDER BY llm_attempt.run_id, llm_attempt.requested_slug"
+    )
+    params = statement.compile(dialect=postgresql.dialect()).params
+    assert params == {"run_id_1": [RUN]}
+
+
 # --------------------------------------------------------------------------
 # The pin read: a pass, and the pass declined one predicate at a time
 # --------------------------------------------------------------------------
@@ -462,6 +482,7 @@ def test_a_clean_forced_cell_at_its_declared_n_is_a_member():
     assert result.outcome is pr.Outcome.MEMBER
     assert result.passed is True
     assert result.admissibility == ALL_HOLD
+    assert (result.bypass, result.orphans) == ({}, {})
     assert (result.rate, result.n, result.n_unknown_regime) == (Fraction(0), 29, 0)
     assert result.cell == (MODEL, CHANNEL, VENICE)
     assert result.level == Fraction(1, 20)
@@ -552,6 +573,45 @@ def test_a_pass_is_declined_when_only_the_bypass_state_is_not_clean():
     assert result.admissibility == holding_all_but("bypass_clean")
     assert result.bypass == {(RUN, "minimax/minimax-m3"): 1}
     assert result.passed is False
+    assert result.orphans == {}
+
+
+def test_a_pass_is_declined_when_only_an_attempt_in_scope_names_a_call_that_never_landed():
+    """
+    An orphan (#474): its call write failed, so the read cannot say what the
+    attempt was, and it blocks rather than guess, as a failed run write does
+    under ``commits_known``. It is not a bypass, and ``bypass`` does not count it.
+
+    The trade: the rows cannot tell a call write that failed from one that has
+    not landed yet, so an orphan in a run still in flight blocks as well. Read
+    after the run finishes.
+    """
+    result = read(cell(), orphans=[(RUN, "minimax/minimax-m3", 1)])
+
+    assert result.admissibility == holding_all_but("orphan_clean")
+    assert result.admissibility.failing == ("orphan_clean",)
+    assert result.orphans == {(RUN, "minimax/minimax-m3"): 1}
+    assert result.bypass == {}
+    assert result.outcome is pr.Outcome.MEMBER
+    assert result.passed is False
+
+
+def test_orphans_are_reported_by_run_and_slug_each_as_its_own_count():
+    """A slug the socket could not parse is ``None``, a key like any other."""
+    other = uuid.UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+
+    result = read(cell(), orphans=[(RUN, "minimax/minimax-m3", 2), (RUN, None, 1), (other, "minimax/minimax-m3", 3)])
+
+    assert result.orphans == {(RUN, "minimax/minimax-m3"): 2, (RUN, None): 1, (other, "minimax/minimax-m3"): 3}
+    assert result.admissibility.orphan_clean is False
+
+
+def test_a_pass_with_a_bypass_and_an_orphan_fails_both_predicates_apart():
+    result = read(cell(), [(RUN, "minimax/minimax-m3", 1)], [(RUN, "minimax/minimax-m3", 4)])
+
+    assert result.admissibility.failing == ("bypass_clean", "orphan_clean")
+    assert result.bypass == {(RUN, "minimax/minimax-m3"): 1}
+    assert result.orphans == {(RUN, "minimax/minimax-m3"): 4}
 
 
 def test_a_pass_is_declined_when_only_a_forced_cell_went_past_its_declared_n():
@@ -659,7 +719,7 @@ def test_a_pass_is_declined_when_only_one_attempt_was_headerless():
 
 def test_the_shaping_refuses_a_call_without_a_regime():
     with pytest.raises(TypeError, match="regime"):
-        pr.shape_pin_read(cell(), (), declaration=declaration(), ancestry=ancestry)
+        pr.shape_pin_read(cell(), (), (), declaration=declaration(), ancestry=ancestry)
 
 
 @pytest.mark.parametrize("regime", [None, "forced", "both"])
@@ -1407,7 +1467,7 @@ def test_the_walk_refuses_to_start_on_a_k_star_below_one(monkeypatch, regime):
         ),
     ):
         pr.shape_pin_read(
-            [()], (), declaration=declaration(re_test_cause=CAUSE), regime=regime,
+            [()], (), (), declaration=declaration(re_test_cause=CAUSE), regime=regime,
             ancestry=no_ancestry,
         )
 
@@ -1926,18 +1986,24 @@ def test_a_pin_read_whose_regime_is_not_a_member_raises_before_any_query(flavour
     assert (LEDGER.attempted, LEDGER.reads_attempted) == (0, 0)
 
 
-def test_the_pin_read_runs_its_attempts_then_its_bypass_and_shapes_both(flavour, enabled, monkeypatch):
-    connection = answering(monkeypatch, flavour, [cell(), [(RUN, "minimax/minimax-m3", 2)]])
+def test_the_pin_read_runs_its_attempts_then_its_bypass_then_its_orphans_and_shapes_all_three(flavour, enabled, monkeypatch):
+    connection = answering(
+        monkeypatch, flavour, [cell(), [(RUN, "minimax/minimax-m3", 2)], [(RUN, "minimax/minimax-m3", 3)]]
+    )
 
     result = resolve(flavour().pin_read(declaration=declaration(), regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ancestry))
 
     assert result.outcome is pr.Outcome.MEMBER
     assert result.bypass == {(RUN, "minimax/minimax-m3"): 2}
+    assert result.orphans == {(RUN, "minimax/minimax-m3"): 3}
+    assert result.admissibility.failing == ("bypass_clean", "orphan_clean")
     assert result.passed is False
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
-    assert "JOIN llm_call" in sql(connection.executed[0])
-    assert "llm_attempt.call_id IS NULL" in sql(connection.executed[1])
+    assert len(connection.executed) == 3
+    assert "FROM llm_attempt JOIN llm_call" in sql(connection.executed[0])
+    assert "WHERE llm_attempt.call_id IS NULL AND" in sql(connection.executed[1])
+    assert "WHERE llm_attempt.call_id IS NOT NULL AND llm_call.call_id IS NULL AND" in sql(connection.executed[2])
     assert connection.options == [{"isolation_level": "REPEATABLE READ"}]
 
 
@@ -1949,18 +2015,18 @@ def test_a_k_star_below_one_through_the_repository_is_a_failed_read(flavour, ena
     :func:`k_star` and in the design doc says so (#479 round 3, N10). Reached
     only by handing the shaping k* = 0, as in the shaping's own test.
     """
-    connection = answering(monkeypatch, flavour, [cell(), []])
+    connection = answering(monkeypatch, flavour, [cell(), [], []])
     monkeypatch.setattr(pr, "k_star", lambda n, tolerance, at: 0)
 
     result = resolve(flavour().pin_read(declaration=declaration(), regime=regime, run_ids=[RUN], ancestry=ancestry))
 
     assert result is None
-    assert len(connection.executed) == 2
+    assert len(connection.executed) == 3
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
 
 
 def test_a_git_that_cannot_answer_fails_the_read_and_not_the_caller(flavour, enabled, monkeypatch):
-    answering(monkeypatch, flavour, [cell(), []])
+    answering(monkeypatch, flavour, [cell(), [], []])
 
     def no_git(ancestor, descendant):
         raise ValueError("git cannot read the ancestry")
@@ -2567,7 +2633,7 @@ def test_a_parameter_that_cannot_be_called_is_refused_before_any_query(flavour, 
 
 def test_the_shapings_refuse_a_parameter_that_cannot_be_called():
     with pytest.raises(ValueError, match="ancestry must be callable"):
-        pr.shape_pin_read(cell(), (), declaration=declaration(), regime=pr.Regime.FORCED, ancestry=None)
+        pr.shape_pin_read(cell(), (), (), declaration=declaration(), regime=pr.Regime.FORCED, ancestry=None)
     with pytest.raises(ValueError, match="count_tokens must be callable"):
         pr.shape_failure_by_difficulty([], regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=None)
 
@@ -2618,7 +2684,7 @@ def test_a_full_hash_git_cannot_place_still_costs_the_read():
 
     with pytest.raises(ValueError, match="git cannot read the ancestry"):
         pr.shape_pin_read(
-            cell(commit_sha="4" * 40), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            cell(commit_sha="4" * 40), (), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, ancestry=git_is_ancestor,
         )
 
@@ -2653,7 +2719,7 @@ def test_ancestry_is_asked_once_per_distinct_cause_and_commit():
     rows = cell(5, commit_sha=BEFORE) + cell(36, commit_sha=AFTER) + [attempt(case_id=CASES[0], commit_sha=None)]
 
     result = pr.shape_pin_read(
-        rows, (),
+        rows, (), (),
         declaration=declaration(
             j=1, n=36, re_test_cause=CAUSE,
             causes=(pr.Cause(sha=CAUSE, reaches=None), pr.Cause(sha=BEFORE, reaches=None)),
@@ -2670,8 +2736,8 @@ def test_the_ancestry_cache_does_not_outlive_one_shaping():
     ask, calls = counting()
     kwargs = dict(declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)), regime=pr.Regime.FORCED, ancestry=ask)
 
-    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
-    pr.shape_pin_read(cell(commit_sha=AFTER), (), **kwargs)
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), (), **kwargs)
+    pr.shape_pin_read(cell(commit_sha=AFTER), (), (), **kwargs)
 
     assert calls == [(CAUSE, AFTER), (CAUSE, AFTER)]
 
@@ -2699,14 +2765,14 @@ def test_an_ancestry_raise_reaches_the_caller_at_the_first_ask():
 
     with pytest.raises(ValueError, match="git cannot read the ancestry"):
         pr.shape_pin_read(
-            cell(commit_sha=AFTER), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+            cell(commit_sha=AFTER), (), (), declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, ancestry=ask,
         )
     assert calls == [(CAUSE, AFTER)]
 
 
 def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatch):
-    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), [], []])
     threads = []
 
     def ask(ancestor, descendant):
@@ -2790,7 +2856,7 @@ def test_a_pin_read_cancelled_while_it_shapes_is_counted_neither_way_and_its_thr
     the thread ends in, an answer or a raise, is neither counted nor logged
     (round 2, N7): the call log's *never silent* rule, excepted here.
     """
-    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), []])
+    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), [], []])
     asked, release = threading.Event(), threading.Event()
     finished = []
 

@@ -2507,8 +2507,11 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   where the attempt reached a call row: an attempt whose call row never landed
   reads null from the join. Provider variance, joint refusal and the
   difficulty read count it as unattributed before they read the regime (#471
-  round 1); the pin read and the positive control never see it, because their
-  join to the call is inner, and #474 owns counting it there. `only` is read by
+  round 1). The pin read's join to the call is inner, so its attempt rows
+  never hold one, and it counts the orphans in its scope by a statement of
+  their own, under `orphan_clean` (#474). The positive control shares that
+  inner join and has no such statement, so an orphan in its scope is still
+  counted nowhere, and so is a bypass (#540). `only` is read by
   one reader, `reads._only_of`, which the classifier calls. Provider variance
   and joint refusal key their groups on the classifier's class as well as on
   `only`, so a forced pin and a one-provider `only` that allows fallbacks are
@@ -2549,9 +2552,11 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   predicate holding. Those are #430's five, regime uniform and no unknown
   regime, bypass clean, n exactly the declared n (and under a pin, no further),
   cases matching the case list, and both invariants passed. Two more come from
-  R-g and #34: one declared deadline, and the header carried. The last is
-  `commits_known`: every row the read had to place against a cause has a
-  commit to place it by.
+  R-g and #34: one declared deadline, and the header carried. The last two
+  are failed writes the read does not guess past: `commits_known`, every row
+  the read had to place against a cause has a commit to place it by, and
+  `orphan_clean`, no attempt in scope names a call whose row never landed
+  (#474).
 - **Scope is the caller's runs, and ancestry is git's.** Each read takes
   `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
   and a cause's place against the rows, are read by
@@ -2608,6 +2613,16 @@ Decided here, and flagged on the pull request rather than settled silently:
   `commits_known` fails when the read asked a row's descent and the row had
   no commit. With no cause and no re-test, nothing is asked, and the row is
   counted in `n_no_commit` and blocks nothing.
+- **An orphan is its own count, and any orphan blocks a pass** (#474). An
+  orphan is an attempt whose `call_id` matches no `llm_call` row, which
+  departure 3a allows and a failed call write leaves. It is not a bypass: the
+  wrapper ran. The pin read's inner join to the call used to drop it uncounted;
+  `scope_orphans` now counts it by run and slug, scope-wide like the bypass
+  statement, and `orphan_clean` fails on any. The bypass read reports it as
+  `Bypass.n_orphaned`, in no group and not in `n_attributed`. The trade: an
+  attempt in a run still in flight, whose call row has not landed *yet*,
+  blocks too, because the read cannot tell it from one that never will.
+  Read after the run finishes. There is no `finished_at` gate.
 - **The positive control is not run when no organic call ended on one of the
   named providers**, not only the reference. A comparison that never appeared did not
   create the condition either.

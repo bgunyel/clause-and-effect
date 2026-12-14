@@ -645,9 +645,13 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
     row they exclude is counted, and lapse detection reads **every row of the
     model**, on every channel (the lapsed-pass amendment).
 
-    An inner join to the call, because a model is reached only through one; an
-    attempt with no call is the bypass statement's. An outer join to the run,
-    because opening the run is a write that can fail while the attempt lands.
+    An inner join to the call, because a model is reached only through one. In
+    the pin read, an attempt this drops for having no call row is counted by
+    another statement: a null ``call_id`` is a bypass, :func:`scope_bypass`'s,
+    and a ``call_id`` that matches no call row is an orphan,
+    :func:`scope_orphans`'s. The positive control reads this statement alone,
+    so it counts neither (#540). An outer join to the run, because opening the
+    run is a write that can fail while the attempt lands.
     """
     attempt = LlmAttempt.__table__.c
     call = LlmCall.__table__.c
@@ -696,6 +700,36 @@ def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
     return (
         select(attempt.run_id, attempt.requested_slug, func.count().label("n"))
         .where(attempt.call_id.is_(None), attempt.run_id.in_(list(run_ids)))
+        .group_by(attempt.run_id, attempt.requested_slug)
+        .order_by(attempt.run_id, attempt.requested_slug)
+    )
+
+
+def scope_orphans(run_ids: Collection[uuid.UUID]) -> Select:
+    """
+    The attempts in the scope's runs whose call row never landed, by run and
+    by the slug off the request body (#474).
+
+    ``llm_attempt.call_id`` has no foreign key (departure 3a), and a call write
+    that fails does not raise, so an attempt can name a call that is not there.
+    It is not a bypass, which is a null ``call_id``: the wrapper ran and its
+    write failed. Like a bypass it is read scope-wide and not by model, because
+    it has no ``llm_call.model`` to be filtered on, and the request body's slug
+    is the only model it can name. The outer join to ``llm_call`` is on its
+    primary key, so it cannot multiply an attempt.
+    """
+    attempt = LlmAttempt.__table__.c
+    call = LlmCall.__table__.c
+    return (
+        select(attempt.run_id, attempt.requested_slug, func.count().label("n"))
+        .select_from(
+            LlmAttempt.__table__.outerjoin(LlmCall.__table__, call.call_id == attempt.call_id)
+        )
+        .where(
+            attempt.call_id.is_not(None),
+            call.call_id.is_(None),
+            attempt.run_id.in_(list(run_ids)),
+        )
         .group_by(attempt.run_id, attempt.requested_slug)
         .order_by(attempt.run_id, attempt.requested_slug)
     )
@@ -801,7 +835,9 @@ class Admissibility:
     their own predicates rather than read into *regime*: a deadline and a
     header condition are each part of what a cell's rows were measured under,
     and a pass taken across two of either is two conditions pooled. The last
-    says that every cause the read had to place could be placed.
+    two are failed writes the read will not guess past: a cause it could not
+    place, for want of a run's commit, and an attempt whose call row it could
+    not find.
 
     - ``regime_uniform``: no attempt that touches the cell in scope was under
       the other regime or another routing. An attempt touches the cell when
@@ -829,6 +865,14 @@ class Admissibility:
       ``llm_run`` write) or with git's ``"unknown"`` in it (:func:`_has_commit`)
       cannot be placed before or after a cause, and that is counted in
       ``n_descent_unknown`` rather than read as either.
+    - ``orphan_clean``: no attempt in the scope's runs names a call that has
+      no row (:func:`scope_orphans`, #474). Such an attempt was made under a
+      wrapper whose call write failed, so the read cannot say which model,
+      channel or regime it was, and it blocks rather than guess, as
+      ``commits_known`` does. It is not a bypass, and is not counted as one.
+      The trade: an attempt whose call row has not landed *yet*, in a run
+      still in flight, blocks too, since nothing here can tell it from one
+      that never will; read after the run finishes.
     """
 
     regime_uniform: bool
@@ -840,6 +884,7 @@ class Admissibility:
     deadline_uniform: bool
     header_carried: bool
     commits_known: bool
+    orphan_clean: bool
 
     @property
     def holds(self) -> bool:
@@ -966,6 +1011,7 @@ class PinRead:
     admissibility: Admissibility
     invariants: Invariants
     bypass: dict[tuple[uuid.UUID, str | None], int]
+    orphans: dict[tuple[uuid.UUID, str | None], int]
     share: Share | None
     non_served: dict[str, int]
     n_served: int
@@ -1100,13 +1146,17 @@ def _share(non_served: Sequence[_Attempt], served: int, tolerance: Fraction, at:
 def shape_pin_read(
     attempt_rows: Iterable[tuple[Any, ...]],
     bypass_rows: Iterable[tuple[Any, ...]],
+    orphan_rows: Iterable[tuple[Any, ...]],
     *,
     declaration: PinDeclaration,
     regime: Regime,
     ancestry: Callable[[str, str], bool],
 ) -> PinRead:
     """
-    The read, over :func:`pin_read_attempts`'s and :func:`scope_bypass`'s rows.
+    The read, over :func:`pin_read_attempts`'s, :func:`scope_bypass`'s and
+    :func:`scope_orphans`'s rows. ``orphan_rows`` has no default, as
+    ``bypass_rows`` has none: a caller that did not read the orphans would
+    otherwise pass on a scope it had not checked.
 
     ``regime`` has **no default**, here and on the repository: forced and
     organic never pool (§2), so a read that did not say which it is reading
@@ -1417,6 +1467,7 @@ def shape_pin_read(
 
     # The admissibility vector.
     bypass = {(run_id, slug): count for run_id, slug, count in bypass_rows}
+    orphans = {(run_id, slug): count for run_id, slug, count in orphan_rows}
     invariants = _invariants(family, counted)
     deadlines = {(a.outer_deadline_declared, a.outer_deadline_seconds) for a in read}
     admissibility = Admissibility(
@@ -1433,6 +1484,7 @@ def shape_pin_read(
         deadline_uniform=len(deadlines) <= 1 and all(declared for declared, _ in deadlines),
         header_carried=all(a.metadata_header in HEADER_CARRIED for a in read),
         commits_known=not unknown_descent,
+        orphan_clean=not orphans,
     )
     return PinRead(
         cell=(d.model, d.channel, d.provider),
@@ -1446,6 +1498,7 @@ def shape_pin_read(
         admissibility=admissibility,
         invariants=invariants,
         bypass=bypass,
+        orphans=orphans,
         share=share,
         non_served=non_served,
         n_served=len(served_cell),
