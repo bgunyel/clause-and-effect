@@ -736,8 +736,8 @@ standard library.
   order:
   1. **The run's ledger line**, *Call log: …*. On a normal exit it is printed
      from the snapshot taken before the exit sweep, so it holds the run's own
-     writes and reads and none of the sweep's. When the sweep never began, as
-     on an exit by exception, there is no snapshot and the line is
+     writes and reads and none of the sweep's. When no snapshot was taken, as
+     on an exit by exception, which does not sweep, the line is
      `LEDGER.report()`, which then holds only the run's.
   2. **The exit sweep's line**, the same report over what the ledger counted
      since that snapshot (`WriteLedger.since()`), labelled with
@@ -748,10 +748,12 @@ standard library.
   3. **The seam counters' line**, *Call log seam: N requests matched, M passed
      through, K attempt rows written.* *J matched requests have no attempt
      row.* is appended when K is below N, and *The exit sweep's S fetches
-     passed through besides.* is appended when S is above zero. M is the
-     passed-through count when the sweep began. That is the run's own count,
-     and the value `seam_unmatched` was stamped with. S is what the sweep's
-     fetches added after it. When the patch never went on, *Call log seam:
+     passed through besides.* is appended when S is above zero. M is the run's
+     own passed-through count. On a normal exit it is the count at the
+     snapshot, which is the value `seam_unmatched` was stamped with, if a run
+     row was written. With no snapshot it is the count at the report. S is
+     what was passed through after the snapshot, the sweep's fetches among
+     it. When the patch never went on, *Call log seam:
      the socket patch was not installed, so no request was counted and no
      attempt row written.* replaces the zeros.
   4. **The two forgotten-context registers' lines** (#435), case attribution
@@ -1497,12 +1499,11 @@ rename would be churn the fix did not need. It is per process rather than per
 run, because that is what a process can honestly claim:
 `llm_run` is a database row, and a run whose writes all failed has no row to
 attach a count to. The ledger's report opens the exit report the entry-point
-seam logs at the end of every enabled run, as the run's line. On a normal exit
-that line is printed from the ledger's snapshot taken before the exit sweep,
-and the sweep's writes and reads go on a line of their own. When the sweep
-never began, the run's line is `LEDGER.report()` (§*The entry-point seam* has
-the whole report; #433, #436). A run that attempted nothing says so rather than
-reporting *0 of 0*, which reads as success to someone skimming.
+seam logs at the end of every enabled run, as the run's line (on a normal exit,
+printed from the ledger's snapshot taken before the exit sweep); §*The
+entry-point seam* has the whole report, the sweep's own line included (#433,
+#436). A run that attempted nothing says so rather than reporting *0 of 0*,
+which reads as success to someone skimming.
 
 **Departure 5 — the first failure of each kind is logged, not every failure.**
 The draft said each failure goes through `logging` at warning level, and that is
@@ -2900,8 +2901,8 @@ match, and no number was spent.
   seam (§*The entry-point seam*, #433), so a run with `DB_URL` set should
   install the socket, write an `llm_run` row, `llm_call` rows from the five
   judge stages and `llm_attempt` rows from every OpenRouter completion, stamp
-  `finished_at` and `llm_run.seam_*` on a normal exit, and log the ledger's and
-  the seam counters' lines. That is **reasoned** from the code and tested over
+  `finished_at` and `llm_run.seam_*` on a normal exit, and log the exit report
+  (§*The entry-point seam*). That is **reasoned** from the code and tested over
   fakes and `httpx.MockTransport`, not observed: a wrapper-built `llm_call` row
   has landed at head only on the throwaway Postgres 17 (#428), the live
   repository writes were observed on 2026-08-26 at the first revision's column
