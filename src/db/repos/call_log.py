@@ -486,9 +486,13 @@ class AsyncCallLog:
             _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
         )
         return await self._read(
-            lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
-            lambda attempts, bypass: pins.shape_pin_read(
-                attempts, bypass, declaration=declared, regime=regime, ancestry=is_ancestor
+            lambda: [
+                pins.pin_read_attempts(declared.model, scope),
+                pins.scope_bypass(scope),
+                pins.scope_orphans(scope),
+            ],
+            lambda attempts, bypass, orphans: pins.shape_pin_read(
+                attempts, bypass, orphans, declaration=declared, regime=regime, ancestry=is_ancestor
             ),
             what="pin read",
             off_loop=True,
@@ -791,9 +795,13 @@ class SyncCallLog:
             _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
         )
         return self._read(
-            lambda: [pins.pin_read_attempts(declared.model, scope), pins.scope_bypass(scope)],
-            lambda attempts, bypass: pins.shape_pin_read(
-                attempts, bypass, declaration=declared, regime=regime, ancestry=is_ancestor
+            lambda: [
+                pins.pin_read_attempts(declared.model, scope),
+                pins.scope_bypass(scope),
+                pins.scope_orphans(scope),
+            ],
+            lambda attempts, bypass, orphans: pins.shape_pin_read(
+                attempts, bypass, orphans, declaration=declared, regime=regime, ancestry=is_ancestor
             ),
             what="pin read",
         )

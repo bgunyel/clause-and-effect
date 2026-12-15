@@ -48,7 +48,7 @@ from enum import Enum
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, and_, func, select
 
 from src.db.models import LlmAttempt, LlmCall, LlmRun, MetadataHeader
 from src.db.repos.statements import to_money
@@ -432,7 +432,8 @@ def shape_attempts_per_call(
 @dataclass(frozen=True)
 class Bypass:
     """
-    Attempts written outside any wrapper, grouped by ``(entry_point, model)``.
+    Attempts written outside any wrapper, grouped by ``(entry_point, model)``,
+    with the attempts that had a call and the orphans counted beside them.
 
     The gate on every other read: a bypassed call is real but invisible to the
     pin read, so a number taken while this is unexplained is a number over an
@@ -453,47 +454,74 @@ class Bypass:
 
     ``n_attributed`` is the attempts that did have a call. It is what tells
     *nothing bypassed* apart from *nothing was watching*.
+
+    ``n_orphaned`` is the attempts that name a call with no row: ``call_id``
+    set and no ``llm_call`` row to match it (departure 3a, #474). Such an
+    attempt is not a bypass, since its wrapper ran, so it is in no group; nor
+    did it have a call, so it is not in ``n_attributed``. Each is counted in
+    exactly one of the three.
+
+    The trade the pin read records under ``orphan_clean`` holds here too, and
+    wider. The socket writes an attempt while its request is in flight and the
+    wrapper writes the call only after it returns (``call_log.py``), so the
+    attempts of a call in flight when this is read are counted here, though
+    its row is still to land: ``n_orphaned`` holds the call writes that failed
+    and the ones not yet made, and the rows cannot tell them apart. This read
+    takes no run scope, so that is a call in flight in any process writing the
+    log, not only the caller's. It gates nothing, so it counts the attempt
+    rather than block on it; read it when nothing is running.
     """
 
     groups: dict[tuple[str | None, str | None], int]
     n_attributed: int
+    n_orphaned: int
 
 
 def bypass_by_entry_point() -> Select:
     """
-    All attempts, grouped by whether they bypassed and by
-    ``(entry_point, requested_slug)``.
+    All attempts, grouped by whether they bypassed, whether they are orphans,
+    and by ``(entry_point, requested_slug)``.
 
     The run is reached through ``llm_attempt.run_id`` (departure 6). The path
-    through ``call_id`` is broken for exactly the rows this read is about.
+    through ``call_id`` is broken for exactly the rows this read is about. The
+    call is joined only to tell an orphan, a ``call_id`` that matches no call
+    row, from an attributed attempt (#474); the join is outer and on the call's
+    primary key, so it drops no attempt and multiplies none.
     """
     attempt = LlmAttempt.__table__.c
+    call = LlmCall.__table__.c
     run = LlmRun.__table__.c
     bypassed = attempt.call_id.is_(None)
+    orphaned = and_(attempt.call_id.is_not(None), call.call_id.is_(None))
     return (
         select(
             bypassed.label("bypassed"),
+            orphaned.label("orphaned"),
             run.entry_point,
             attempt.requested_slug,
             func.count().label("n"),
         )
         .select_from(
-            LlmAttempt.__table__.outerjoin(LlmRun.__table__, run.run_id == attempt.run_id)
+            LlmAttempt.__table__.outerjoin(
+                LlmRun.__table__, run.run_id == attempt.run_id
+            ).outerjoin(LlmCall.__table__, call.call_id == attempt.call_id)
         )
-        .group_by(bypassed, run.entry_point, attempt.requested_slug)
+        .group_by(bypassed, orphaned, run.entry_point, attempt.requested_slug)
         .order_by(run.entry_point, attempt.requested_slug)
     )
 
 
 def shape_bypass(rows: Iterable[tuple[Any, ...]]) -> Bypass:
     groups: dict[tuple[str | None, str | None], int] = {}
-    n_attributed = 0
-    for bypassed, entry_point, requested_slug, n in rows:
+    n_attributed = n_orphaned = 0
+    for bypassed, orphaned, entry_point, requested_slug, n in rows:
         if bypassed:
             groups[(entry_point, requested_slug)] = n
+        elif orphaned:
+            n_orphaned += n
         else:
             n_attributed += n
-    return Bypass(groups=groups, n_attributed=n_attributed)
+    return Bypass(groups=groups, n_attributed=n_attributed, n_orphaned=n_orphaned)
 
 
 # --------------------------------------------------------------------------
