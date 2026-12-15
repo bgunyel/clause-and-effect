@@ -68,16 +68,19 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   is the sweep's work, as it should be. The counters
   are null when the patch never went on — opted out, or the install failed —
   because then nobody counted, and a 0 would say somebody had.
-- **``finally``.** The ledger's line and the seam counters' line — requests
-  matched, passed through, attempt rows written, and how many matched requests
-  have no row, or, when the patch never went on, one line saying the socket was
-  off in place of zeros — then the two forgotten-context lines, judge calls
-  that named no case and judge calls that declared no outer deadline, by stage
-  (#435), then dispose. Not on a disabled log, where nothing can have been
-  attempted: every row writer gates on ``is_enabled()``. The two registers do
-  not — ``stage_call`` counts whether or not a row will be written — but with
-  no row written their counts describe no row, and the warning ``stage_call``
-  logs on each stage's first is what a disabled run shows. Nor after a set-up
+- **``finally``.** The run's ledger line, the exit sweep's ledger line when
+  the sweep attempted a write or a read of it failed, and the seam counters'
+  line — requests matched, passed through, attempt rows written, how many
+  matched requests have no row, and how many of the exit sweep's fetches
+  passed through besides, or, when the patch never went on, one line
+  saying the socket was off in place of zeros — then the two forgotten-context
+  lines, judge calls that named no case and judge calls that declared no outer
+  deadline, by stage (#435), then dispose. Not on a disabled log, where
+  nothing can have been attempted: every row writer gates on ``is_enabled()``.
+  The two registers do not — ``stage_call`` counts whether or not a row will
+  be written — but with no row written their counts describe no row, and the
+  warning ``stage_call`` logs on each stage's first is what a disabled run
+  shows. Nor after a set-up
   that failed (#451), where nothing can have been written either, by another
   route: a storage layer that cannot import fails each writer's own import of
   it, and a gate that raises fails each writer's own gate — the wrappers raise
@@ -369,9 +372,10 @@ def _patch_on() -> bool:
 
 def _report() -> None:
     """
-    The ledger's line and the seam counters' line, at INFO — or, when the patch
-    never went on, the line saying so in place of counters nobody took — then
-    the two forgotten-context registers' lines (#21, #435): judge calls made
+    At INFO: the run's ledger line, the exit sweep's ledger line when it has
+    news (below), the seam counters' line — or, when the patch never went on,
+    the line saying so in place of counters nobody took — then the two
+    forgotten-context registers' lines (#21, #435): judge calls made
     with no case set, and judge calls made under no declared outer deadline,
     by stage. Lines of their own, because the ledger's says whether the rows
     landed and these whether they say what they claim; a reader of one must
