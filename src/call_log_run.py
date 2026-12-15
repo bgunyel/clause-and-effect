@@ -70,8 +70,9 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   because then nobody counted, and a 0 would say somebody had.
 - **``finally``.** The run's ledger line, the exit sweep's ledger line when
   the sweep attempted a write or a read of it failed, and the seam counters'
-  line — requests matched, passed through, attempt rows written, and how many
-  matched requests have no row, or, when the patch never went on, one line
+  line — requests matched, passed through, attempt rows written, how many
+  matched requests have no row, and how many of the exit sweep's fetches
+  passed through besides, or, when the patch never went on, one line
   saying the socket was off in place of zeros — then the two forgotten-context
   lines, judge calls that named no case and judge calls that declared no outer
   deadline, by stage (#435), then dispose. Not on a disabled log, where

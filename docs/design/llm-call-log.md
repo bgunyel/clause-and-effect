@@ -750,8 +750,10 @@ standard library.
      row.* is appended when K is below N, and *The exit sweep's S fetches
      passed through besides.* is appended when S is above zero. M is the run's
      own passed-through count. On a normal exit it is the count at the
-     snapshot, which is the value `seam_unmatched` was stamped with, if a run
-     row was written. With no snapshot it is the count at the report. S is
+     snapshot, which is the value `seam_unmatched` was stamped with, if
+     `finish_run` landed. A run row whose `finish_run` failed holds no stamped
+     value: the repository counts the failure in the ledger, and the sweep
+     runs all the same. With no snapshot it is the count at the report. S is
      what was passed through after the snapshot, the sweep's fetches among
      it. When the patch never went on, *Call log seam:
      the socket patch was not installed, so no request was counted and no
