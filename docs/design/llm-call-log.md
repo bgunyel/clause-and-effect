@@ -726,21 +726,44 @@ standard library.
   went on, because nobody counted and a 0 would say somebody had (#450 review
   round 2). Then one pass of the enrichment sweep (§*The enrichment sweep*,
   #436), after `finish_run` so that a Ctrl-C during it still leaves a
-  finished run. Its fetches pass through the socket, so the exit report's
-  *passed through* counts them and the stamped `seam_unmatched` does not.
-- **`finally`.** Two INFO lines, `LEDGER.report()` and the seam counters' —
-  *Call log seam: N requests matched, M passed through, K attempt rows
-  written.*, with *J matched requests have no attempt row.* appended when K is
-  below N; when the patch never went on, *Call log seam: the socket patch was
-  not installed, so no request was counted and no attempt row written.* in
-  place of zeros — then the two forgotten-context registers' lines (#435),
-  each in one of three forms: *Call log: no judge call was made, so no case
-  was checked.*, *Call log: every judge call named its case (12 of 12).*, or
-  *Call log: 3 of 12 judge calls named no case (A2: 2, C: 1), written with a
-  null case_id.*; and the same three for the outer deadline, the last
-  ending *written as undeclared.* — then dispose.
-  Each step is guarded, so a failing report costs the report and not the
-  dispose. The registers are reset on entry with the run and the ledger.
+  finished run. Just before the pass, `_mark_sweep()` snapshots the ledger
+  (`WriteLedger.snapshot()`) and the socket's passed-through count, so that
+  the exit report can state the sweep's work apart from the run's. The
+  sweep's fetches pass through the socket, but neither the stamped
+  `seam_unmatched` nor the exit report's *passed through* counts them. The
+  report gives them a clause of their own (below).
+- **`finally`.** The exit report, written by `_report()` at INFO, in this
+  order:
+  1. **The run's ledger line**, *Call log: …*. On a normal exit it is printed
+     from the snapshot taken before the exit sweep, so it holds the run's own
+     writes and reads and none of the sweep's. When the sweep never began, as
+     on an exit by exception, there is no snapshot and the line is
+     `LEDGER.report()`, which then holds only the run's.
+  2. **The exit sweep's line**, the same report over what the ledger counted
+     since that snapshot (`WriteLedger.since()`), labelled with
+     `SWEEP_LEDGER_LABEL`: *Call log, the exit sweep: …*. It prints only when
+     there was a snapshot and the sweep attempted a write or a read of it
+     failed (#436's review round 5, C9; #440). A sweep whose reads all ran and
+     that wrote nothing prints no line.
+  3. **The seam counters' line**, *Call log seam: N requests matched, M passed
+     through, K attempt rows written.* *J matched requests have no attempt
+     row.* is appended when K is below N, and *The exit sweep's S fetches
+     passed through besides.* is appended when S is above zero. M is the
+     passed-through count when the sweep began. That is the run's own count,
+     and the value `seam_unmatched` was stamped with. S is what the sweep's
+     fetches added after it. When the patch never went on, *Call log seam:
+     the socket patch was not installed, so no request was counted and no
+     attempt row written.* replaces the zeros.
+  4. **The two forgotten-context registers' lines** (#435), case attribution
+     first, then the outer deadline. Each takes one of three forms: *Call log:
+     no judge call was made, so no case was checked.*, *Call log: every judge
+     call named its case (12 of 12).*, or *Call log: 3 of 12 judge calls named
+     no case (A2: 2, C: 1), written with a null case_id.* The outer deadline
+     has the same three, and its last ends *written as undeclared.*
+
+  Then dispose. Each step is guarded, so a failing report costs the report
+  and not the dispose. The registers are reset on entry with the run and the
+  ledger.
 - **An exceptional exit is not finished.** The body's exception, `SystemExit`
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
   reports and disposes, and is re-raised. So an entry point calls `sys.exit`
@@ -1473,10 +1496,13 @@ documents. The name stayed `WriteLedger` though it now counts reads, because the
 rename would be churn the fix did not need. It is per process rather than per
 run, because that is what a process can honestly claim:
 `llm_run` is a database row, and a run whose writes all failed has no row to
-attach a count to. `LEDGER.report()` is the first of the two lines the
-entry-point seam logs at the end of every enabled run (§*The entry-point seam*,
-#433), and a run that attempted nothing says so rather than reporting *0 of 0*,
-which reads as success to someone skimming.
+attach a count to. The ledger's report opens the exit report the entry-point
+seam logs at the end of every enabled run, as the run's line. On a normal exit
+that line is printed from the ledger's snapshot taken before the exit sweep,
+and the sweep's writes and reads go on a line of their own. When the sweep
+never began, the run's line is `LEDGER.report()` (§*The entry-point seam* has
+the whole report; #433, #436). A run that attempted nothing says so rather than
+reporting *0 of 0*, which reads as success to someone skimming.
 
 **Departure 5 — the first failure of each kind is logged, not every failure.**
 The draft said each failure goes through `logging` at warning level, and that is

@@ -369,9 +369,10 @@ def _patch_on() -> bool:
 
 def _report() -> None:
     """
-    The ledger's line and the seam counters' line, at INFO — or, when the patch
-    never went on, the line saying so in place of counters nobody took — then
-    the two forgotten-context registers' lines (#21, #435): judge calls made
+    The run's ledger line, the exit sweep's ledger line when it has news (below),
+    and the seam counters' line, at INFO — or, when the patch never went on,
+    the line saying so in place of counters nobody took — then the two
+    forgotten-context registers' lines (#21, #435): judge calls made
     with no case set, and judge calls made under no declared outer deadline,
     by stage. Lines of their own, because the ledger's says whether the rows
     landed and these whether they say what they claim; a reader of one must
