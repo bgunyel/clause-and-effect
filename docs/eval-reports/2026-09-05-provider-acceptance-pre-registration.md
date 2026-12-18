@@ -4780,3 +4780,28 @@ hand, outside the repository, would not show in any of these.
 code that implements it. This file is carried by a commit, and that commit can
 be ordered against the commit of any acquisition row, as with the rest of this
 document.
+
+**Corrections to this amendment, 2026-12-18**, found in review of the branch that
+carries it, before it was merged. This file is append-only, so the text above is
+left as written and these four points correct it. None changes the new value.
+
+- **On §6's *"one surviving explanation by elimination"*.** The bullet under *What
+  stands* says the sentence now holds of every failure the control reports. That
+  claims too much. This amendment removes one other explanation, an unread
+  routing request. Attempts made outside a wrapper, and attempts whose call row
+  never landed, are still unseen by the control, and they can skew the
+  comparison too. [#540](https://github.com/bgunyel/clause-and-effect/issues/540)
+  holds them. §6's sentence is not amended here.
+- **On the two verdicts called false.** *The reason* says the table's second line
+  *"would have recorded a false"* disagreement and its third *"a false
+  agreement"*. Each is false only if those rows were organic, as the table's last
+  column supposes. Whether they were is what nobody can know, and that is why
+  the verdict is withheld.
+- **On *"Written before any acquisition row is read"*.** That is inferred from what
+  *Verified against* lists, and was not observed. Nothing checked there would
+  show a read made by hand.
+- **On the new row's *"an organic call ended on every named provider"*.** This
+  describes the control as built, which reports *not run* when any named provider
+  ended no organic call. §8's fourth row names only Parasail. The wider reading
+  came with the control, not with this amendment, and it is not registered here
+  either.
