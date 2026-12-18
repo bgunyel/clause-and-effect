@@ -1340,14 +1340,18 @@ def test_a_forced_re_test_stops_early_at_k_star_read_at_its_own_level():
 
     j = 3 because at the registered n for m = 1, k* is 1 at both levels for
     j = 1 and j = 2, so a fixture there passes under either reading.
+
+    The non-served attempt comes after 46 served ones so that the share's
+    level is driven too: 1 of 47 clears t at α/m and does not at α/(m·2³).
+    After 3 served, 1 of 4 clears at neither level.
     """
     rejected_reading = "k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at"
     j = int(registered(rejected_reading, "3"))
     n = int(registered("| 3 | 49 | 81 | 99 | 165 |", "49"))
     rows = (
-        [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[:3]]
+        [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[:46]]
         + [unserved(commit_sha=AFTER)]
-        + [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[3:n]]
+        + [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[46:n]]
     )
     assert len(rows) == 50  # 49 served, so a run that does not stop reaches n
 
@@ -1359,9 +1363,9 @@ def test_a_forced_re_test_stops_early_at_k_star_read_at_its_own_level():
 
     assert result.outcome is pr.Outcome.NO_RESPONSE_UNRESOLVED
     assert result.share.non_served == 1
-    assert result.share.attempts == 4
+    assert result.share.attempts == 47
     assert result.share.below_tolerance is False
-    assert result.n == 3
+    assert result.n == 46
     assert result.level == Fraction(1, 160)
 
 
