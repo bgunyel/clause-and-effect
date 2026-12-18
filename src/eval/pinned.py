@@ -36,6 +36,29 @@ _CASE_FILE = re.compile(r"article_.*_test_cases\.json")
 # Passed by :func:`load_pinned_cases` alone; see :class:`PinnedCases`.
 _LOADER = object()
 
+# How long one git call may run before it is read as hung (#482). It tells a
+# hung git from a slow one, so it is set far above the slowest healthy call and
+# is not a latency target: 10 s is 61 times the worst call measured.
+#
+# That worst was 163.3 ms, for `git -c core.commitGraph=false merge-base
+# --is-ancestor <tip> <root>` across this repository's whole history (1,253
+# commits, tip 005f369), cold. The same walk had a cold median of 107 to 114 ms,
+# and warm a median of 22 ms and a max of 35.3 ms. With the commit-graph, which
+# covered 689 of the commits, it took at most 18.6 ms cold and 2.3 ms warm, and
+# the loader's `cat-file` and `ls-tree` calls at most 52.1 ms cold and 3.8 ms
+# warm.
+#
+# Cold is git's object store and binary evicted from the page cache before each
+# call. Warm is after one unmeasured call of the same command: without it the
+# first call reads the packs from disk and is the max, which is how 113.1 ms was
+# first recorded here as warm. Two rounds of 40 calls per command, both argument
+# orders of the walk, git 2.43.0, i7-10750H (6 CPUs online), ext4 on NVMe,
+# 6,249 loose objects and 5.8 MiB of packs, load average 3.4 to 4.0, on
+# 2026-12-18. A max moves between runs: an earlier one that day had 128.5 ms
+# for the worst call. Not measured: a network or spinning disk, a machine under
+# heavy load, and evicted directory entries.
+GIT_TIMEOUT_SECONDS = 10.0
+
 
 @dataclass(frozen=True)
 class PinnedCase:
@@ -107,7 +130,29 @@ class PinnedCases:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
+    """
+    One git call, killed after ``GIT_TIMEOUT_SECONDS``: every call here is this one.
+
+    A git that runs past the bound raises ``ValueError``, as one that does not
+    know the object does in both callers, so a caller handles no new type and
+    the message is what tells the two apart (#482).
+
+    Two hangs are outside the bound, because ``subprocess.run`` waits for both
+    with none of its own. Before the timeout starts, it waits for the child to
+    enter ``repo`` and execute git, so either of them on a stalled mount is
+    waited for and nothing is killed. After the kill, it waits for the process
+    to end, so a git the kernel holds in an uninterruptible disk wait is waited
+    for until the kernel lets it go.
+    """
+    command = ["git", *args]
+    try:
+        return subprocess.run(
+            command, cwd=repo, capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            f"git timed out after {GIT_TIMEOUT_SECONDS} s, so it cannot tell: {' '.join(command)}"
+        ) from exc
 
 
 def load_pinned_cases(tree: str, *, repo: Path = _REPO_ROOT) -> PinnedCases:
@@ -200,9 +245,10 @@ def git_is_ancestor(ancestor: str, descendant: str, *, repo: Path = _REPO_ROOT) 
     Whether ``ancestor`` is ``descendant`` or one of its ancestors.
 
     ``git merge-base --is-ancestor`` exits 0 for yes and 1 for no. Anything
-    else, an unknown object above all, raises ``ValueError``: *does not
-    descend* and *cannot tell* are different answers, and reading the second
-    as the first would silently drop a re-test's rows or keep a lapsed pass.
+    else, an unknown object above all, raises ``ValueError``, and so does a git
+    that hangs (:func:`_git`): *does not descend* and *cannot tell* are
+    different answers, and reading the second as the first would silently drop
+    a re-test's rows or keep a lapsed pass.
     """
     result = _git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
     if result.returncode == 0:

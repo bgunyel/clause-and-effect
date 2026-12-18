@@ -13,8 +13,10 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -313,3 +315,77 @@ def test_a_loaded_set_is_accepted_by_the_reads(repo):
     loaded = pinned.load_pinned_cases(tree, repo=repo)
 
     assert require_pinned_cases(loaded) is loaded
+
+
+# --------------------------------------------------------------------------
+# A git that hangs (#482)
+# --------------------------------------------------------------------------
+
+
+def put_fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    """
+    Put a ``git`` that runs ``script`` first on ``PATH``.
+
+    A script hangs with ``exec sleep``, so the sleep is the process the timeout
+    kills. Run as the shell's child it would outlive the test as an orphan.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(f"#!/bin/sh\n{script}", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_a_hung_git_raises_cannot_tell_at_the_bound_and_says_it_timed_out(tmp_path, monkeypatch):
+    """Before #482 this waited for git with no bound, and the read never finished."""
+    put_fake_git(tmp_path, monkeypatch, "exec sleep 30\n")
+    monkeypatch.setattr(pinned, "GIT_TIMEOUT_SECONDS", 0.2)
+
+    started = time.monotonic()
+    with pytest.raises(ValueError) as refused:
+        pinned.git_is_ancestor("a" * 40, "b" * 40, repo=tmp_path)
+    elapsed = time.monotonic() - started
+
+    assert str(refused.value) == (
+        "git timed out after 0.2 s, so it cannot tell: git merge-base --is-ancestor "
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    )
+    # Far above the 0.2 s bound, so a loaded machine passes, and under both the
+    # 30 s sleep and the module's own 10 s, so a call that kept that bound and
+    # not the lowered one fails here.
+    assert elapsed < 5
+
+
+@pytest.mark.parametrize(
+    ("hangs_on", "command"),
+    [
+        ("cat-file -t", "git cat-file -t cccccccccccccccccccccccccccccccccccccccc"),
+        ("ls-tree -z", "git ls-tree -z cccccccccccccccccccccccccccccccccccccccc"),
+        ("cat-file blob", "git cat-file blob dddddddddddddddddddddddddddddddddddddddd"),
+    ],
+)
+def test_each_git_call_of_a_case_text_load_is_bounded(tmp_path, monkeypatch, hangs_on, command):
+    """
+    The fake answers the calls before ``hangs_on`` as git would, and hangs there.
+
+    So a loader call that stopped going through the bounded ``_git`` fails its
+    own row. The bound is 1 s and not 0.2 s because the answered calls must
+    finish inside it too, on a loaded machine as well.
+    """
+    put_fake_git(
+        tmp_path,
+        monkeypatch,
+        'case "$1 $2" in\n'
+        f'  "{hangs_on}") exec sleep 30 ;;\n'
+        '  "cat-file -t") echo tree ;;\n'
+        f"""  "ls-tree -z") printf '100644 blob {"d" * 40}\\tarticle_05_test_cases.json\\0' ;;\n"""
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    monkeypatch.setattr(pinned, "GIT_TIMEOUT_SECONDS", 1.0)
+
+    with pytest.raises(ValueError) as refused:
+        pinned.load_pinned_cases("c" * 40, repo=tmp_path)
+
+    assert str(refused.value) == f"git timed out after 1.0 s, so it cannot tell: {command}"
