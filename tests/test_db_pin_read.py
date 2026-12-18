@@ -1330,6 +1330,41 @@ def test_a_re_test_counts_only_rows_descending_from_its_cause_at_the_reserve_lev
     assert result.passed is True
 
 
+def test_a_forced_re_test_stops_early_at_k_star_read_at_its_own_level():
+    """
+    The early stop at a re-test's level, α/(m·2ʲ) (#480). At j = 3, m = 1 and
+    n = 49, k* is 1 at that level and 2 at α/m, the reading the re-test share
+    amendment rejected. Read at α/m the run does not stop at its one
+    non-served attempt: it goes on to n and reads MEMBER, on a share that does
+    not clear.
+
+    j = 3 because at the registered n for m = 1, k* is 1 at both levels for
+    j = 1 and j = 2, so a fixture there passes under either reading.
+    """
+    rejected = "k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at"
+    j = int(registered(rejected, "3"))
+    n = int(registered("| 3 | 49 | 81 | 99 | 165 |", "49"))
+    rows = (
+        [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[:3]]
+        + [unserved(commit_sha=AFTER)]
+        + [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[3:49]]
+    )
+    assert len(rows) == 50  # 49 served, so a run that does not stop reaches n
+
+    result = read(
+        rows, m=1, j=j, n=n, tolerance=TEN,
+        case_list=LONG_CASES, case_list_sha256=LONG_CASES_SHA256, cases=LONG_PINNED,
+        re_test_cause=CAUSE, causes=(pr.Cause(sha=CAUSE, reaches=None),),
+    )
+
+    assert result.outcome is pr.Outcome.NO_RESPONSE_UNRESOLVED
+    assert result.share.non_served == 1
+    assert result.share.attempts == 4
+    assert result.share.below_tolerance is False
+    assert result.n == 3
+    assert result.level == Fraction(1, 160)
+
+
 def test_a_pass_is_declined_when_only_a_re_test_row_has_no_commit():
     """
     A run with no commit cannot be placed against the cause. It is not counted
