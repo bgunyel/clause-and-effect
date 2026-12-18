@@ -1610,9 +1610,9 @@ def shape_positive_control(
     routing request cannot be read is in no rate, but it may have been organic,
     so it could have turned *agrees* into *disagrees* or the reverse. One such
     row anywhere in the ``(model, channel)`` family is enough, the pin read's
-    ``no_unknown_regime`` scope. **The trade:** a stray row served by a
-    provider outside the comparison withholds it too, though it could not have
-    changed the rates.
+    ``no_unknown_regime`` scope. **The trade:** a call that did not end on a
+    named provider, because another provider or none served its last attempt,
+    withholds it too, though it could not have changed the rates.
     """
     channel, reference, others = validate_control(channel, reference, comparisons)
     rows = [_Attempt(*row) for row in attempt_rows]

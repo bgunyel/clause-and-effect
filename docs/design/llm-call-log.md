@@ -1911,8 +1911,8 @@ has four doors instead of two.
 
 The second row was read off the installed enum on 2026-11-30 —
 `ModelNames.DEEPSEEK_V_4_FLASH_0731.value` is `deepseek-v4-flash-0731` — rather
-than inherited from the two code comments that said so; `llm_call` itself has
-never held a row.
+than inherited from the two code comments that said so. It was not read off an
+`llm_call` row: none had been written when this was recorded.
 
 ### Cost is read, never computed
 
@@ -2671,9 +2671,10 @@ Decided here, and flagged on the pull request rather than settled silently:
   leaves such a row out of its rates, and the row may have been an organic call
   that would have turned the verdict. It is read last, so broken attribution,
   attribution not checked and *not run* are reported as before. The rates and
-  both counts are returned all the same. The trade: a stray row served by a
-  provider outside the comparison withholds the verdict too, though it could
-  not have changed the rates.
+  both counts are returned all the same. The trade: an unknown-regime call that
+  did not end on a named provider, because another provider or none served its
+  last attempt, withholds the verdict too, though it could not have changed the
+  rates.
 - **Handoff is not bounded.** The lapsed-pass amendment lapses a pass on a cause
   recorded *before the acceptance read is handed off*, and where handoff falls is
   open on map #6. Until it is decided, every declared cause after the pass

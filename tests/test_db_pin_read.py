@@ -1557,9 +1557,10 @@ def test_the_control_agrees_when_the_reference_is_worse_than_every_comparison():
     assert result.rates == {PARASAIL: (2, 4), VENICE: (0, 4), CORE: (1, 4)}
 
 
-def test_the_control_disagrees_when_the_reference_is_not_worse_than_one_comparison():
-    """Rank and direction only: equal rates are not *worse*."""
-    rows = PLANTED + organic(PARASAIL, 1, status="STRUCTURE_PROBLEM") + organic(PARASAIL, 3) + organic(VENICE, 4) + organic(CORE, 1, status="STRUCTURE_PROBLEM") + organic(CORE, 3)
+@pytest.mark.parametrize("equal, better", [(CORE, VENICE), (VENICE, CORE)], ids=["the-last", "the-first"])
+def test_the_control_disagrees_when_the_reference_is_not_worse_than_one_comparison(equal, better):
+    """Rank and direction only: equal rates are not *worse*, whichever comparison is the equal one."""
+    rows = PLANTED + organic(PARASAIL, 1, status="STRUCTURE_PROBLEM") + organic(PARASAIL, 3) + organic(better, 4) + organic(equal, 1, status="STRUCTURE_PROBLEM") + organic(equal, 3)
 
     assert control(rows).outcome is pr.ControlOutcome.DISAGREES
 
@@ -1574,6 +1575,14 @@ def test_the_control_is_not_run_when_organic_routing_never_reaches_the_reference
     assert result.outcome is not pr.ControlOutcome.DISAGREES
     assert result.unserved == (PARASAIL,)
     assert result.outcome.value == "not run"
+
+
+def test_the_control_is_not_run_when_organic_routing_never_reaches_a_comparison():
+    """*Not run* is any named provider's absence, not only the reference's."""
+    result = control(PLANTED + organic(PARASAIL, 4, status="STRUCTURE_PROBLEM") + organic(VENICE, 4))
+
+    assert result.outcome is pr.ControlOutcome.NOT_RUN
+    assert result.unserved == (CORE,)
 
 
 def test_forced_rows_on_the_reference_do_not_run_an_organic_control():
@@ -1691,8 +1700,9 @@ def test_an_unknown_regime_in_the_family_withholds_the_controls_verdict(
     §8 as amended under #477: where the control would agree or disagree, one
     unknown-regime row in its family withholds the verdict, because the rows
     it leaves out could have decided it. The rates and the count are returned
-    all the same. The last case is the trade: a row served outside the
-    comparison withholds it too, though it could not have changed the rates.
+    all the same. The last case is one side of the trade: a row served outside
+    the comparison withholds it too, though it could not have changed the
+    rates. The other side, a row no provider served, is in ``ROW_SHAPES``.
     """
     result = control(PLANTED + compared(parasail_failed) + unknown)
 
@@ -1772,6 +1782,94 @@ def test_an_unknown_regime_on_another_channel_leaves_the_verdict():
 
     assert result.outcome.value == "agrees in rank and direction"
     assert result.n_unknown_regime == 0
+
+
+# *Any* row counts, so the rule is driven on rows of every shape, each case
+# differing from a served, finished, fully recorded row in what its id names.
+# With one shape only, a count that skipped the rest, such as a row no provider
+# served, left the suite green (#477, PR #548 round 1, F1). A retried call is
+# two rows, and each is an attempt. The fields are ``attempt``'s.
+RETRIED = uuid.UUID(int=7)
+UNSERVED = dict(served_provider=None, http_status=None, routing_chain=None, endpoints=None)
+ROW_SHAPES = {
+    "served": [{}],
+    "unserved-transport": [dict(UNSERVED, status="TRANSPORT_PROBLEM", error_type="httpx.ReadTimeout")],
+    "unserved-timeout": [dict(UNSERVED, status="TIMEOUT", error_type="asyncio.exceptions.CancelledError")],
+    "structure-failure": [dict(status=FAILED)],
+    "retried-call": [dict(call_id=RETRIED, seq=1), dict(call_id=RETRIED, seq=2)],
+    "no-commit": [dict(commit_sha=None)],
+    "header-absent": [dict(metadata_header="absent")],
+    "deadline-undeclared": [dict(outer_deadline_declared=False)],
+}
+UNKNOWN_ROWS = [
+    *(
+        pytest.param([dict(row, requested_provider=EMPTY_ONLY) for row in rows], id=name)
+        for name, rows in ROW_SHAPES.items()
+    ),
+    pytest.param([dict(requested_provider="only Venice")], id="request-not-an-object"),
+    pytest.param([dict(requested_provider={"only": "Venice"})], id="only-a-string"),
+    pytest.param([dict(requested_provider={"only": [3]})], id="only-a-non-string-member"),
+]
+OTHER_ROWS = [
+    *(
+        pytest.param([dict(row, requested_provider=None) for row in rows], id=name)
+        for name, rows in ROW_SHAPES.items()
+    ),
+    pytest.param([dict(requested_provider={"only": [VENICE, CORE]})], id="config-pin"),
+]
+
+
+@pytest.mark.parametrize("rows", UNKNOWN_ROWS)
+def test_any_unknown_regime_row_withholds_the_verdict_whatever_its_shape(rows):
+    """
+    The trade's other side is here: a row no provider served withholds the
+    verdict too, though it could not have changed the rates.
+    """
+    result = control(PLANTED + AGREEING + [attempt(**fields) for fields in rows])
+
+    assert result.outcome.value == "regime unknown"
+    assert result.rates == {"Parasail": (2, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}
+    assert (result.n_unknown_regime, result.n_other_routing) == (len(rows), 0)
+
+
+@pytest.mark.parametrize("rows", OTHER_ROWS)
+def test_any_other_routing_row_is_counted_whatever_its_shape(rows):
+    """``n_other_routing`` decides nothing, so a row it missed would show nowhere else."""
+    result = control(PLANTED + AGREEING + [attempt(**fields) for fields in rows])
+
+    assert result.outcome.value == "agrees in rank and direction"
+    assert (result.n_unknown_regime, result.n_other_routing) == (0, len(rows))
+
+
+@pytest.mark.parametrize("rows", UNKNOWN_ROWS)
+def test_any_unknown_regime_row_declines_a_pass_whatever_its_shape(rows):
+    """The pin read's ``no_unknown_regime``, the scope the control's rule takes."""
+    result = read(cell() + [attempt(**fields) for fields in rows])
+
+    assert result.admissibility == holding_all_but("no_unknown_regime")
+    assert (result.n_unknown_regime, result.n_other_regime) == (len(rows), 0)
+    assert result.passed is False
+
+
+@pytest.mark.parametrize("rows", UNKNOWN_ROWS)
+def test_difficulty_counts_any_unknown_regime_row_whatever_its_shape(rows):
+    """
+    The regime is the first ground read of a recorded call, so an unserved row
+    is counted here and not as *not served*. This read selects no commit,
+    header or deadline, so those three shapes reach it as a served row.
+    """
+    shaped = [
+        served(
+            "gdpr_art5_case1", status=f.get("status", "OK"), seq=f.get("seq", 1), call=f.get("call_id", "new"),
+            routing=f["requested_provider"], provider=f.get("served_provider", VENICE), http=f.get("http_status", 200),
+        )
+        for f in rows
+    ]
+
+    result = pr.shape_failure_by_difficulty(shaped, regime=pr.Regime.ORGANIC, cases=QUOTES, count_tokens=words)
+
+    assert result.points == ()
+    assert (result.n_unknown_regime, result.n_other_regime, result.n_not_served) == (len(rows), 0, 0)
 
 
 @pytest.mark.parametrize("comparisons", [(), (PARASAIL,), (VENICE, VENICE), "Venice"])

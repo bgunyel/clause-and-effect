@@ -4805,3 +4805,16 @@ left as written and these four points correct it. None changes the new value.
   ended no organic call. §8's fourth row names only Parasail. The wider reading
   came with the control, not with this amendment, and it is not registered here
   either.
+
+**A fifth correction, 2026-12-18**, found in review of the pull request that
+carries this amendment, before it was merged. It does not change the new value
+either.
+
+- **On *"The trade, recorded"*.** It names only an attempt that a provider outside
+  the comparison served. The cost is wider. A rate counts a call under the
+  provider that served its last attempt, so no unknown-regime call that ended
+  elsewhere could have changed the rates, and each one withholds the verdict all
+  the same. That includes a call whose last attempt no provider served, as after
+  a transport failure or a timeout. The new value already covers these: the
+  control's family is every attempt, whichever provider served it, and one is
+  enough.

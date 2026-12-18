@@ -41,10 +41,13 @@ where the pin read may not.
 
 ## The trade
 
-A stray unknown-regime row served by a provider outside the comparison also
-withholds the verdict, though it could not have changed the rates. Narrowing
-the rule to the named providers would keep that verdict. It would also give the
-control a scope of its own, different from the pin read's.
+An unknown-regime call that did not end on a named provider also withholds the
+verdict, though it could not have changed the rates: a rate counts a call under
+the provider that served its last attempt. Either a provider outside the
+comparison served that attempt, or no provider did, as after a transport
+failure or a timeout. Narrowing the rule to calls that ended on a named
+provider would keep that verdict. It would also give the control a scope of its
+own, different from the pin read's.
 
 ## What was rejected, and why
 
