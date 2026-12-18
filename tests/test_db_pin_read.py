@@ -1645,6 +1645,139 @@ def test_an_empty_only_on_the_reference_is_an_unknown_regime_and_does_not_run_th
     assert result.n_unknown_regime == 4
 
 
+# A request `reads._only_of` cannot place, so a row of an unknown regime (#439).
+EMPTY_ONLY = {"only": []}
+FAILED = "STRUCTURE_PROBLEM"
+BAIDU = "Baidu"
+
+
+@pytest.mark.parametrize(
+    "parasail_failed, unknown, rates, n_unknown",
+    [
+        pytest.param(
+            2, organic(PARASAIL, 1, requested_provider=EMPTY_ONLY),
+            {"Parasail": (2, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
+            id="would-agree-and-agree-as-organic",
+        ),
+        pytest.param(
+            0, organic(PARASAIL, 1, status=FAILED, requested_provider=EMPTY_ONLY),
+            {"Parasail": (0, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
+            id="would-disagree-but-agree-as-organic",
+        ),
+        pytest.param(
+            1, organic(CORE, 2, status=FAILED, requested_provider=EMPTY_ONLY),
+            {"Parasail": (1, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 2,
+            id="would-agree-but-disagree-as-organic",
+        ),
+        pytest.param(
+            2, organic(BAIDU, 1, requested_provider=EMPTY_ONLY),
+            {"Parasail": (2, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
+            id="served-outside-the-comparison",
+        ),
+    ],
+)
+def test_an_unknown_regime_in_the_family_withholds_the_controls_verdict(
+    parasail_failed, unknown, rates, n_unknown
+):
+    """
+    §8 as amended under #477: where the control would agree or disagree, one
+    unknown-regime row in its family withholds the verdict, because the rows
+    it leaves out could have decided it. The rates and the count are returned
+    all the same. The last case is the trade: a row served outside the
+    comparison withholds it too, though it could not have changed the rates.
+    """
+    rows = (
+        PLANTED
+        + organic(PARASAIL, parasail_failed, status=FAILED)
+        + organic(PARASAIL, 4 - parasail_failed)
+        + organic(VENICE, 4) + organic(CORE, 4)
+        + unknown
+    )
+
+    result = control(rows)
+
+    assert result.outcome is pr.ControlOutcome.REGIME_UNKNOWN
+    assert result.outcome.value == "regime unknown"
+    assert result.rates == rates
+    assert result.unserved == ()
+    assert result.invariants == pr.Invariants(
+        pin=pr.Invariant.PASSED, n_pin_checked=1, n_pin_disagree=0,
+        chain=pr.Invariant.PASSED, n_chain_checked=12, n_chain_disagree=0, n_chain_unchecked=0,
+    )
+    assert (result.n_unknown_regime, result.n_other_routing) == (n_unknown, 0)
+
+
+# Rows that agree beside an agreeing planted pin, so each case below is the
+# one condition that keeps the control from its verdict.
+AGREEING = (
+    organic(PARASAIL, 2, status=FAILED) + organic(PARASAIL, 2) + organic(VENICE, 4) + organic(CORE, 4)
+)
+DISAGREEING_PIN = [attempt(requested_provider={"only": [CORE], "allow_fallbacks": False})]
+
+
+@pytest.mark.parametrize(
+    "rows, outcome",
+    [
+        pytest.param(DISAGREEING_PIN + AGREEING, "attribution is broken", id="broken-pin"),
+        pytest.param(
+            PLANTED + AGREEING + organic(VENICE, 1, routing_chain=chain((CORE, 200))),
+            "attribution is broken", id="broken-chain",
+        ),
+        pytest.param(AGREEING, "attribution not checked", id="no-planted-pin"),
+        pytest.param(
+            PLANTED + AGREEING + organic(VENICE, 1, routing_chain=None),
+            "attribution not checked", id="unread-chain",
+        ),
+        pytest.param(
+            PLANTED + organic(VENICE, 4) + organic(CORE, 4), "not run", id="reference-unserved",
+        ),
+    ],
+)
+def test_an_unknown_regime_never_replaces_an_earlier_outcome(rows, outcome):
+    """
+    It is read last, so it replaces only *agrees* and *disagrees* (#477). Each
+    family gives the same outcome with the unknown-regime row and without it.
+    """
+    unknown = organic(PARASAIL, 1, requested_provider=EMPTY_ONLY)
+
+    result = control(rows + unknown)
+
+    assert control(rows).outcome.value == outcome
+    assert result.outcome.value == outcome
+    assert result.n_unknown_regime == 1
+
+
+@pytest.mark.parametrize(
+    "parasail_failed, outcome", [(2, "agrees in rank and direction"), (0, "does not reproduce")]
+)
+def test_another_routing_never_withholds_the_controls_verdict(parasail_failed, outcome):
+    """A request that was read, as a different condition, decides nothing (ADR 0009)."""
+    rows = (
+        PLANTED
+        + organic(PARASAIL, parasail_failed, status=FAILED)
+        + organic(PARASAIL, 4 - parasail_failed)
+        + organic(VENICE, 4) + organic(CORE, 4)
+        + organic(PARASAIL, 1, requested_provider=None)
+        + organic(CORE, 1, requested_provider={"order": [CORE], "require_parameters": True})
+        + organic(BAIDU, 1, llm_server="groq", requested_provider=EMPTY_ONLY)
+    )
+
+    result = control(rows)
+
+    assert result.outcome.value == outcome
+    assert (result.n_unknown_regime, result.n_other_routing) == (0, 3)
+
+
+def test_an_unknown_regime_on_another_channel_leaves_the_verdict():
+    """The scope is the control's ``(model, channel)`` family, not every row it is given."""
+    rows = PLANTED + AGREEING + organic(PARASAIL, 1, channel="json_schema", requested_provider=EMPTY_ONLY)
+
+    result = control(rows)
+
+    assert result.outcome.value == "agrees in rank and direction"
+    assert result.n_unknown_regime == 0
+
+
 @pytest.mark.parametrize("comparisons", [(), (PARASAIL,), (VENICE, VENICE), "Venice"])
 def test_malformed_comparisons_are_refused(comparisons):
     with pytest.raises(ValueError, match="comparisons"):

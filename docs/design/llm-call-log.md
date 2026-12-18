@@ -99,8 +99,8 @@ states and this document does not restate.
 
 The MiniMax table above has a second job under that registration: reproducing it
 from the log's own rows — in rank and direction, on terms the entry fixes — is the
-**positive control** for provider attribution. It is prospective, because
-`record_attempt` has no caller in `src/` yet.
+**positive control** for provider attribution. It is prospective: the read is
+built, and no acquisition has been recorded for it to run over.
 
 ### A second reason arrived on 2026-08-26
 
@@ -2473,8 +2473,8 @@ cell. The **positive control** is the pre-registration's §7 reproduction. The
 cell: two reads of one cell are refused, since which is current is the
 caller's to say. **Failure rate
 against difficulty** is #7's read 7. Each implements the provider-acceptance
-pre-registration **as amended through its latest dated append, 2026-11-25**
-(#425), and cites it. None restates its numerals.
+pre-registration **as amended through its latest dated append, 2026-12-18**
+(#477), and cites it. None restates its numerals.
 
 - **Every numeral is declared.** α, the tolerance in force, R1's m, the
   reserve slot j, R2's n, the case list and its registered sha256 arrive in a
@@ -2546,7 +2546,8 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `only`, so a forced pin and a one-provider `only` that allows fallbacks are
   two groups, and so are organic and another routing with no `only`. The
   positive control counts the channel's other routings in `n_other_routing`,
-  and decides nothing on it.
+  and decides nothing on it. Its `n_unknown_regime` does decide: above zero, it
+  withholds the verdict (#477, ADR 0010).
 - **The read is sequential**, one row per attempt in time order. The rule-in
   point is the attempt that brings the cell to n. Rule-out is a run of
   consecutive failures whose uncorrected lower bound is above t (R5), which is
@@ -2571,7 +2572,8 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   qualifier on the label and not an outcome, because the rate stays. R-d reads
   only the pools the router chose from, never a pool under a measurement pin,
   which our own `only` shaped. The control's *not run* is its own outcome,
-  beside *attribution broken* and *attribution not checked*, and the control
+  beside *attribution broken*, *attribution not checked* and *regime unknown*,
+  and the control
   counts structure failures only, §7's quantity, per **call** on both sides
   of its rate: a call counts under the provider that served its last attempt,
   so a provider's transport retries cannot dilute its rate.
@@ -2661,6 +2663,17 @@ Decided here, and flagged on the pull request rather than settled silently:
 - **The positive control is not run when no organic call ended on one of the
   named providers**, not only the reference. A comparison that never appeared did not
   create the condition either.
+- **An unknown regime withholds the positive control's verdict** (#477, ADR
+  0010). Unlike its neighbours here, this one is Bertan's decision and is
+  registered, as the pre-registration's amendment of 2026-12-18. Where the
+  control would agree or disagree, one unknown-regime attempt anywhere in its
+  `(model, channel)` family makes the outcome *regime unknown*. The control
+  leaves such a row out of its rates, and the row may have been an organic call
+  that would have turned the verdict. It is read last, so broken attribution,
+  attribution not checked and *not run* are reported as before. The rates and
+  both counts are returned all the same. The trade: a stray row served by a
+  provider outside the comparison withholds the verdict too, though it could
+  not have changed the rates.
 - **Handoff is not bounded.** The lapsed-pass amendment lapses a pass on a cause
   recorded *before the acceptance read is handed off*, and where handoff falls is
   open on map #6. Until it is decided, every declared cause after the pass
