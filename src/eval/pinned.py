@@ -38,16 +38,25 @@ _LOADER = object()
 
 # How long one git call may run before it is read as hung (#482). It tells a
 # hung git from a slow one, so it is set far above the slowest healthy call and
-# is not a latency target: 10 s is 78 times the worst call measured.
+# is not a latency target: 10 s is 61 times the worst call measured.
 #
-# That worst was 128.5 ms, for `git -c core.commitGraph=false merge-base
+# That worst was 163.3 ms, for `git -c core.commitGraph=false merge-base
 # --is-ancestor <tip> <root>` across this repository's whole history (1,253
-# commits, tip 005f369), with git's object store and binary evicted from the
-# page cache before each call. With the commit-graph the same walk took at most
-# 18.0 ms cold and 2.0 ms warm, and the loader's `cat-file` and `ls-tree` calls
-# at most 14.5 ms cold. 40 calls of each, git 2.43.0, i7-10750H (6 CPUs online),
-# ext4 on NVMe, load average 3.4, on 2026-12-18. Not measured: a network or
-# spinning disk, a machine under heavy load, and evicted directory entries.
+# commits, tip 005f369), cold. The same walk had a cold median of 107 to 114 ms,
+# and warm a median of 22 ms and a max of 35.3 ms. With the commit-graph, which
+# covered 689 of the commits, it took at most 18.6 ms cold and 2.3 ms warm, and
+# the loader's `cat-file` and `ls-tree` calls at most 52.1 ms cold and 3.8 ms
+# warm.
+#
+# Cold is git's object store and binary evicted from the page cache before each
+# call. Warm is after one unmeasured call of the same command: without it the
+# first call reads the packs from disk and is the max, which is how 113.1 ms was
+# first recorded here as warm. Two rounds of 40 calls per command, both argument
+# orders of the walk, git 2.43.0, i7-10750H (6 CPUs online), ext4 on NVMe,
+# 6,249 loose objects and 5.8 MiB of packs, load average 3.4 to 4.0, on
+# 2026-12-18. A max moves between runs: an earlier one that day had 128.5 ms
+# for the worst call. Not measured: a network or spinning disk, a machine under
+# heavy load, and evicted directory entries.
 GIT_TIMEOUT_SECONDS = 10.0
 
 
