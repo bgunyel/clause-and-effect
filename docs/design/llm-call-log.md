@@ -2592,9 +2592,10 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
   tell* as *does not descend*. A git that cannot answer about a full hash
   costs the read, and so does one that hangs: each call is killed after
-  `src.eval.pinned.GIT_TIMEOUT_SECONDS` and raises (#482). Within one shaping
-  git is asked once per distinct cause and commit, and never again for the
-  same pair. Nothing is kept between reads.
+  `src.eval.pinned.GIT_TIMEOUT_SECONDS` and raises (#482), except in the two
+  hangs `src.eval.pinned._git` names, which no timeout reaches. Within one
+  shaping git is asked once per distinct cause and commit, and never again for
+  the same pair. Nothing is kept between reads.
   A raise from git ends the shaping, and the cache ends with it, so a pair git
   cannot place is never answered. The async repository shapes this read, and
   no other, in a worker thread, so git's subprocesses do not block the event

@@ -475,15 +475,16 @@ class AsyncCallLog:
         caller yet. The cancel propagates and the read is counted neither ran
         nor failed, as a cancel during its queries already was.
 
-        A git that hangs holds its worker, cancelled or not, for at most
+        A git that hangs holds its worker, cancelled or not, for
         ``src.eval.pinned.GIT_TIMEOUT_SECONDS`` (#482). It is then killed and
         raises, which ends the shaping, so one hang costs one bound and, with
         nobody having cancelled, the read, counted as failed. The bound matters
-        past this read: the worker is one of the loop's shared executor, which
-        ``getaddrinfo`` also uses, and ``asyncio.run``'s shutdown and the
-        interpreter's exit both wait for it. A caller's own ``ancestry`` has no
-        bound but its own, and ``src.eval.pinned._git`` names the one hang a
-        kill does not end.
+        past this read. The worker is one of the loop's shared executor, which
+        ``getaddrinfo`` also uses. ``asyncio.run``'s shutdown waits for it up
+        to 300 s (``THREAD_JOIN_TIMEOUT``, Python 3.13), then warns and
+        returns, and the interpreter's exit joins it with no bound. All of that
+        still holds for what the timeout does not reach: a caller's own
+        ``ancestry``, and the two hangs ``src.eval.pinned._git`` names.
         """
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)

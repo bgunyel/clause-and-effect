@@ -352,13 +352,16 @@ def test_a_hung_git_raises_cannot_tell_at_the_bound_and_says_it_timed_out(hung_g
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     )
     # Far above the 0.2 s bound, so a loaded machine passes, and under both the
-    # 30 s sleep and the module's own 10 s, so a bound written into the call
-    # instead of read from the constant fails here.
+    # 30 s sleep and the module's own 10 s, so a call that kept that bound and
+    # not the lowered one fails here.
     assert elapsed < 5
 
 
 def test_a_hung_git_ends_a_case_text_load_the_same_way(hung_git):
-    """The loader's git calls go through the one bounded call, not a second one."""
+    """
+    The loader reaches the same bounded call. This drives its first git call,
+    ``cat-file -t``; the fake never answers, so the two after it do not run.
+    """
     with pytest.raises(ValueError) as refused:
         pinned.load_pinned_cases("c" * 40, repo=hung_git)
 

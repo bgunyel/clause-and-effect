@@ -128,9 +128,12 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     know the object does in both callers, so a caller handles no new type and
     the message is what tells the two apart (#482).
 
-    The bound holds for a git that a kill ends. ``subprocess.run`` waits for
-    the killed process with no bound of its own, so one the kernel holds in an
-    uninterruptible disk wait is waited for until the kernel lets it go.
+    Two hangs are outside the bound, because ``subprocess.run`` waits for both
+    with none of its own. Before the timeout starts, it waits for the child to
+    enter ``repo`` and execute git, so either of them on a stalled mount is
+    waited for and nothing is killed. After the kill, it waits for the process
+    to end, so a git the kernel holds in an uninterruptible disk wait is waited
+    for until the kernel lets it go.
     """
     command = ["git", *args]
     try:
