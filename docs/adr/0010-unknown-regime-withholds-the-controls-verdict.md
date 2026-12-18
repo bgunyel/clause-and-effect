@@ -17,8 +17,9 @@ attempt of an unknown regime. Bertan decided this, relayed on #477 on
   `NOT_RUN` keep their precedence, with an unknown regime present or not.
 - **The scope is the whole family**, as it is for the pin read's
   `no_unknown_regime`. The provider that served the row does not matter.
-- **The rates and both counts are returned unchanged**, so a reader can see
-  what was withheld and why.
+
+The rates and both counts are returned unchanged, so a reader can see what was
+withheld and why. #477's brief asks for that as behaviour.
 
 §8 of the provider-acceptance pre-registration fixes what each control outcome
 means, so this is also a dated amendment to that file (2026-12-18). It was

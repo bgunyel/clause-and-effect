@@ -1651,28 +1651,36 @@ FAILED = "STRUCTURE_PROBLEM"
 BAIDU = "Baidu"
 
 
+def compared(parasail_failed: int) -> list[tuple]:
+    """Four organic calls on each compared provider, ``parasail_failed`` of Parasail's failing."""
+    return (
+        organic(PARASAIL, parasail_failed, status=FAILED) + organic(PARASAIL, 4 - parasail_failed)
+        + organic(VENICE, 4) + organic(CORE, 4)
+    )
+
+
 @pytest.mark.parametrize(
     "parasail_failed, unknown, rates, n_unknown",
     [
         pytest.param(
             2, organic(PARASAIL, 1, requested_provider=EMPTY_ONLY),
             {"Parasail": (2, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
-            id="would-agree-and-agree-as-organic",
+            id="one-clean-on-the-reference",
         ),
         pytest.param(
             0, organic(PARASAIL, 1, status=FAILED, requested_provider=EMPTY_ONLY),
             {"Parasail": (0, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
-            id="would-disagree-but-agree-as-organic",
+            id="one-failed-on-the-reference",
         ),
         pytest.param(
             1, organic(CORE, 2, status=FAILED, requested_provider=EMPTY_ONLY),
             {"Parasail": (1, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 2,
-            id="would-agree-but-disagree-as-organic",
+            id="two-failed-on-a-comparison",
         ),
         pytest.param(
             2, organic(BAIDU, 1, requested_provider=EMPTY_ONLY),
             {"Parasail": (2, 4), "Venice": (0, 4), "CoreWeave": (0, 4)}, 1,
-            id="served-outside-the-comparison",
+            id="one-clean-outside-the-comparison",
         ),
     ],
 )
@@ -1686,15 +1694,7 @@ def test_an_unknown_regime_in_the_family_withholds_the_controls_verdict(
     all the same. The last case is the trade: a row served outside the
     comparison withholds it too, though it could not have changed the rates.
     """
-    rows = (
-        PLANTED
-        + organic(PARASAIL, parasail_failed, status=FAILED)
-        + organic(PARASAIL, 4 - parasail_failed)
-        + organic(VENICE, 4) + organic(CORE, 4)
-        + unknown
-    )
-
-    result = control(rows)
+    result = control(PLANTED + compared(parasail_failed) + unknown)
 
     assert result.outcome is pr.ControlOutcome.REGIME_UNKNOWN
     assert result.outcome.value == "regime unknown"
@@ -1709,9 +1709,7 @@ def test_an_unknown_regime_in_the_family_withholds_the_controls_verdict(
 
 # Rows that agree beside an agreeing planted pin, so each case below is the
 # one condition that keeps the control from its verdict.
-AGREEING = (
-    organic(PARASAIL, 2, status=FAILED) + organic(PARASAIL, 2) + organic(VENICE, 4) + organic(CORE, 4)
-)
+AGREEING = compared(2)
 DISAGREEING_PIN = [attempt(requested_provider={"only": [CORE], "allow_fallbacks": False})]
 
 
@@ -1754,9 +1752,7 @@ def test_another_routing_never_withholds_the_controls_verdict(parasail_failed, o
     """A request that was read, as a different condition, decides nothing (ADR 0009)."""
     rows = (
         PLANTED
-        + organic(PARASAIL, parasail_failed, status=FAILED)
-        + organic(PARASAIL, 4 - parasail_failed)
-        + organic(VENICE, 4) + organic(CORE, 4)
+        + compared(parasail_failed)
         + organic(PARASAIL, 1, requested_provider=None)
         + organic(CORE, 1, requested_provider={"order": [CORE], "require_parameters": True})
         + organic(BAIDU, 1, llm_server="groq", requested_provider=EMPTY_ONLY)

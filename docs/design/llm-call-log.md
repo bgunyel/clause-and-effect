@@ -100,7 +100,7 @@ states and this document does not restate.
 The MiniMax table above has a second job under that registration: reproducing it
 from the log's own rows — in rank and direction, on terms the entry fixes — is the
 **positive control** for provider attribution. It is prospective: the read is
-built, and no acquisition has been recorded for it to run over.
+built, and no acquisition for it to run over is on record.
 
 ### A second reason arrived on 2026-08-26
 

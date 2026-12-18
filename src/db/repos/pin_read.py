@@ -1535,7 +1535,7 @@ class ControlOutcome(Enum):
 
     *Regime unknown* is read last and replaces only *agrees* and *disagrees*:
     the verdict is withheld because the family holds an attempt whose routing
-    request could not be read, which could have decided it (ADR 0010).
+    request could not be read, which may have decided it (ADR 0010).
     """
 
     AGREES = "agrees in rank and direction"
