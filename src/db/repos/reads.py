@@ -689,7 +689,7 @@ def _only_of(requested_provider: Any) -> Any:
     (#439, decision 2). The pin read counts an unknown regime across the
     cell's whole family, the model on that channel (R-e), so one such call
     makes every pin read of that family inadmissible, not only its own
-    cell's.
+    cell's. It withholds the positive control's verdict too (#477, ADR 0010).
     """
     if requested_provider is None:
         return None
