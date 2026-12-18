@@ -470,14 +470,20 @@ class AsyncCallLog:
         A caller that cancels this read while it shapes, on a deadline say,
         ends the await and not the thread: git's subprocesses run on to an
         answer, or a raise, that nobody reads or counts, an exception to this
-        module's *never silent* rule. ``asyncio.run``'s executor shutdown waits
-        for the thread up to 300 s (``THREAD_JOIN_TIMEOUT``, Python 3.13), then
-        warns and returns, and the interpreter's exit joins it with no bound. A
-        git that hangs would hold either, because its subprocess has no timeout
-        (#482). Before #443 the shaping could not be interrupted halfway. That
-        is accepted, as this read has no production caller yet. The cancel
-        propagates and the read is counted neither ran nor failed, as a cancel
-        during its queries already was.
+        module's *never silent* rule. Before #443 the shaping could not be
+        interrupted halfway. That is accepted, as this read has no production
+        caller yet. The cancel propagates and the read is counted neither ran
+        nor failed, as a cancel during its queries already was.
+
+        A git that hangs holds its worker, cancelled or not, for at most
+        ``src.eval.pinned.GIT_TIMEOUT_SECONDS`` (#482). It is then killed and
+        raises, which ends the shaping, so one hang costs one bound and, with
+        nobody having cancelled, the read, counted as failed. The bound matters
+        past this read: the worker is one of the loop's shared executor, which
+        ``getaddrinfo`` also uses, and ``asyncio.run``'s shutdown and the
+        interpreter's exit both wait for it. A caller's own ``ancestry`` has no
+        bound but its own, and ``src.eval.pinned._git`` names the one hang a
+        kill does not end.
         """
         regime = pins.require_regime(regime)
         declared = pins.validate_declaration(declaration)

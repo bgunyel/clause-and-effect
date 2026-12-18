@@ -13,8 +13,10 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -313,3 +315,54 @@ def test_a_loaded_set_is_accepted_by_the_reads(repo):
     loaded = pinned.load_pinned_cases(tree, repo=repo)
 
     assert require_pinned_cases(loaded) is loaded
+
+
+# --------------------------------------------------------------------------
+# A git that hangs (#482)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def hung_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """
+    A ``git`` first on ``PATH`` that sleeps 30 s, under a bound of 0.2 s.
+
+    ``exec``, so the sleep is the process the timeout kills. Run as the
+    shell's child it would outlive the test as an orphan.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(pinned, "GIT_TIMEOUT_SECONDS", 0.2)
+    return tmp_path
+
+
+def test_a_hung_git_raises_cannot_tell_at_the_bound_and_says_it_timed_out(hung_git):
+    """Before #482 this waited for git with no bound, and the read never finished."""
+    started = time.monotonic()
+    with pytest.raises(ValueError) as refused:
+        pinned.git_is_ancestor("a" * 40, "b" * 40, repo=hung_git)
+    elapsed = time.monotonic() - started
+
+    assert str(refused.value) == (
+        "git timed out after 0.2 s, so it cannot tell: git merge-base --is-ancestor "
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    )
+    # Far above the 0.2 s bound, so a loaded machine passes, and under both the
+    # 30 s sleep and the module's own 10 s, so a bound written into the call
+    # instead of read from the constant fails here.
+    assert elapsed < 5
+
+
+def test_a_hung_git_ends_a_case_text_load_the_same_way(hung_git):
+    """The loader's git calls go through the one bounded call, not a second one."""
+    with pytest.raises(ValueError) as refused:
+        pinned.load_pinned_cases("c" * 40, repo=hung_git)
+
+    assert str(refused.value) == (
+        "git timed out after 0.2 s, so it cannot tell: git cat-file -t "
+        "cccccccccccccccccccccccccccccccccccccccc"
+    )
