@@ -1341,13 +1341,13 @@ def test_a_forced_re_test_stops_early_at_k_star_read_at_its_own_level():
     j = 3 because at the registered n for m = 1, k* is 1 at both levels for
     j = 1 and j = 2, so a fixture there passes under either reading.
     """
-    rejected = "k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at"
-    j = int(registered(rejected, "3"))
+    rejected_reading = "k\\* is 2 from j = 3 at m = 1 (n = 49 at 10%, 99 at"
+    j = int(registered(rejected_reading, "3"))
     n = int(registered("| 3 | 49 | 81 | 99 | 165 |", "49"))
     rows = (
         [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[:3]]
         + [unserved(commit_sha=AFTER)]
-        + [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[3:49]]
+        + [attempt(case_id=case, commit_sha=AFTER) for case in LONG_CASES[3:n]]
     )
     assert len(rows) == 50  # 49 served, so a run that does not stop reaches n
 
