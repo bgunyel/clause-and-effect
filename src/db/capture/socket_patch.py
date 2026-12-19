@@ -703,8 +703,7 @@ async def _write_async(row) -> None:
     does; a failed open leaves ``RUN.written`` down for the next writer to retry.
 
     A ``BaseException`` that arrives *during* the write is the one thing that
-    propagates: it is counted as a failed write first, because the repository
-    catches ``Exception`` only and would otherwise count it nowhere (#385, #393).
+    propagates: the repository counts it and re-raises it unchanged (#385, #526).
     """
     if row is None:
         return
@@ -718,9 +717,6 @@ async def _write_async(row) -> None:
             RUN.count_attempt_written()
     except Exception as exc:  # noqa: BLE001 — the repository's own net, doubled
         _count_failure(exc)
-    except BaseException as interrupt:
-        _count_failure(interrupt)
-        raise
 
 
 def _write_sync(row) -> None:
@@ -737,9 +733,6 @@ def _write_sync(row) -> None:
             RUN.count_attempt_written()
     except Exception as exc:  # noqa: BLE001
         _count_failure(exc)
-    except BaseException as interrupt:
-        _count_failure(interrupt)
-        raise
 
 
 async def _record_async(pending: _Pending, request, response, *, error, body_read) -> None:

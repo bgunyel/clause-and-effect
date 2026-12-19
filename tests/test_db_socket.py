@@ -222,6 +222,59 @@ def post_sync(transport, *, url=COMPLETIONS, headers=None, content=b"{}"):
         return client.post(url, headers=headers or {}, content=content)
 
 
+class _AsyncWriteConnection:
+    """Connection whose single execute raises or stalls for write tests."""
+
+    def __init__(self, exc=None, *, stall=False):
+        self.exc = exc
+        self.stall = stall
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def execution_options(self, **options):
+        return self
+
+    async def execute(self, statement):
+        if self.stall:
+            await asyncio.sleep(10)
+        raise self.exc
+
+
+class _SyncWriteConnection:
+    """Sync counterpart of :class:`_AsyncWriteConnection`."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execution_options(self, **options):
+        return self
+
+    def execute(self, statement):
+        raise self.exc
+
+
+def _write_through_repository(connection, *, is_async):
+    """Patch record_attempt onto the real repository with a fake connection."""
+    if is_async:
+        async def attempt(self, row):
+            return await self._write(lambda: None, what="attempt")
+    else:
+        def attempt(self, row):
+            return self._write(lambda: None, what="attempt")
+    engine = SimpleNamespace(connect=lambda: connection)
+    return attempt, engine
+
+
 # --------------------------------------------------------------------------
 # One matched 200
 # --------------------------------------------------------------------------
@@ -785,12 +838,13 @@ def test_a_deadline_during_the_write_loses_the_row_and_the_answer(rows, monkeypa
     """
     The trade's first case: the request was answered, the deadline fires while
     the row is being written, and the caller gets `TimeoutError` with the row
-    counted as lost.
+    counted as lost. The repository counts the BaseException before it
+    propagates (#526).
     """
-    async def stalled_write(self, attempt):
-        await asyncio.sleep(10)
-
-    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", stalled_write)
+    connection = _AsyncWriteConnection(stall=True)
+    attempt, engine = _write_through_repository(connection, is_async=True)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", attempt)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
     transport = Transport(ok)
 
     async def run():
@@ -809,10 +863,10 @@ def test_a_second_interrupt_during_the_write_is_counted_and_propagates(rows, mon
     class Interrupt(BaseException):
         pass
 
-    async def interrupted(self, attempt):
-        raise Interrupt()
-
-    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted)
+    connection = _AsyncWriteConnection(Interrupt())
+    attempt, engine = _write_through_repository(connection, is_async=True)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", attempt)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
     transport = Transport(ok)
 
     with pytest.raises(Interrupt):
@@ -826,10 +880,10 @@ def test_an_interrupt_during_the_write_of_a_raised_send_carries_the_original(row
     class Interrupt(BaseException):
         pass
 
-    async def interrupted(self, attempt):
-        raise Interrupt()
-
-    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", interrupted)
+    connection = _AsyncWriteConnection(Interrupt())
+    attempt, engine = _write_through_repository(connection, is_async=True)
+    monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", attempt)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
     stream = _TimesOutMidBody()
     transport = Transport(headers_then_timeout(stream, status=200))
 
@@ -857,10 +911,10 @@ def test_the_sync_client_counts_a_second_interrupt_and_lets_it_propagate(rows, m
     class Interrupt(BaseException):
         pass
 
-    def interrupted(self, attempt):
-        raise Interrupt()
-
-    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", interrupted)
+    connection = _SyncWriteConnection(Interrupt())
+    attempt, engine = _write_through_repository(connection, is_async=False)
+    monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", attempt)
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: engine)
 
     with pytest.raises(Interrupt):
         post_sync(Transport(ok))

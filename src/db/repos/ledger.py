@@ -72,7 +72,7 @@ class WriteLedger:
             self.written += 1
 
     def record_failed(
-        self, exc: Exception, *, what: str, where: str, withhold_message: bool = False
+        self, exc: BaseException, *, what: str, where: str, withhold_message: bool = False
     ) -> None:
         """
         Count a failed write and say so, once per failure kind.
@@ -111,7 +111,7 @@ class WriteLedger:
             self.reads_attempted += 1
             self.reads_ran += 1
 
-    def record_read_failed(self, exc: Exception, *, what: str, where: str) -> None:
+    def record_read_failed(self, exc: BaseException, *, what: str, where: str) -> None:
         """
         Count a read that did not run, and say so as a read, once per failure
         kind — the kinds kept apart from the writes', so a read's first
@@ -229,7 +229,7 @@ def _clause(done: int, attempted: int, verb: str, failed: int, failures: dict[st
 
 
 def _say_failed(
-    kind_of_act: str, exc: Exception, kind: str, first_of_kind: bool,
+    kind_of_act: str, exc: BaseException, kind: str, first_of_kind: bool,
     what: str, where: str, *, withhold_message: bool,
 ) -> None:
     """
