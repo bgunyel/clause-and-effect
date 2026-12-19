@@ -767,6 +767,112 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
     assert (LEDGER.reads_attempted, LEDGER.reads_failed) == (2, 2)
 
 
+def test_every_direct_write_interrupted_by_a_base_exception_is_counted_once(
+    enabled_log, monkeypatch
+):
+    """#526: a BaseException is not an Exception, so each net catches it too."""
+    class Interrupt(BaseException):
+        pass
+
+    def explode():
+        raise Interrupt()
+
+    monkeypatch.setattr(engine_module, "get_sync_engine", explode)
+    monkeypatch.setattr(engine_module, "get_async_engine", explode)
+    calls = [
+        lambda: enabled_log.record_run(a_run()),
+        lambda: enabled_log.finish_run(RUN_ID, WHEN, seam_matched=0, seam_unmatched=0),
+        lambda: enabled_log.record_call(a_call()),
+        lambda: enabled_log.record_attempt(an_attempt()),
+    ]
+    for call in calls:
+        reset_ledger()
+        with pytest.raises(Interrupt):
+            resolve(call())
+        assert (LEDGER.attempted, LEDGER.failed, LEDGER.written) == (1, 1, 0)
+        assert LEDGER.failures == {"Interrupt": 1}
+        assert "1 failed (1× Interrupt)" in LEDGER.report()
+
+
+def test_every_read_interrupted_by_a_base_exception_is_counted_once(enabled_log, monkeypatch):
+    """#526: reads are counted as failed reads, not writes, and re-raise."""
+    class Interrupt(BaseException):
+        pass
+
+    def explode():
+        raise Interrupt()
+
+    monkeypatch.setattr(engine_module, "get_sync_engine", explode)
+    monkeypatch.setattr(engine_module, "get_async_engine", explode)
+    calls = [
+        lambda: enabled_log.pending_enrichment("openrouter", limit=10),
+        lambda: enabled_log.newest_pending("openrouter"),
+        lambda: enabled_log.bypass_by_entry_point(),
+    ]
+    for call in calls:
+        reset_ledger()
+        with pytest.raises(Interrupt):
+            resolve(call())
+        assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+        assert LEDGER.read_failures == {"Interrupt": 1}
+        assert (LEDGER.attempted, LEDGER.failed) == (0, 0)
+        assert "1 failed (1× Interrupt)" in LEDGER.report()
+
+
+def test_enrich_attempts_interrupted_by_a_base_exception_is_counted_once(enabled_log, monkeypatch):
+    """#526: a sweep pass cut short is one failed sweep, never retried."""
+    class Interrupt(BaseException):
+        pass
+
+    def explode():
+        raise Interrupt()
+
+    monkeypatch.setattr(engine_module, "get_sync_engine", explode)
+    monkeypatch.setattr(engine_module, "get_async_engine", explode)
+
+    with pytest.raises(Interrupt):
+        resolve(enabled_log.enrich_attempts([statements.EnrichmentWrite(ATTEMPT_ID, None)]))
+
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
+def test_enrich_attempts_interrupted_at_commit_is_counted_once(enabled_log, monkeypatch):
+    """#526: an interruption at commit follows the lost-acknowledgement path."""
+    class Interrupt(BaseException):
+        pass
+
+    class Connection:
+        def execution_options(self, **options):
+            return self
+
+        def execute(self, statement):
+            return SimpleNamespace(all=list, scalar=lambda: None)
+
+    class Transaction:
+        async def __aenter__(self):
+            return Connection()
+
+        async def __aexit__(self, *exc_info):
+            raise Interrupt()
+
+        def __enter__(self):
+            return Connection()
+
+        def __exit__(self, *exc_info):
+            raise Interrupt()
+
+    engine = SimpleNamespace(begin=lambda: Transaction())
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: engine)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
+
+    with pytest.raises(Interrupt):
+        resolve(enabled_log.enrich_attempts([statements.EnrichmentWrite(ATTEMPT_ID, None)]))
+
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert LEDGER.failures == {"Interrupt": 1}
+
+
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
     """
     Trap 6. Driver connection errors quote the DSN they failed on, and the

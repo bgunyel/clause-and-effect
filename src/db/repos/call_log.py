@@ -111,7 +111,7 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 
-def _sweep_failed(exc: Exception) -> None:
+def _sweep_failed(exc: BaseException) -> None:
     """
     A write of a sweep pass that did not land, or a pass whose commit was not
     confirmed (:func:`_commit_failed`, #465), counted and, first of its kind,
@@ -127,7 +127,7 @@ def _sweep_failed(exc: Exception) -> None:
     )
 
 
-def _first_try_failed(exc: Exception) -> None:
+def _first_try_failed(exc: BaseException) -> None:
     """
     A pass's first transaction failed and is about to be tried again. Said,
     and **not counted**: the ledger counts writes that did not land, and
@@ -152,7 +152,7 @@ def _first_try_failed(exc: Exception) -> None:
     )
 
 
-def _commit_failed(exc: Exception) -> None:
+def _commit_failed(exc: BaseException) -> None:
     """
     A pass's commit failed, after every write of it executed (#465). Said, and
     counted as one failure through :func:`_sweep_failed`, **not tried again**:
@@ -255,6 +255,11 @@ class AsyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what="pending enrichment", where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return rows
 
@@ -275,6 +280,11 @@ class AsyncCallLog:
                 exc, what="newest pending", where=engine_module.safe_target()
             )
             return None
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what="newest pending", where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return newest
 
@@ -356,6 +366,12 @@ class AsyncCallLog:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
+        except BaseException as interrupt:
+            if all_executed:
+                _commit_failed(interrupt)
+            else:
+                _sweep_failed(interrupt)
+            raise
         else:
             return _landed(writes)
 
@@ -375,6 +391,9 @@ class AsyncCallLog:
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
+        except BaseException as interrupt:
+            _sweep_failed(interrupt)
+            raise
         return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429) ---------------------------
@@ -568,10 +587,29 @@ class AsyncCallLog:
                 for statement in build():
                     result = await conn.execute(statement)
                     row_sets.append([tuple(row) for row in result.all()])
+        except Exception as exc:
+            LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
+            return None
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what=what, where=engine_module.safe_target()
+            )
+            raise
+        try:
             shaped = await asyncio.to_thread(shape, *row_sets) if off_loop else shape(*row_sets)
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        except BaseException as interrupt:
+            # #481 review round 1 (N5): a cancellation that lands while the
+            # pin read shapes off the loop ends the await, not the thread, and
+            # is counted neither ran nor failed; #526 keeps that exception.
+            if off_loop:
+                raise
+            LEDGER.record_read_failed(
+                interrupt, what=what, where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return shaped
 
@@ -597,6 +635,11 @@ class AsyncCallLog:
         except Exception as exc:
             LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
             return False
+        except BaseException as interrupt:
+            LEDGER.record_failed(
+                interrupt, what=what, where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_written()
         return True
 
@@ -653,6 +696,11 @@ class SyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what="pending enrichment", where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return rows
 
@@ -669,6 +717,11 @@ class SyncCallLog:
                 exc, what="newest pending", where=engine_module.safe_target()
             )
             return None
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what="newest pending", where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return newest
 
@@ -693,6 +746,12 @@ class SyncCallLog:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
+        except BaseException as interrupt:
+            if all_executed:
+                _commit_failed(interrupt)
+            else:
+                _sweep_failed(interrupt)
+            raise
         else:
             return _landed(writes)
 
@@ -712,6 +771,9 @@ class SyncCallLog:
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
+        except BaseException as interrupt:
+            _sweep_failed(interrupt)
+            raise
         return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
@@ -867,6 +929,11 @@ class SyncCallLog:
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        except BaseException as interrupt:
+            LEDGER.record_read_failed(
+                interrupt, what=what, where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_read()
         return shaped
 
@@ -882,5 +949,10 @@ class SyncCallLog:
         except Exception as exc:
             LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
             return False
+        except BaseException as interrupt:
+            LEDGER.record_failed(
+                interrupt, what=what, where=engine_module.safe_target()
+            )
+            raise
         LEDGER.record_written()
         return True
