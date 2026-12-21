@@ -1,0 +1,68 @@
+"""
+The guard around counting a loss (``src/db/counting.py``, #526).
+
+What its three callers do with it is tested where they are: the socket's nets
+in ``test_db_socket``, the repository's in ``test_db_repos``, the seam's in
+``test_call_log_run``. Here is what none of them can show: which exceptions the
+guard takes, and what is inside it.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+import pytest
+
+import src.db
+import src.db.repos
+from src.db import counting
+from src.db.repos import LEDGER, WriteLedger, reset_ledger
+
+
+@pytest.fixture(autouse=True)
+def clean_ledger():
+    reset_ledger()
+    yield
+    reset_ledger()
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), asyncio.CancelledError()], ids=repr)
+def test_an_interrupt_of_the_counting_itself_is_not_swallowed(monkeypatch, caplog, interrupt):
+    """
+    The guard takes an ``Exception`` and nothing wider. The loss being counted
+    is an ordinary one here, so nobody above re-raises anything: a guard that
+    took this would lose a Ctrl-C without a trace.
+    """
+    def interrupted(self, exc, **kwargs):
+        raise interrupt
+
+    monkeypatch.setattr(WriteLedger, "record_failed", interrupted)
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(type(interrupt)) as raised:
+        counting.count_failed_write(OSError("reset"), what="attempt", lost="an attempt")
+
+    assert raised.value is interrupt
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("package", "name", "module"),
+    [(src.db, "engine", "src.db.engine"), (src.db.repos, "ledger", "src.db.repos.ledger")],
+    ids=["engine", "ledger"],
+)
+def test_a_storage_layer_that_does_not_import_is_logged_and_not_raised(
+    monkeypatch, caplog, package, name, module
+):
+    """Both imports are deferred into the guard; at module level either would raise past it."""
+    monkeypatch.delattr(package, name)
+    monkeypatch.setitem(sys.modules, module, None)
+
+    with caplog.at_level(logging.DEBUG):
+        counting.count_failed_write(OSError("reset"), what="attempt", lost="an attempt")
+
+    (record,) = caplog.records
+    assert record.levelname == "ERROR"
+    assert record.getMessage().partition("(")[0] == "Call log: an attempt was lost "
+    assert "could not be counted (" in record.getMessage()
+    assert LEDGER.attempted == 0

@@ -60,13 +60,14 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   and one ledger failure, beside the run's own write failures, and fetches
   nothing (#436's review round 4 asked; this is why). After
   ``finish_run`` and not before, so a Ctrl-C during the sweep still leaves a
-  finished run. A Ctrl-C or a cancellation during the finishing write, or
-  during a read or a write pass of the sweep, propagates and is counted once,
+  finished run. A Ctrl-C or a cancellation that lands in the finishing write,
+  or in a read or a write pass of the sweep, propagates and is counted once,
   so the report below states it (#526): the finishing write's here
   (:func:`_counting_an_interrupted_finish`), the sweep's in the repository, to
-  which the seam adds nothing. The sweep's fetches pass through the socket, and
-  its writes go through
-  the run's ledger, so the exit report states both apart from the run's own —
+  which the seam adds nothing. One that lands in the counting around them can
+  be missed, or counted twice (#550, ``call_log``'s module docstring). The
+  sweep's fetches pass through the socket, and its writes go through the run's
+  ledger, so the exit report states both apart from the run's own —
   the run's *passed through* and its ``Call log:`` line are what the run did,
   as the stamped ``seam_unmatched`` is (#436's review round 5, C9). In the
   standalone sweep command the sweep is the run's body, so there the run's line
@@ -543,6 +544,13 @@ def _counting_an_interrupted_finish() -> Iterator[None]:
     the server applied it, and an outcome nobody can confirm must not read clean
     (#465's trade). An ``Exception`` is not this function's: the repository
     counts it, and one that escapes it is the caller's guard's to log.
+
+    **Counted twice in one case** (#550): a Ctrl-C that lands while the
+    repository is counting the finish's own outcome, the warning of a failed
+    one included, is counted here on top of it, two writes for the one made.
+    Accepted: telling the two apart would need the ledger's counts compared
+    across the write, which another thread's write also moves, and the report
+    errs towards saying more was lost.
     """
     try:
         yield

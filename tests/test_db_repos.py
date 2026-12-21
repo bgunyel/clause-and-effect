@@ -1699,6 +1699,72 @@ def test_a_retry_that_is_interrupted_is_one_failure(
     ]
 
 
+def interrupted_while_saying(monkeypatch, logger, fragment: str, interrupt) -> None:
+    """A Ctrl-C that lands in one log write: ``logger``'s warning whose text holds ``fragment``."""
+    real = logger.warning
+
+    def warning(message, *args, **kwargs):
+        if fragment in message:
+            raise interrupt
+        real(message, *args, **kwargs)
+
+    monkeypatch.setattr(logger, "warning", warning)
+
+
+def test_a_ctrl_c_while_the_retry_is_announced_is_one_failure(enabled_log, monkeypatch):
+    """
+    Between the two transactions, in a log write. It was outside both nets, so
+    the pass was counted nowhere (PR #551, round 1). A ``KeyboardInterrupt`` in
+    both flavours: no ``await`` is there for a cancellation to arrive at.
+    """
+    interrupt = KeyboardInterrupt()
+    calls = transaction(enabled_log, monkeypatch, fail_at={1})
+    interrupted_while_saying(
+        monkeypatch, call_log_module.logger, "trying it once more", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls == ["begin", "execute raised", "rollback"]
+    assert LEDGER.failures == {"KeyboardInterrupt": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (1, 0)
+
+
+def test_a_ctrl_c_while_a_failed_commit_is_said_leaves_the_failure_counted(
+    enabled_log, monkeypatch
+):
+    """The commit failed on its own, and the Ctrl-C lands in the line before its count."""
+    interrupt = KeyboardInterrupt()
+    transaction(enabled_log, monkeypatch, commit_fails_at={1})
+    interrupted_while_saying(
+        monkeypatch, call_log_module.logger, "commit failed", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert LEDGER.failures == {"OSError": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (1, 0)
+
+
+def test_a_ctrl_c_while_a_refused_row_is_said_leaves_the_landed_writes_counted(
+    enabled_log, monkeypatch
+):
+    """The pass committed: three writes, one of them the refused row's deferral."""
+    from src.db.repos import ledger as ledger_module
+
+    interrupt = KeyboardInterrupt()
+    calls = transaction(enabled_log, monkeypatch, fail_at={1, 2})
+    interrupted_while_saying(
+        monkeypatch, ledger_module.logger, "Call log %s failed", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls[-1] == "commit"
+    assert LEDGER.failures == {"OSError": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (4, 3)
+
+
 def test_the_same_failures_that_are_not_interrupts_still_return(enabled_log, monkeypatch):
     """``OSError`` where the interrupts above were: absorbed, and counted once, as before #526."""
     for read, answer in [("pending enrichment", []), ("newest pending", None), ("bypass count", None)]:

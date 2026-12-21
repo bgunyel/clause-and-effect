@@ -1814,11 +1814,15 @@ def test_an_interrupted_finish_is_one_failed_write_in_the_exit_report(
     interrupt = INTERRUPTS[flavour]()
     the_real_finish_raises(monkeypatch, interrupt)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO):
         raised = raised_by_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
 
     assert raised is interrupt
     assert seam_records(caplog)[0].getMessage() == INTERRUPTED_FINISH[flavour]
+    said = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
+    assert [line.partition(" at ")[0] for line in said] == [
+        "Call log write failed (run.finished_at)"
+    ]
     assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
     assert not seam.entered()
 
@@ -1838,6 +1842,38 @@ def test_a_finish_that_fails_without_an_interrupt_is_counted_once_and_not_raised
         "Call log: 0 of 1 writes landed; 1 failed (1× OSError)."
     )
     assert "sweep" in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ctrl_c_while_a_failed_finish_is_being_counted_is_counted_on_top_of_it(
+    enabled, monkeypatch, caplog, flavour
+):
+    """
+    A known miscount, pinned as it is and not as it should be (#550): one
+    write, and two in the report. The repository has counted the failure when
+    the Ctrl-C lands in the warning that says so, and the seam cannot see that.
+    A fix changes this test's literal.
+    """
+    interrupt = KeyboardInterrupt()
+    the_real_finish_raises(monkeypatch, OSError("connection reset"))
+    real, said = ledger_module.logger.warning, []
+
+    def interrupted_once(message, *args, **kwargs):
+        said.append(message)
+        if len(said) == 1:
+            raise interrupt
+        real(message, *args, **kwargs)
+
+    monkeypatch.setattr(ledger_module.logger, "warning", interrupted_once)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is interrupt
+
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: 0 of 2 writes landed; 2 failed (1× KeyboardInterrupt, 1× OSError)."
+    )
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])

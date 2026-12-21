@@ -162,7 +162,8 @@ open transaction is never committed, and the sweep degrades to *run it again*,
 never to a biased sample: the sweep is exhaustive, and a row it did not finish
 is one it did not touch. Interrupted at the commit, it is the unconfirmed case
 above, except that the interrupt goes on. Either is counted once, in the
-repository (#526). The report's counts are of what was committed, so a pass that
+repository (#526), whose docstring says which interrupts around a pass are
+not (#550). The report's counts are of what was committed, so a pass that
 rolled back counts no outcome. Nor does one whose commit failed (#465), though
 a commit whose acknowledgement was lost may have landed: the repository does
 not retry it, counts it as a failure, and reports it lost, so for such a pass

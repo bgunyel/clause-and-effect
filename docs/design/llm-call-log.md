@@ -726,9 +726,10 @@ standard library.
   went on, because nobody counted and a 0 would say somebody had (#450 review
   round 2). Then one pass of the enrichment sweep (§*The enrichment sweep*,
   #436), after `finish_run` so that a Ctrl-C during it still leaves a
-  finished run. An interrupt of the finishing write, or of a read or a write
-  pass of the sweep, propagates and is in the exit report, counted once (#526,
-  §*Failure policy*). Just before the pass, `_mark_sweep()` snapshots the ledger
+  finished run. An interrupt that lands in the finishing write, or in a read or
+  a write pass of the sweep, propagates and is in the exit report, counted once
+  (#526, §*Failure policy*, which says where that stops holding). Just before
+  the pass, `_mark_sweep()` snapshots the ledger
   (`WriteLedger.snapshot()`) and the socket's passed-through count, so that
   the exit report can state the sweep's work apart from the run's. The
   sweep's fetches pass through the socket, but neither the stamped
@@ -1529,7 +1530,7 @@ defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
 
-**An interrupt is counted once, and propagates**
+**An interrupt that lands in a statement is counted once, and propagates**
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
 cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the
 nets of rule 1 do not take it, and must not: swallowing a cancellation is worse
@@ -1537,7 +1538,7 @@ than losing the row. It is re-raised as it arrived, with a bare `raise`. Rule 2
 still holds of what it interrupted, and until #526 it did not for reads, the
 sweep's passes and the run's finish: the report said that no read or write had
 been attempted. Where the count is made depends on the statement, so that no
-interruption is counted twice:
+two layers both count an interrupted one:
 
 | interrupted | counted | where |
 |---|---|---|
@@ -1555,10 +1556,27 @@ boundary would bypass it. The price is that a new caller of a single-row write
 has to bring its own count. An interrupted write is counted as failed whether or
 not the server applied it, since nobody can confirm it. And the counting is
 guarded (`src/db/counting.py`): if it raises, the loss is logged by exception
-type and frames, and the interrupt still propagates. One interrupt can still be
-lost, and it takes a second fault: a Ctrl-C between two statements whose
-`ROLLBACK` then raises
-([#550](https://github.com/bgunyel/clause-and-effect/issues/550)).
+type and frames, and the interrupt still propagates.
+
+**A Ctrl-C can still be miscounted, because the nets cover the statements and
+not the bookkeeping around them**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Measured on
+2026-12-21, by raising one at every line of the sync repository, the ledger, and
+the seam and the socket where they count a write (the last row is #550's own
+measurement):
+
+| where it lands | what the report says |
+|---|---|
+| after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
+| while the ledger is counting the outcome of the run's finish, or of an attempt row | two writes for the one made |
+| between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
+
+The first window is a few lines wide. The log writes that stood in it, before
+the retry and before a failed commit's count, are now inside a net or a
+`finally`, and a pass's landed writes are counted before its refused rows, whose
+count logs. A cancellation reaches neither of the first two, since there is no
+`await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
+only a second one is raised where it lands.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is
