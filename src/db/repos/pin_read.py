@@ -12,13 +12,13 @@ the row tuples it returns.
 
 **The rules are the pre-registration's, as amended through its latest dated
 append** — ``docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md``,
-whose last append is dated 2026-11-25 (*a re-test's no-response share is read
-on its rule-in slot, and an early stop spends the slot*, #425). This module
-cites it and **restates none of its numerals**. α, the tolerance in force, the
-named count m, the reserve slot j, the declared n and the case list all arrive
-in a :class:`PinDeclaration` that whoever runs acquisition builds, and every
-derived number, the level, the binding n, k\\* and the rule-out run, is computed
-from them. A threshold copied in here would be a copy that drifts.
+whose last append is dated 2026-12-18 (*an unknown regime in the control's
+family withholds its verdict*, #477). This module cites it and **restates none
+of its numerals**. α, the tolerance in force, the named count m, the reserve
+slot j, the declared n and the case list all arrive in a
+:class:`PinDeclaration` that whoever runs acquisition builds, and every derived
+number, the level, the binding n, k\\* and the rule-out run, is computed from
+them. A threshold copied in here would be a copy that drifts.
 
 **Every decision is exact.** A Clopper-Pearson upper bound is below t exactly
 when the binomial CDF at t is below the level, because the CDF falls strictly
@@ -1526,12 +1526,16 @@ def shape_pin_read(
 
 class ControlOutcome(Enum):
     """
-    §8's outcome table, with *not run* first-class.
+    §8's outcome table as amended under #477, with *not run* first-class.
 
     The invariants are read first, as §6 orders, and a reproduction is not
     attempted unless both passed. Broken attribution and attribution that
     could not be checked are kept apart: the first says the log is wrong, the
     second only that it has not been shown right.
+
+    *Regime unknown* is read last and replaces only *agrees* and *disagrees*:
+    the verdict is withheld because the family holds an attempt whose routing
+    request could not be read, which may have decided it (ADR 0010).
     """
 
     AGREES = "agrees in rank and direction"
@@ -1539,6 +1543,7 @@ class ControlOutcome(Enum):
     NOT_RUN = "not run"
     ATTRIBUTION_BROKEN = "attribution is broken"
     ATTRIBUTION_UNCHECKED = "attribution not checked"
+    REGIME_UNKNOWN = "regime unknown"
 
 
 @dataclass(frozen=True)
@@ -1553,10 +1558,13 @@ class PositiveControl:
 
     ``n_unknown_regime`` and ``n_other_routing`` count the channel's attempts
     the control read under neither regime, an unknown regime and another
-    routing. Neither decides the outcome: a call of another routing is in no
-    rate, and is counted so it is not dropped unseen (#473, ADR 0009). The
-    forced rows planted for the ground-truth check are the other regime, not
-    another routing, and are in neither count.
+    routing. Both are in no rate. ``n_unknown_regime`` above zero withholds the
+    verdict, *regime unknown* where it would be *agrees* or *disagrees*, and
+    ``rates`` still says what was withheld (#477, ADR 0010).
+    ``n_other_routing`` decides nothing: such a request was read, as a
+    different condition, and is counted so it is not dropped unseen (#473, ADR
+    0009). The forced rows planted for the ground-truth check are the other
+    regime, not another routing, and are in neither count.
     """
 
     outcome: ControlOutcome
@@ -1597,6 +1605,14 @@ def shape_positive_control(
     created, and the control neither passes nor fails. It is never
     retried until the provider shows up, which is the failure mode the table
     exists to close. Failures are structure failures, §7's quantity.
+
+    **An unknown regime withholds the verdict** (#477, ADR 0010). A row whose
+    routing request cannot be read is in no rate, but it may have been organic,
+    so it could have turned *agrees* into *disagrees* or the reverse. One such
+    row anywhere in the ``(model, channel)`` family is enough, the pin read's
+    ``no_unknown_regime`` scope. **The trade:** a call that did not end on a
+    named provider, because another provider or none served its last attempt,
+    withholds it too, though it could not have changed the rates.
     """
     channel, reference, others = validate_control(channel, reference, comparisons)
     rows = [_Attempt(*row) for row in attempt_rows]
@@ -1625,9 +1641,11 @@ def shape_positive_control(
         for name in named
     }
     missing = tuple(name for name in named if rates[name][1] == 0)
+    n_unknown_regime = sum(kind is _Routing.UNKNOWN for _, kind, _ in family)
     # The ground-truth check first. *Not run* is read before the chain check is
     # required to have passed: with no organic row of a named provider there
-    # is no chain to check, and the condition was simply never created.
+    # is no chain to check, and the condition was simply never created. An
+    # unknown regime is read last, so it replaces a verdict and nothing else.
     if Invariant.FAILED in (invariants.pin, invariants.chain):
         outcome = ControlOutcome.ATTRIBUTION_BROKEN
     elif invariants.pin is not Invariant.PASSED:
@@ -1636,6 +1654,8 @@ def shape_positive_control(
         outcome = ControlOutcome.NOT_RUN
     elif invariants.chain is not Invariant.PASSED:
         outcome = ControlOutcome.ATTRIBUTION_UNCHECKED
+    elif n_unknown_regime:
+        outcome = ControlOutcome.REGIME_UNKNOWN
     else:
         worse = all(
             Fraction(*rates[reference]) > Fraction(*rates[other]) for other in others
@@ -1646,7 +1666,7 @@ def shape_positive_control(
         rates=rates,
         unserved=missing,
         invariants=invariants,
-        n_unknown_regime=sum(kind is _Routing.UNKNOWN for _, kind, _ in family),
+        n_unknown_regime=n_unknown_regime,
         n_other_routing=sum(kind is _Routing.OTHER for _, kind, _ in family),
     )
 

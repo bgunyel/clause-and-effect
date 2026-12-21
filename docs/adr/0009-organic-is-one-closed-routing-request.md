@@ -114,6 +114,10 @@ been observed on OpenRouter, and #539 owns it.
 - **The positive control counts what it leaves out.** It gains
   `n_other_routing`, the channel's attempts of another routing, beside its
   `n_unknown_regime`. Neither count decides its outcome.
+
+  *Superseded by ADR 0010 (#477) for `n_unknown_regime` only: any unknown
+  regime in the family now withholds the control's verdict. `n_other_routing`
+  still decides nothing.*
 - **Not decided here: whether a forced pin must also send
   `require_parameters`.** Forced is unchanged. `{"only": [P],
   "allow_fallbacks": false}` is forced with or without `require_parameters`,
