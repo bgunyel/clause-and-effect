@@ -196,7 +196,7 @@ import httpx
 
 from src.db.capture import response as wire
 from src.db.capture.context import RUN, CallContext, current_call
-from src.db.counting import count_guarded
+from src.db.counting import count_failed_write
 
 logger = logging.getLogger(__name__)
 
@@ -677,13 +677,7 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     raising gate could not read; both return a placeholder rather than raise
     (#449), so a ``gate`` failure is counted and not only logged.
     """
-    def count() -> None:
-        from src.db import engine as engine_module
-        from src.db.repos.ledger import LEDGER
-
-        LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
-
-    count_guarded(count, exc, lost="an attempt")
+    count_failed_write(exc, what=what, lost="an attempt")
 
 
 async def _write_async(row) -> None:

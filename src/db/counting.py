@@ -45,3 +45,18 @@ def count_guarded(count: Callable[[], None], exc: BaseException, *, lost: str) -
             lost, type(exc).__name__, type(counting).__name__,
             "".join(traceback.format_tb(counting.__traceback__)).rstrip(),
         )
+
+
+def count_failed_write(exc: BaseException, *, what: str, lost: str) -> None:
+    """
+    Count one write lost to ``exc`` in ``LEDGER`` under ``what``, guarded. For
+    the two callers outside the repository that count a write: the socket and
+    the seam. The storage imports are deferred, and inside the guard.
+    """
+    def count() -> None:
+        from src.db import engine as engine_module
+        from src.db.repos.ledger import LEDGER
+
+        LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
+
+    count_guarded(count, exc, lost=lost)

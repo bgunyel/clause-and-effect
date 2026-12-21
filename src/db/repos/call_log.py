@@ -56,9 +56,17 @@ run's finish at the seam, :mod:`src.call_log_run`; the call row, and the run
 row the recorder opens before it, are the recorder's to count and are **not
 counted yet** (#393). Counting in
 :meth:`_write` was rejected (Bertan, 2026-12-15): it would count every
-interrupted attempt twice unless the socket's handlers went, and it would
-bypass every test that fakes at this module's boundary. The price is that a
+interrupted attempt twice unless the socket's handlers went, and every test
+that fakes at this module's boundary would bypass it. The price is that a
 new caller of a write has to remember its own count.
+
+**One interrupt can still be lost, and it needs a second fault** (#550): a
+Ctrl-C that lands between two statements, followed by a ``ROLLBACK`` or a
+connection close that itself raises. That ``Exception`` replaces the interrupt
+before any net here sees it, so it is handled as the ordinary failure it looks
+like, and a sweep pass is tried again. An interrupt inside an ``execute`` or a
+``commit`` is not affected: SQLAlchemy invalidates the connection and sends no
+``ROLLBACK``.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -218,8 +226,8 @@ def _pass_interrupted(interrupt: BaseException, *, at_commit: bool) -> None:
     first try's ``all_executed``: the server may have applied a commit whose
     wait was interrupted, so it is #465's case and said as it
     (:func:`_commit_failed`). Interrupted earlier, or anywhere in the retry, it
-    is a lost pass like any other (:func:`_sweep_failed`), and the first try's
-    *trying it once more* is not said, because nothing is tried again.
+    is a lost pass like any other (:func:`_sweep_failed`). An interrupted first
+    try does not say *trying it once more*, because nothing is tried again.
     Guarded, as :func:`_read_interrupted` is.
     """
     book = _commit_failed if at_commit else _sweep_failed

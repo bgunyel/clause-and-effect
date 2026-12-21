@@ -1347,6 +1347,7 @@ plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 ```
 src/db/
   engine.py          # async engine, session factory, the DB_URL gate
+  counting.py        # the guard around counting a loss (#526); stdlib only
   models/            # SQLAlchemy declarative models
   repos/             # the repository layer the rest of the code talks to
 ```
@@ -1554,7 +1555,10 @@ boundary would bypass it. The price is that a new caller of a single-row write
 has to bring its own count. An interrupted write is counted as failed whether or
 not the server applied it, since nobody can confirm it. And the counting is
 guarded (`src/db/counting.py`): if it raises, the loss is logged by exception
-type and frames, and the interrupt still propagates.
+type and frames, and the interrupt still propagates. One interrupt can still be
+lost, and it takes a second fault: a Ctrl-C between two statements whose
+`ROLLBACK` then raises
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)).
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is

@@ -549,22 +549,10 @@ def _counting_an_interrupted_finish() -> Iterator[None]:
     except Exception:
         raise
     except BaseException as interrupt:
-        _count_interrupted_finish(interrupt)
+        from src.db.counting import count_failed_write
+
+        count_failed_write(interrupt, what="run.finished_at", lost="the run's finish")
         raise
-
-
-def _count_interrupted_finish(interrupt: BaseException) -> None:
-    from src.db.counting import count_guarded
-
-    def count() -> None:
-        from src.db import engine as engine_module
-        from src.db.repos.ledger import LEDGER
-
-        LEDGER.record_failed(
-            interrupt, what="run.finished_at", where=engine_module.safe_target()
-        )
-
-    count_guarded(count, interrupt, lost="the run's finish")
 
 
 @asynccontextmanager

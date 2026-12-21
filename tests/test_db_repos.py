@@ -1481,6 +1481,11 @@ def an_interrupt(enabled_log) -> BaseException:
     return KeyboardInterrupt()
 
 
+def interrupt_name(enabled_log) -> str:
+    """The class name the ledger files :func:`an_interrupt` under, as a literal."""
+    return "CancelledError" if isinstance(enabled_log, AsyncCallLog) else "KeyboardInterrupt"
+
+
 def raised_by(call):
     """
     What ``call`` raises, or ``None``. Caught inside the loop, because
@@ -1538,7 +1543,7 @@ def test_an_interrupted_read_is_one_failed_read_and_propagates(
     """
     interrupt = an_interrupt(enabled_log)
     executing_raises(enabled_log, monkeypatch, interrupt)
-    name = {SyncCallLog: "KeyboardInterrupt", AsyncCallLog: "CancelledError"}[type(enabled_log)]
+    name = interrupt_name(enabled_log)
 
     with caplog.at_level(logging.WARNING):
         assert raised_by(lambda: READS[read](enabled_log)) is interrupt
@@ -1603,7 +1608,7 @@ def sweep_lines(caplog) -> list[str]:
 
 def one_interrupted_write(enabled_log) -> bool:
     """The whole ledger after an interrupted pass: one failed write, nothing written or read."""
-    name = {SyncCallLog: "KeyboardInterrupt", AsyncCallLog: "CancelledError"}[type(enabled_log)]
+    name = interrupt_name(enabled_log)
     return (
         LEDGER.failures == {name: 1}
         and (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
@@ -1636,7 +1641,7 @@ def test_a_pass_interrupted_at_its_commit_is_said_to_be_unconfirmed(
     commit whose wait was cut short. Said, counted once, message withheld.
     """
     interrupt = an_interrupt(enabled_log)
-    name = {SyncCallLog: "KeyboardInterrupt", AsyncCallLog: "CancelledError"}[type(enabled_log)]
+    name = interrupt_name(enabled_log)
     calls = transaction(
         enabled_log, monkeypatch, commit_fails_at={1}, raises={("commit", 1): interrupt}
     )
@@ -1728,7 +1733,7 @@ def test_a_count_that_fails_never_replaces_the_interrupt(
 ):
     """The loss is logged instead, by types and frames and never a message (#488's C6)."""
     interrupt = an_interrupt(enabled_log)
-    name = {SyncCallLog: "KeyboardInterrupt", AsyncCallLog: "CancelledError"}[type(enabled_log)]
+    name = interrupt_name(enabled_log)
 
     def a_broken_count(self, exc, **kwargs):
         raise OSError(LEDGER_FAULT_MESSAGE)
