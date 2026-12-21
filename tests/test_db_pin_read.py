@@ -3111,16 +3111,17 @@ def test_the_async_positive_control_shapes_on_the_event_loop(enabled, monkeypatc
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["answers", "raises"])
-def test_a_pin_read_cancelled_while_it_shapes_is_counted_neither_way_and_its_thread_runs_on(
+def test_a_pin_read_cancelled_while_it_shapes_is_one_failed_read_and_its_thread_runs_on(
     enabled, monkeypatch, caplog, raises
 ):
     """
     The accepted cost of shaping off the loop (#481 review round 1, N5): a
     cancel ends the await and not the thread. The cancel reaches the caller,
-    the read is counted neither ran nor failed, and ``asyncio.run`` waits for
-    the thread's git to finish, so its one ask lands after the cancel. What
-    the thread ends in, an answer or a raise, is neither counted nor logged
-    (round 2, N7): the call log's *never silent* rule, excepted here.
+    and ``asyncio.run`` waits for the thread's git to finish, so its one ask
+    lands after the cancel. What the thread ends in, an answer or a raise, is
+    neither counted nor logged (round 2, N7). **The read itself is counted as
+    failed, once, for the cancel** (#526); until then it was counted neither
+    way, an exception to the call log's *never silent* rule.
     """
     answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), [], []])
     asked, release = threading.Event(), threading.Event()
@@ -3150,5 +3151,6 @@ def test_a_pin_read_cancelled_while_it_shapes_is_counted_neither_way_and_its_thr
         asyncio.run(cancel_while_shaping())
 
     assert finished == [(CAUSE, AFTER)]
-    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (0, 0, 0)
-    assert [r for r in caplog.records if r.name.startswith("src.")] == []
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+    assert LEDGER.read_failures == {"CancelledError": 1}
+    assert [r.levelname for r in caplog.records if r.name.startswith("src.")] == ["WARNING"]

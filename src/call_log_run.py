@@ -60,7 +60,12 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   and one ledger failure, beside the run's own write failures, and fetches
   nothing (#436's review round 4 asked; this is why). After
   ``finish_run`` and not before, so a Ctrl-C during the sweep still leaves a
-  finished run; its fetches pass through the socket, and its writes go through
+  finished run. A Ctrl-C or a cancellation during the finishing write, or
+  during a read or a write pass of the sweep, propagates and is counted once,
+  so the report below states it (#526): the finishing write's here
+  (:func:`_counting_an_interrupted_finish`), the sweep's in the repository, to
+  which the seam adds nothing. The sweep's fetches pass through the socket, and
+  its writes go through
   the run's ledger, so the exit report states both apart from the run's own —
   the run's *passed through* and its ``Call log:`` line are what the run did,
   as the stamped ``seam_unmatched`` is (#436's review round 5, C9). In the
@@ -523,6 +528,45 @@ def _sweep_sync() -> None:
         sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES, budget=sweep.EXIT_BUDGET)
 
 
+@contextmanager
+def _counting_an_interrupted_finish() -> Iterator[None]:
+    """
+    Around the ``finish_run`` write and nothing else: a ``BaseException`` that
+    interrupts it is counted as one failed write and goes on (#526). One
+    definition for both seams, since it holds no ``await``.
+
+    Here and not in the repository, whose ``_write`` leaves an interrupted row
+    to its caller so that no attempt is counted twice (``call_log``'s module
+    docstring); this is that write's only caller. Without it a Ctrl-C during
+    the finish printed a report that left out the write it interrupted. **Counted
+    as failed whether or not the row was updated**: the interrupt may land after
+    the server applied it, and an outcome nobody can confirm must not read clean
+    (#465's trade). An ``Exception`` is not this function's: the repository
+    counts it, and one that escapes it is the caller's guard's to log.
+    """
+    try:
+        yield
+    except Exception:
+        raise
+    except BaseException as interrupt:
+        _count_interrupted_finish(interrupt)
+        raise
+
+
+def _count_interrupted_finish(interrupt: BaseException) -> None:
+    from src.db.counting import count_guarded
+
+    def count() -> None:
+        from src.db import engine as engine_module
+        from src.db.repos.ledger import LEDGER
+
+        LEDGER.record_failed(
+            interrupt, what="run.finished_at", where=engine_module.safe_target()
+        )
+
+    count_guarded(count, interrupt, lost="the run's finish")
+
+
 @asynccontextmanager
 async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
     """
@@ -557,7 +601,8 @@ async def call_log_run(*, capture_attempts: bool = True) -> AsyncIterator[bool]:
                 if fields is not None:
                     from src.db.repos import AsyncCallLog
 
-                    await AsyncCallLog().finish_run(**fields)
+                    with _counting_an_interrupted_finish():
+                        await AsyncCallLog().finish_run(**fields)
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
             # Its own guard and its own label: a sweep that raises is not the
@@ -600,7 +645,8 @@ def call_log_run_sync(*, capture_attempts: bool = True) -> Iterator[bool]:
                 if fields is not None:
                     from src.db.repos import SyncCallLog
 
-                    SyncCallLog().finish_run(**fields)
+                    with _counting_an_interrupted_finish():
+                        SyncCallLog().finish_run(**fields)
             except Exception as exc:  # noqa: BLE001
                 _failed("finishing the run", exc)
             try:

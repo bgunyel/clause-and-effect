@@ -14,7 +14,8 @@ statement, or one class branching on a flag — both hide which path a reader is
 on, in a layer whose whole purpose is that a failure on one path must not reach
 the other.
 
-**Nothing here raises**, with one stated exception. Design §Failure policy: a
+**Nothing here raises an ``Exception``**, with one stated exception, and an
+interrupt is not swallowed (below). Design §Failure policy: a
 logging failure must never fail a judged call, and must never be silent. Every
 write method returns whether the write landed, counts itself in
 :data:`~src.db.repos.ledger.LEDGER`, and logs the first failure of each kind. A
@@ -39,6 +40,25 @@ declaration, regime, scope or name, all before any query. That is the caller's
 bug, raised where it was made, and reads are not on a judged call's path. The
 pin read's ``regime`` has no default, so omitting it is a ``TypeError`` at the
 call site.
+
+**A ``BaseException`` is counted, once, and propagates** (#526). A cancellation
+or a Ctrl-C is not an ``Exception``, so until then it passed every net here and
+was counted nowhere, and the report said no read or write had been attempted.
+It is re-raised exactly as it arrived — a bare ``raise``, no ``uncancel()`` —
+because swallowing a cancellation is worse than losing the row or the read, and
+an outer ``asyncio.timeout`` turns it back into a ``TimeoutError`` only if it
+arrives as it left. **Where it is counted
+depends on the statement**, so that nothing is counted twice: every read and
+every sweep pass here; a single-row write not here but by its caller, since
+:meth:`_write` still catches ``Exception`` only. The attempt row, and the run
+row opened before it, are counted in :mod:`src.db.capture.socket_patch`; the
+run's finish at the seam, :mod:`src.call_log_run`; the call row, and the run
+row the recorder opens before it, are the recorder's to count and are **not
+counted yet** (#393). Counting in
+:meth:`_write` was rejected (Bertan, 2026-12-15): it would count every
+interrupted attempt twice unless the socket's handlers went, and it would
+bypass every test that fakes at this module's boundary. The price is that a
+new caller of a write has to remember its own count.
 
 **The transaction shape is not uniform, and the difference was measured.**
 2026-08-26, against the live instance, writing **the real 23-column
@@ -83,6 +103,7 @@ from typing import Any, TypeVar
 from sqlalchemy import Executable
 
 from src.db import engine as engine_module
+from src.db.counting import count_guarded
 from src.db.models import LlmAttempt, LlmCall, LlmRun
 from src.db.repos import pin_read as pins
 from src.db.repos import reads, statements
@@ -111,7 +132,7 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 
-def _sweep_failed(exc: Exception) -> None:
+def _sweep_failed(exc: BaseException) -> None:
     """
     A write of a sweep pass that did not land, or a pass whose commit was not
     confirmed (:func:`_commit_failed`, #465), counted and, first of its kind,
@@ -152,7 +173,7 @@ def _first_try_failed(exc: Exception) -> None:
     )
 
 
-def _commit_failed(exc: Exception) -> None:
+def _commit_failed(exc: BaseException) -> None:
     """
     A pass's commit failed, after every write of it executed (#465). Said, and
     counted as one failure through :func:`_sweep_failed`, **not tried again**:
@@ -176,6 +197,35 @@ def _commit_failed(exc: Exception) -> None:
     _sweep_failed(exc)
 
 
+def _read_interrupted(interrupt: BaseException, *, what: str) -> None:
+    """
+    A read a ``BaseException`` cut short, counted as one failed read (#526).
+    The caller re-raises it. Guarded, so that a counting that fails is logged
+    and the interrupt still propagates.
+    """
+    count_guarded(
+        lambda: LEDGER.record_read_failed(
+            interrupt, what=what, where=engine_module.safe_target()
+        ),
+        interrupt, lost="a read",
+    )
+
+
+def _pass_interrupted(interrupt: BaseException, *, at_commit: bool) -> None:
+    """
+    A sweep pass a ``BaseException`` cut short, counted as **one** failed write
+    (#526), which the caller re-raises and never retries. ``at_commit`` is the
+    first try's ``all_executed``: the server may have applied a commit whose
+    wait was interrupted, so it is #465's case and said as it
+    (:func:`_commit_failed`). Interrupted earlier, or anywhere in the retry, it
+    is a lost pass like any other (:func:`_sweep_failed`), and the first try's
+    *trying it once more* is not said, because nothing is tried again.
+    Guarded, as :func:`_read_interrupted` is.
+    """
+    book = _commit_failed if at_commit else _sweep_failed
+    count_guarded(lambda: book(interrupt), interrupt, lost="an enrichment sweep pass")
+
+
 def _landed(
     writes: Sequence[statements.EnrichmentWrite],
     refused: Mapping[uuid.UUID, Exception] | None = None,
@@ -196,8 +246,9 @@ def _landed(
 
 class AsyncCallLog:
     """
-    The judge path's repository. Every method is a coroutine, and none raise
-    except the parameterised reads on a malformed parameter.
+    The judge path's repository. Every method is a coroutine, and none raise an
+    ``Exception`` except the parameterised reads on a malformed parameter. A
+    ``BaseException`` propagates from all of them (module docstring, #526).
     """
 
     async def record_run(self, run: LlmRun) -> bool:
@@ -242,6 +293,7 @@ class AsyncCallLog:
         and the two are not distinguished — a sweep that cannot reach the
         database has nothing to do either way, and the ledger records the miss
         as a failed read (#440), which the standalone command's exit code reads.
+        An interrupted read is counted the same and propagates (#526).
         """
         if not engine_module.is_enabled():
             return []
@@ -255,6 +307,9 @@ class AsyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what="pending enrichment")
+            raise
         LEDGER.record_read()
         return rows
 
@@ -263,6 +318,7 @@ class AsyncCallLog:
         The newest pending attempt's generation id
         (:func:`~src.db.repos.statements.newest_pending`), or ``None`` when
         there is none or the read failed, which the ledger counts as a read.
+        An interrupted read is counted the same and propagates (#526).
         """
         if not engine_module.is_enabled():
             return None
@@ -275,6 +331,9 @@ class AsyncCallLog:
                 exc, what="newest pending", where=engine_module.safe_target()
             )
             return None
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what="newest pending")
+            raise
         LEDGER.record_read()
         return newest
 
@@ -342,6 +401,12 @@ class AsyncCallLog:
         stamped them first (#463). A lost acknowledgement on the
         retry's commit is already one failure with ``written`` 0, and there is
         no third try.
+
+        **An interrupted pass is one failure too, and propagates** (#526):
+        never retried, whichever transaction it was in. At the first try's
+        commit it is counted as the failed commit above is; anywhere else as a
+        lost pass. The per-write net of the second transaction does not take
+        it for a refused row, because that net catches ``Exception`` only.
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
@@ -356,6 +421,9 @@ class AsyncCallLog:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
+        except BaseException as interrupt:
+            _pass_interrupted(interrupt, at_commit=all_executed)
+            raise
         else:
             return _landed(writes)
 
@@ -375,6 +443,9 @@ class AsyncCallLog:
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
+        except BaseException as interrupt:
+            _pass_interrupted(interrupt, at_commit=False)
+            raise
         return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429) ---------------------------
@@ -469,11 +540,11 @@ class AsyncCallLog:
 
         A caller that cancels this read while it shapes, on a deadline say,
         ends the await and not the thread: git's subprocesses run on to an
-        answer, or a raise, that nobody reads or counts, an exception to this
-        module's *never silent* rule. Before #443 the shaping could not be
+        answer, or a raise, that nobody reads or logs. Before #443 the shaping could not be
         interrupted halfway. That is accepted, as this read has no production
-        caller yet. The cancel propagates and the read is counted neither ran
-        nor failed, as a cancel during its queries already was.
+        caller yet. The read itself is counted as failed, once, when the cancel
+        ends the await, and the cancel propagates (#526); until then it was
+        counted neither ran nor failed.
 
         A git that hangs holds its worker, cancelled or not, for
         ``src.eval.pinned.GIT_TIMEOUT_SECONDS`` (#482). It is then killed and
@@ -566,7 +637,9 @@ class AsyncCallLog:
 
         Built inside the ``try`` for :meth:`_write`'s reason. The shaping is
         inside it too: a row the shaping cannot read costs the read, counted,
-        and never the caller. Every statement runs in one ``REPEATABLE READ``
+        and never the caller. An interrupt anywhere in it, the shaping
+        included, costs the read, counted, and propagates (#526). Every
+        statement runs in one ``REPEATABLE READ``
         snapshot (``ONE_SNAPSHOT``), and the transaction is rolled back on
         close, which is all a read needs.
         """
@@ -583,12 +656,17 @@ class AsyncCallLog:
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what=what)
+            raise
         LEDGER.record_read()
         return shaped
 
     async def _write(self, build: Callable[..., Executable], *args: Any, what: str) -> bool:
         """
-        One statement, one round trip, nothing raised.
+        One statement, one round trip, no ``Exception`` raised. A
+        ``BaseException`` propagates **uncounted here**: its caller counts it
+        (module docstring, #526).
 
         **The statement is built inside the ``try``**, which is why this takes a
         builder and its arguments rather than a finished statement. The builders
@@ -664,6 +742,9 @@ class SyncCallLog:
                 exc, what="pending enrichment", where=engine_module.safe_target()
             )
             return []
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what="pending enrichment")
+            raise
         LEDGER.record_read()
         return rows
 
@@ -680,6 +761,9 @@ class SyncCallLog:
                 exc, what="newest pending", where=engine_module.safe_target()
             )
             return None
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what="newest pending")
+            raise
         LEDGER.record_read()
         return newest
 
@@ -704,6 +788,9 @@ class SyncCallLog:
                 _commit_failed(exc)
                 return statements.EnrichmentLanded(0)
             _first_try_failed(exc)
+        except BaseException as interrupt:
+            _pass_interrupted(interrupt, at_commit=all_executed)
+            raise
         else:
             return _landed(writes)
 
@@ -723,6 +810,9 @@ class SyncCallLog:
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
+        except BaseException as interrupt:
+            _pass_interrupted(interrupt, at_commit=False)
+            raise
         return _landed(writes, refused)
 
     # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
@@ -882,6 +972,9 @@ class SyncCallLog:
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
+        except BaseException as interrupt:
+            _read_interrupted(interrupt, what=what)
+            raise
         LEDGER.record_read()
         return shaped
 
