@@ -7,9 +7,6 @@
 </p>
 
 <p align="center">
-  <a href="https://opensource.org/licenses/MIT">
-    <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"/>
-  </a>
   <a href="https://www.python.org/downloads/">
     <img src="https://img.shields.io/badge/python-3.13+-blue.svg" alt="Python 3.13+"/>
   </a>
@@ -22,8 +19,7 @@
   <a href="#-what-is-clause--effect">About</a> •
   <a href="#-status">Status</a> •
   <a href="#-why-evaluation-first">Why Evaluation-First</a> •
-  <a href="#-follow-the-build">Follow the Build</a> •
-  <a href="#-license">License</a>
+  <a href="#-follow-the-build">Follow the Build</a>
 </p>
 
 </div>
