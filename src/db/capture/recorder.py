@@ -34,6 +34,7 @@ from typing import Any
 
 from src.db.capture import response as response_reader
 from src.db.capture.context import RUN, CallContext, Deadline
+from src.db.counting import count_failed_write
 from src.db.error_types import qualified_name
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
@@ -190,22 +191,52 @@ async def record_call(row: LlmCall) -> bool:
     """
     Write one call on the judge path, opening the run first if it is not open.
 
-    Returns whether the row landed. Never raises: the repositories absorb every
-    failure and count it, and this adds nothing that could throw — a caller can
+    Returns whether the row landed. A write that fails never raises an
+    ``Exception``: the repositories absorb it and count it, and a caller can
     ignore the result, which is the common case.
+
+    **A ``BaseException`` during the write is counted here and propagates**
+    (#393). The case it was filed on is a second cancellation, or a Ctrl-C,
+    while :func:`~src.llm.call.llm_call` is logging a call the first one
+    ended. The repository's ``_write`` catches ``Exception`` only and leaves
+    the count to its caller (#526); without one here the report left the write
+    out, and said none had been attempted when it was the only one. It is one
+    failed write, whether it cut short the call row or the run row opened
+    before it, and it goes on by a bare ``raise``: swallowing a cancellation is
+    worse than losing the row.
+
+    **Counted twice in one case** (#550): a Ctrl-C that lands while the
+    repository is counting either row's own outcome is counted here on top of
+    it. Accepted for the reason the seam gives for the run's finish.
     """
-    log = AsyncCallLog()
-    if not RUN.written:
-        RUN.written = await log.record_run(RUN.row())
-    return await log.record_call(row)
+    try:
+        log = AsyncCallLog()
+        if not RUN.written:
+            RUN.written = await log.record_run(RUN.row())
+        return await log.record_call(row)
+    except Exception:
+        raise  # not an interrupt, and the repository counts its own
+    except BaseException as interrupt:
+        count_failed_write(interrupt, what="call", lost="a call")
+        raise
 
 
 def record_call_sync(row: LlmCall) -> bool:
-    """The product path's counterpart. Same ordering, same guarantees."""
-    log = SyncCallLog()
-    if not RUN.written:
-        RUN.written = log.record_run(RUN.row())
-    return log.record_call(row)
+    """
+    The product path's counterpart of :func:`record_call`: the run first, a
+    failed write absorbed and counted below, and an interrupt counted here and
+    re-raised. Here the interrupt is a Ctrl-C, since nothing cancels a sync call.
+    """
+    try:
+        log = SyncCallLog()
+        if not RUN.written:
+            RUN.written = log.record_run(RUN.row())
+        return log.record_call(row)
+    except Exception:
+        raise
+    except BaseException as interrupt:
+        count_failed_write(interrupt, what="call", lost="a call")
+        raise
 
 
 def new_call_context(

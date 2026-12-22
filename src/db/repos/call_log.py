@@ -54,9 +54,8 @@ every sweep pass here; a single-row write not here but by its caller, since
 :meth:`_write` still catches ``Exception`` only. The attempt row, and the run
 row opened before it, are counted in :mod:`src.db.capture.socket_patch`; the
 run's finish at the seam, :mod:`src.call_log_run`; the call row, and the run
-row the recorder opens before it, are the recorder's to count and are **not
-counted yet** (#393). Counting in
-:meth:`_write` was rejected (Bertan, 2026-12-15): it would count every
+row the recorder opens before it, in :mod:`src.db.capture.recorder` (#393).
+Counting in :meth:`_write` was rejected (Bertan, 2026-12-15): it would count every
 interrupted attempt twice unless the socket's handlers went, and every test
 that fakes at this module's boundary would bypass it. The price is that a
 new caller of a write has to remember its own count.
@@ -71,7 +70,9 @@ sync paths:
   propagates. The window is a few lines, and the log writes that stood in it
   are out of it (:func:`_commit_failed`, :func:`_landed`,
   :meth:`~AsyncCallLog.enrich_attempts`' retry), save the warnings of a pass's
-  own refused rows, which can cost the refusals not yet counted.
+  own refused rows, which can cost the refusals not yet counted. Also lost:
+  one after a model call has ended and before the recorder has its row, while
+  the row is built (#393). The call was made and has no row.
 - **Counted twice:** while :meth:`_write` is counting its row's outcome. The
   row is in the ledger already, and its caller, which cannot see that, counts
   the interrupt as a second write.
