@@ -352,9 +352,11 @@ def redact(message: object) -> str:
        server running on that host and accepting TCP/IP connections?``, which
        goes;
     3. **as text only**, a ``StatementError`` under ``hide_parameters=True``
-       loses its statement: ``(builtins.ValueError) refused`` is what is left
-       of one, because neither it nor the two lines SQLAlchemy wrote after it
-       is told apart. Given the exception, #508's reading keeps them.
+       loses its statement: of one, ``(builtins.ValueError) refused`` is what
+       is left. Its trailer has no line the reading looks for, neither a
+       background link nor a parameters line, so the statement line and the
+       hidden-parameters line are cut as the driver's. Given the exception,
+       #508's reading keeps both.
 
     So the marker says "text after the main line" and not "server message
     fields": it stands in for the hint of 2 and the statement of 3 as well.
@@ -514,7 +516,8 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
     **So the main line is the first line of ``args[0]``**, not of the text,
     which a ``detail`` line may open. A ``detail`` entry of more than one line
     is not that constant, and what follows its first line could be anything it
-    quotes, so the cut starts in the first such entry instead.
+    quotes, so the cut starts in the first such entry instead. **That costs the
+    driver's main line**, which stands after it (#509).
 
     Read off ``StatementError._sql_message``: the tests build the real classes
     and assert their ``str()``, with a ``detail`` line and without, so a
@@ -529,14 +532,16 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
     if not isinstance(exc, StatementError):
         return _keep_main_line(rendered)
     (driver_text,) = exc.args
-    detail_ends, quoting_detail = 0, None
+    detail_ends, multiline_detail_starts = 0, None
     for line in exc.detail:
-        if quoting_detail is None and "\n" in line:
-            quoting_detail = detail_ends
+        if multiline_detail_starts is None and "\n" in line:
+            multiline_detail_starts = detail_ends
         detail_ends += len(f"({line})\n")
     start = rendered.index(driver_text, detail_ends)
     end = start + len(driver_text)
-    main_line_starts = start if quoting_detail is None else quoting_detail
+    main_line_starts = (
+        start if multiline_detail_starts is None else multiline_detail_starts
+    )
     return (
         _keep_main_line(rendered[:end], main_line_starts)
         + _withhold_parameters(rendered[end:])

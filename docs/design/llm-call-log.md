@@ -1535,10 +1535,12 @@ produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
 statement's parameters
-([#464](https://github.com/bgunyel/clause-and-effect/issues/464)) and every
-line after the error's main line, which is where Postgres's detail fields are
-([#509](https://github.com/bgunyel/clause-and-effect/issues/509)). The main
-error line is kept, and any value it quotes with it, under *Known gaps*. A
+([#464](https://github.com/bgunyel/clause-and-effect/issues/464)) and what the
+driver's text holds after its main line, which is where Postgres's detail
+fields are
+([#509](https://github.com/bgunyel/clause-and-effect/issues/509)).
+SQLAlchemy's statement line and background link stay. The main error line is
+kept too, and any value it quotes with it, which *Known gaps* records. A
 value that spells SQLAlchemy's own lines passes too, only where `redact` is
 given a string, which no caller in `src` does
 ([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Which row
@@ -3129,9 +3131,9 @@ match, and no number was spent.
   fetches at exit, with a pending row's deferral counted twice. It is accepted
   and unmeasured.
 - **A value the main error line quotes reaches the log.** `redact` withholds
-  a statement's bound parameters and everything after the main line, and both
-  engines hide parameters (#464, #509), but it keeps
-  the exception's main line, because that line is the error. Postgres's
+  a statement's bound parameters and what the driver's text holds after its
+  main line, and both engines hide parameters (#464, #509), but it keeps
+  that main line, because that line is the error. Postgres's
   `invalid input syntax for type integer: "abc"` quotes the value it refused
   there, and so does asyncpg's client-side `invalid input for query argument
   $1: 'abc'`. A test pins that it survives, so this is a recorded trade and

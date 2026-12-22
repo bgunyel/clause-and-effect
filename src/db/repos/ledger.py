@@ -96,9 +96,10 @@ class WriteLedger:
         sweep's writes bind a whole generation record, ``workspace_id``
         included (#436's review round 6, C10). Every other write's message
         goes through :func:`~src.db.engine.redact`, which withholds the bound
-        parameters (#464) and everything after the main error line (#509) but
-        keeps that line, and a value quoted there with it — so a message may
-        still quote a bound value, and that is the reason withholding gives.
+        parameters (#464) and what the driver's text holds after its main
+        line (#509), but keeps that line, and a value quoted there with it — so
+        a message may still quote a bound value, and that is the reason
+        withholding gives.
         """
         kind = type(exc).__name__
         with self._lock:
@@ -126,8 +127,9 @@ class WriteLedger:
         it ``workspace_id``; no read binds one. A read does bind values — run
         ids, generation ids, candidate sets — and a driver's message can quote
         them. #464 answered that for the reads with the writes: the engines
-        hide parameters and :func:`~src.db.engine.redact` cuts everything
-        after the main error line, leaving a value that line quotes (#509).
+        hide parameters and :func:`~src.db.engine.redact` cuts what the
+        driver's text holds after its main line, leaving a value that line
+        quotes (#509).
         """
         kind = type(exc).__name__
         with self._lock:

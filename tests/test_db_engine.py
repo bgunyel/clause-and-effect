@@ -33,8 +33,8 @@ import pytest
 from asyncpg.exceptions import PostgresError
 from pydantic import SecretStr
 from sqlalchemy.exc import (
-    DBAPIError,
     DataError,
+    DBAPIError,
     IntegrityError,
     OperationalError,
     PendingRollbackError,
@@ -308,7 +308,7 @@ def testredact_leaves_an_unrelated_message_alone(db_url, form):
 # CONTEXT line is Postgres quoting the bound value whole: a server whose
 # `log_parameter_max_length_on_error` is -1 does that for any refused
 # statement (at its default of 0 the line is there with the value elided, as
-# in PSYCOPG_JSONB), which is why a field's continuation lines go with it.
+# in PSYCOPG_JSONB). That line carries no label.
 PSYCOPG_RAISE = (
     "(psycopg.errors.RaiseException) raised for a reason\n"
     "DETAIL:  detail quotes MARKER-x\n"
@@ -1385,7 +1385,8 @@ RAISE_DRIVER_TEXT = (
         ),
         # SYNTHETIC: no `add_detail` caller quotes the error it is added to.
         # A detail line of more than one line is not SQLAlchemy's constant, so
-        # the cut starts in it.
+        # the cut starts in it, and the driver's main line is lost with what
+        # follows: the accepted cost (#509).
         (
             [AUTOFLUSH_DETAIL, f"while handling {RAISE_DRIVER_TEXT}"],
             f"({AUTOFLUSH_DETAIL})\n"
