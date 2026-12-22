@@ -1830,9 +1830,9 @@ def test_a_count_that_fails_never_replaces_the_interrupt(
 
 def test_an_interrupted_single_row_write_is_left_to_its_caller_to_count(enabled_log, monkeypatch):
     """
-    The split, pinned (Bertan, 2026-12-15): the socket and the seam count the
-    write they were waiting for, so counting it here as well would count every
-    interrupted attempt twice.
+    The split, pinned (Bertan, 2026-12-15): the socket, the recorder (#393) and
+    the seam each count the write they were waiting for, so counting it here as
+    well would count every interrupted one twice.
     """
     interrupt = an_interrupt(enabled_log)
     executing_raises(enabled_log, monkeypatch, interrupt)
