@@ -27,6 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 
@@ -377,7 +378,7 @@ def test_a_failed_call_stores_what_the_model_said_in_full():
 
     assert row.status == "STRUCTURE_PROBLEM"
     assert row.raw_output == "y" * 4000
-    assert row.error_type == "LlmResponseError"
+    assert row.error_type == "src.llm.call.LlmResponseError"
     assert row.error_message == "the model's output would not coerce"
 
 
@@ -482,11 +483,11 @@ def test_the_true_zero_and_false_reach_the_insert():
 
 
 def test_a_call_with_no_response_at_all_records_nulls_not_zeroes():
-    row = build(status=CallStatus.TIMEOUT, raw=None, error=TimeoutError())
+    row = build(status=CallStatus.TRANSPORT_PROBLEM, raw=None, error=TimeoutError())
 
     assert row.cost is None
     assert row.prompt_tokens is None
-    assert row.error_type == "TimeoutError"
+    assert row.error_type == "builtins.TimeoutError"
 
 
 # --------------------------------------------------------------------------
@@ -786,31 +787,65 @@ def test_an_unparseable_response_is_logged_and_then_still_raised(wrapper):
     assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
     assert wrapper.rows[0].raw_output == "I cannot answer that."
     assert wrapper.rows[0].cost == 3.235e-05
-    assert wrapper.rows[0].error_type == "LlmResponseError"
+    assert wrapper.rows[0].error_type == "src.llm.call.LlmResponseError"
     assert wrapper.rows[0].error_message == str(caught.value)
 
 
 @pytest.mark.parametrize(
-    ("raised", "status", "error_type", "message"),
+    ("raised", "error_type", "message"),
     [
-        (TimeoutError("no response in 120s"), "TIMEOUT", "TimeoutError", "no response in 120s"),
-        # The distinction worth drawing is "we gave up waiting" against "it went
-        # wrong". Finer categories would be guessing about libraries we do not
-        # control.
-        (ConnectionError("reset by peer"), "TRANSPORT_PROBLEM", "ConnectionError", "reset by peer"),
+        (httpx.ReadTimeout("read timed out"), "httpx.ReadTimeout", "read timed out"),
+        (TimeoutError("no response in 120s"), "builtins.TimeoutError", "no response in 120s"),
+        # What the wrapper sees when an outer deadline fires, and also what it
+        # sees when nothing about a deadline is involved.
+        (asyncio.CancelledError("stopped"), "asyncio.exceptions.CancelledError", "stopped"),
+        (ConnectionError("reset by peer"), "builtins.ConnectionError", "reset by peer"),
     ],
+    ids=["library-timeout", "builtin-timeout", "cancellation", "reset"],
 )
 def test_a_call_that_raised_is_logged_and_its_own_exception_re_raised(
-    wrapper, raised, status, error_type, message,
+    wrapper, raised, error_type, message,
 ):
-    """The very object the runnable raised, after its row is written."""
+    """
+    The very object the runnable raised, after its row is written.
+
+    **One status for all four** (#383). The wrapper used to choose between a
+    timeout and a transport failure by exception type, and no timeout the
+    stack raises passed its test. The row names the class in full instead, and
+    :func:`src.db.error_types.failure_kind` draws the distinction in a read.
+    """
     with pytest.raises(BaseException) as caught:
         wrapper.call(_FakeRunnable(raises=raised))
 
     assert caught.value is raised
-    assert [row.status for row in wrapper.rows] == [status]
+    assert [row.status for row in wrapper.rows] == ["TRANSPORT_PROBLEM"]
     assert wrapper.rows[0].error_type == error_type
     assert wrapper.rows[0].error_message == message
+
+
+@pytest.mark.parametrize("wrapper", ["async"], indirect=True)
+def test_an_outer_deadline_that_fires_is_recorded_as_the_cancellation_it_was(wrapper):
+    """
+    The case #383 was filed on, with a real deadline rather than a raised
+    fake: the caller of ``wait_for`` sees ``TimeoutError`` and the wrapper
+    inside it sees ``CancelledError``, so that is what the row names. Async
+    only, because ``wait_for`` has nothing to cancel on the sync path.
+    """
+    class Hangs:
+        async def ainvoke(self, prompt):
+            await asyncio.sleep(10)
+
+    async def run():
+        await asyncio.wait_for(
+            llm_call(Hangs(), "the prompt", model_params=MODEL_PARAMS, stage="A2"),
+            timeout=0.01,
+        )
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert [row.status for row in wrapper.rows] == ["TRANSPORT_PROBLEM"]
+    assert wrapper.rows[0].error_type == "asyncio.exceptions.CancelledError"
 
 
 def test_a_call_that_returned_nothing_at_all_is_still_recorded(wrapper):

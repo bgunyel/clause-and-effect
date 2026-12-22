@@ -4818,3 +4818,34 @@ either.
   a transport failure or a timeout. The new value already covers these: the
   control's family is every attempt, whichever provider served it, and one is
   enough.
+
+---
+
+# Correction, 2026-12-22 — why the gate reads `http_status`, after #383
+
+This changes no rule, threshold, count or bucket. It corrects a reason given
+under R-g, in *Why the gate reads `http_status` and not `llm_call.status`*. The
+file is append-only, so the text there is left as written.
+
+**The old text.** *"No timeout the stack raises is a `TimeoutError` (#383), so
+every real timeout is logged as `TRANSPORT_PROBLEM` and `CallStatus.TIMEOUT` is
+unreachable."*
+
+**What holds now.** [#383](https://github.com/bgunyel/clause-and-effect/issues/383)
+is fixed, and not by making `TIMEOUT` reachable. The status was retired. Every
+call that raised is logged as `TRANSPORT_PROBLEM`, a timeout included, and
+`llm_call.error_type` now holds the exception's full class name, as
+`llm_attempt.error_type` already did. Whether that name is a timeout, a
+cancellation or anything else is decided when the row is read, by
+`failure_kind` in `src/db/error_types.py`.
+
+**Why the gate is unaffected.** Its conclusion stands, on the reason the same
+paragraph gives last: R-g's *no response* bucket is defined on the attempt row's
+null `http_status`, which does not depend on how the exception was classified.
+`llm_call.status` still cannot say that a call timed out, now by design. The
+gate does not call `failure_kind`, and a cancellation is not declared to be a
+timeout here either.
+
+**Verified against.** The code on the branch that fixes #383. The call log's
+tables were not queried for this correction, and no claim is made about what
+they hold.

@@ -137,9 +137,10 @@ attempt is charged to the candidate, the worst case, and under a pin the attempt
 is attributed to the cell's condition by construction (#391). It is
 counted per attempt, not per call: a call that got no response on its first
 attempt and was served clean on its second has status `OK`. Not *timeout*: a
-timeout exists only relative to a deadline, and none of the timeouts the stack
-raises is a `TimeoutError`, so they are logged as `TRANSPORT_PROBLEM`, not
-`TIMEOUT` (#383). Not
+timeout exists only relative to a deadline, and an attempt gets no response for
+other reasons too. Which one it was is read from the row's `error_type`, never
+from a status: a call that raised is logged as `TRANSPORT_PROBLEM` whatever
+raised it (#383). Not
 *unattributed*: a 4xx or 5xx with no router metadata is also unattributed, yet
 it got a response, and the count keeps it in a bucket of its own.
 _Avoid_: timeout, unattributed

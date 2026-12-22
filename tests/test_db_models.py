@@ -318,8 +318,18 @@ def test_the_enumerated_columns_are_plain_text(model, name):
     assert not isinstance(col_type, postgresql.ENUM)
 
 
-def test_call_status_carries_the_four_values_the_design_lists():
-    assert {s.value for s in CallStatus} == {"OK", "STRUCTURE_PROBLEM", "TIMEOUT", "TRANSPORT_PROBLEM"}
+def test_call_status_carries_the_three_values_the_design_lists():
+    assert {s.value for s in CallStatus} == {"OK", "STRUCTURE_PROBLEM", "TRANSPORT_PROBLEM"}
+
+
+def test_a_stored_timeout_status_does_not_map_back_onto_the_enum():
+    """
+    The cost of retiring ``TIMEOUT`` (#383): a row written before then may hold
+    the text, and a reader that maps it back is refused rather than handed a
+    member. ``CallStatus``'s docstring says so, and this holds it to that.
+    """
+    with pytest.raises(ValueError):
+        CallStatus("TIMEOUT")
 
 
 def test_the_attempt_vocabularies_carry_the_values_their_tickets_list():

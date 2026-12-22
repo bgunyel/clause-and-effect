@@ -34,6 +34,7 @@ from typing import Any
 
 from src.db.capture import response as response_reader
 from src.db.capture.context import RUN, CallContext, Deadline
+from src.db.error_types import qualified_name
 from src.db.models import CallStatus, LlmCall
 from src.db.repos import AsyncCallLog, SyncCallLog
 
@@ -126,7 +127,9 @@ def build_call_row(
         # backups; storing none of it is what made 2026-08-25's MiniMax failure
         # undiagnosable.
         raw_output=response_reader.content_of(raw) if failed else None,
-        error_type=type(error).__name__ if error is not None else None,
+        # The full name, by the same function the socket writes
+        # `llm_attempt.error_type` with (#383), and never a classification.
+        error_type=qualified_name(error) if error is not None else None,
         error_message=error_message,
         call_metadata=metadata,
         # The three NOT NULL columns of #428, which carry no default so that a

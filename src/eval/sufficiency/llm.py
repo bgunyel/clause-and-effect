@@ -130,7 +130,7 @@ async def stage_call(
     """
     :func:`src.llm.call.llm_call`, in the judge's vocabulary.
 
-    Everything that happens — the timing, the log row, the four statuses, the
+    Everything that happens — the timing, the log row, the three statuses, the
     re-raise of a failure that was still billed — happens down there. This
     exists so the five stage call sites stay one line each and so a stage that
     fails says which stage it was.

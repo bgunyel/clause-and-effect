@@ -197,6 +197,7 @@ import httpx
 from src.db.capture import response as wire
 from src.db.capture.context import RUN, CallContext, current_call
 from src.db.counting import count_failed_write
+from src.db.error_types import qualified_name
 
 logger = logging.getLogger(__name__)
 
@@ -255,19 +256,6 @@ def metadata_header_state(headers: httpx.Headers, *, injected: bool) -> str:
     if all(v == ENABLED for v in values):
         return MetadataHeader.CALLER_ENABLED.value
     return MetadataHeader.CALLER_OTHER.value
-
-
-def qualified_name(exc: BaseException) -> str:
-    """
-    ``module.QualName`` of the exception's class, verbatim, never classified.
-
-    httpx sets its public exceptions' ``__module__`` to ``httpx``, so a read
-    timeout is ``httpx.ReadTimeout``; asyncio does not, so a cancellation is
-    ``asyncio.exceptions.CancelledError``. No shortening is applied to either:
-    a mapping applied at write time cannot be revised (#385).
-    """
-    cls = type(exc)
-    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _json(content: bytes | None) -> Any:
