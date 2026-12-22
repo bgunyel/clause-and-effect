@@ -69,6 +69,11 @@ _TIMEOUTS = frozenset({
     "langchain_core.exceptions.ModelTimeoutError",
     "langchain_openai.chat_models._client_utils.StreamChunkTimeoutError",
     "langchain_anthropic._stream_timeout.StreamChunkTimeoutError",
+    "google.genai._interactions_continuation.ContinuationTimeoutError",
+    # One class: importing `google.genai._interactions` rewrites `__module__`,
+    # so which of the two a row would hold depends on what the process loaded.
+    "google.genai._interactions_errors.APITimeoutError",
+    "google.genai._interactions.APITimeoutError",
 })
 _CANCELLATIONS = frozenset({"asyncio.exceptions.CancelledError"})
 
@@ -98,10 +103,24 @@ def failure_kind(error_type: str | None) -> FailureKind | None:
     A read and not a column on purpose: a name missing from the set today is
     corrected by adding it, over every row already written.
 
+    **A timeout is this side giving up waiting.** One the server reports, as an
+    HTTP 408, a 504 or an error code, is ``OTHER``: an answer came back, and it
+    said that something at the far end had timed out. OpenRouter's client has
+    three such classes, ``RequestTimeoutResponseError``,
+    ``GatewayTimeoutResponseError`` and ``EdgeNetworkTimeoutResponseError``, and
+    Anthropic's has four; the test file lists all seven. **One name breaks the
+    rule**: ``GoogleTimeoutError`` is what that integration raises for its own
+    timeouts, for an HTTP 408, and for an interaction that failed with a code
+    containing ``deadline_exceeded``, ``timeout``, ``timed_out``, ``504`` or
+    ``408``. The name cannot tell them apart, so all of them read as
+    ``TIMEOUT``. An HTTP 504 there is ``GoogleAPIError``, or
+    ``GoogleInteractionsAPIError`` from an interaction, and both are ``OTHER``.
+
     **The timeout names were measured on 2026-12-22**, Python 3.13.15, in two
     ways. The classes were listed from the installed packages: httpx 0.29.0,
-    httpx2 2.18.1, openai 3.66.0, anthropic 2.19.0, groq 1.7.0, langchain-core
-    1.9.3 and the integrations below. Then every client ``ai_common.get_llm``
+    httpx2 2.18.1, openai 3.66.0, anthropic 2.19.0, groq 1.7.0, openrouter
+    1.3.270, ollama 0.6.5, google-genai 3.9.0, langchain-core 1.9.3 and the
+    integrations below. Then every client ``ai_common.get_llm``
     can build was pointed at a local socket that accepts and never answers, sync
     and async, and what the runnable raised was read off::
 
@@ -116,12 +135,13 @@ def failure_kind(error_type: str | None) -> FailureKind | None:
 
     So a set of SDK names alone would have read three integrations' timeouts as
     ``OTHER``. The rest of the set is listed and was not seen raised: the other
-    httpx phases, the base classes, and the two ``StreamChunkTimeoutError``,
-    which only a streamed call raises and no caller streams.
-    ``GoogleTimeoutError`` is also what that integration raises for an HTTP 408,
-    which the name cannot tell apart. ``tests/test_db_error_types.py`` holds the
-    set to the installed packages in both directions, and says what it cannot
-    find.
+    httpx phases, the base classes, the two ``StreamChunkTimeoutError``, which
+    only a streamed call raises and no caller streams, and ``google.genai``'s
+    two. Those two were raised inside the integration's retry wrapper, sync and
+    async, and came out as ``GoogleTimeoutError``; they are listed so that an
+    integration that stopped wrapping them would still be read correctly.
+    ``tests/test_db_error_types.py`` holds the set to the installed packages in
+    both directions, and says what it cannot find.
     """
     if error_type is None:
         return None

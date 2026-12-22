@@ -913,9 +913,10 @@ deadline in force goes on the call.
    [#383](https://github.com/bgunyel/clause-and-effect/issues/383) showed how a
    write-time classification fails silently: until 2026-12-22 the wrapper wrote
    `llm_call.status` as `TIMEOUT` when the exception was a `TimeoutError`, and
-   no timeout a provider client raises on a call that does not stream is one, so
-   every real timeout was written as `TRANSPORT_PROBLEM`. The status was retired, `llm_call.error_type` now
-   follows this same rule through the same function
+   no client timeout that reaches the wrapper from a call that does not stream
+   is one, so every real timeout was written as `TRANSPORT_PROBLEM`. The status
+   was retired, `llm_call.error_type` now follows this same rule through the
+   same function
    (`src/db/error_types.py`, `qualified_name`), and `failure_kind` beside it
    draws the distinction in a read. It keeps a library's timeout, a cancellation
    and anything else apart, and does not say whether a cancellation counts as a
@@ -1355,8 +1356,12 @@ plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 src/db/
   engine.py          # async engine, session factory, the DB_URL gate
   counting.py        # the guard around counting a loss (#526); stdlib only
+  error_types.py     # the name an exception is stored under, and what a stored
+                     # name says about the failure (#383); stdlib only
   models/            # SQLAlchemy declarative models
   repos/             # the repository layer the rest of the code talks to
+  capture/           # the write side: contexts, recorder, response readers, socket patch
+  sweep.py           # the enrichment sweep (#436)
 ```
 
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
@@ -1367,9 +1372,10 @@ of them.
 
 ### The repository layer — `src/db/repos/`
 
-**Built 2026-08-26.** Three modules, and the split between the first two is what
-makes the layer checkable: `statements.py` builds SQLAlchemy Core constructs and
-never executes them, `call_log.py` executes them and carries the failure policy,
+**Built 2026-08-26**, as three modules; `reads.py` (#429) and `pin_read.py`
+(#430) came later and have sections of their own. One split is what makes the
+layer checkable: `statements.py` builds SQLAlchemy Core constructs and never
+executes them, `call_log.py` executes them and carries the failure policy,
 `ledger.py` counts the writes that landed and did not, and the reads that ran
 and did not. A repository that built and executed in one method could only be
 checked against a database; this way the SQL the log is
