@@ -1043,8 +1043,9 @@ def _redactor_raises(monkeypatch):
 def _raises_attribute_error_naming(module, name: str):
     """
     A fault that carries ``.name`` and is not an ``ImportError``: since Python
-    3.10 an ``AttributeError`` does. Both guards name ``exc.name`` only for an
-    import, so this one is withheld plain (#492's review round 1, M5; #493).
+    3.10 an ``AttributeError`` does. ``_failed`` and the seam check name
+    ``exc.name`` only for an import, so this one is withheld plain (#492's
+    review round 1, M5; #493).
     """
     def fault(monkeypatch):
         def broken(*args, **kwargs):
@@ -1486,9 +1487,9 @@ def _raises_unprintable(monkeypatch):
 
 
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log, then the handler's own guards: a message
-# `redact` cannot render, the redactor's call failing, and a `.name` on an
-# exception that is not an import. The URL rows are redacted. The settings and
+# with the one warning two builds log, then three rows for the handler's edges: a
+# message `redact` cannot render, a redactor whose call raises, and a `.name` on
+# an exception that is not an import. The URL rows are redacted. The settings and
 # unprintable rows are withheld in `redact`'s own words, and the four rows whose
 # redactor cannot load or raises are withheld in `_failed`'s (#451, #493). The
 # `_entry_point` row fails after the main path has lowered the flag, so it does
