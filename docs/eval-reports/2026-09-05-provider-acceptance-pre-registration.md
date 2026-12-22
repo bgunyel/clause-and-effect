@@ -4849,3 +4849,30 @@ timeout here either.
 **Verified against.** The code on the branch that fixes #383. The call log's
 tables were not queried for this correction, and no claim is made about what
 they hold.
+
+**What kind of append this is, 2026-12-22**, added in review of the branch that
+carries the correction, before it was merged. The text above does not classify
+itself, and [§The two kinds of append](#the-two-kinds-of-append) allows no third
+kind.
+
+| | |
+|---|---|
+| amended | 2026-12-22 |
+| branch | `worktree-issue-383`, into `dev-09` |
+| decided in | [#383](https://github.com/bgunyel/clause-and-effect/issues/383) |
+| written by | [#383](https://github.com/bgunyel/clause-and-effect/issues/383) |
+| amends | the first sentence of *Why the gate reads `http_status` and not `llm_call.status`*, under R-g |
+| status of the data | no acquisition is on record. What was checked is below |
+
+**It is an amendment**, the less friendly of the two labels: a sentence already
+written means something different after it, and it owes an old value. *The old
+text* above is the old value, *What holds now* is the new one, and *Why the gate
+is unaffected* and the fix itself are the reason. It is a small amendment,
+because the sentence was a reason and not a rule. No number is read differently
+for it.
+
+**On the timing rule.** At `639ec81`, nothing in `src/` or `scripts/` calls
+either repository's `positive_control` or builds a pin declaration, and
+`docs/eval-reports/` and `docs/dev-log/` have gained no report or entry since
+the amendment of 2026-12-18, which found no acquisition on record. A read made
+by hand, outside the repository, would not show in either.

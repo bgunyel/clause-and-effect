@@ -47,29 +47,7 @@ class FailureKind(Enum):
     OTHER = "other"
 
 
-# The names a timeout is stored under, each a literal and none matched by
-# pattern. Measured 2026-12-22 on Python 3.13.15, in two ways.
-#
-# The classes were listed from the installed packages: httpx 0.29.0, httpx2
-# 2.18.1, openai 3.66.0, anthropic 2.19.0, groq 1.7.0. Of all of these only
-# `builtins.TimeoutError` is a `TimeoutError`, which is why asking
-# `isinstance(exc, TimeoutError)` found none of them (#383).
-#
-# Then every client `ai_common.get_llm` can build was pointed at a local socket
-# that accepts and never answers, sync and async, and what the runnable raised
-# was read off:
-#
-#     ChatOpenRouter 0.3.0, ChatOllama 1.2.0  httpx.ReadTimeout
-#     ChatGoogleGenerativeAI 4.6.0            httpx2.ReadTimeout
-#     ChatGroq 1.2.1                          groq.APITimeoutError
-#     ChatOpenAI 1.8.8                        langchain_openai...OpenAITimeoutError
-#     ChatAnthropic 1.9.0                     langchain_anthropic...AnthropicTimeoutError
-#
-# So for the last two the SDK's own class is not the name a row holds, and a
-# set of SDK names alone would have read them as OTHER. The two integrations'
-# `StreamChunkTimeoutError` is left out: only a streamed call raises it, and no
-# caller streams. `tests/test_db_error_types.py` holds the set to the installed
-# packages in both directions.
+# Literals, none matched by pattern. `failure_kind` says how each was measured.
 _TIMEOUTS = frozenset({
     "builtins.TimeoutError",
     "httpx.TimeoutException",
@@ -87,6 +65,10 @@ _TIMEOUTS = frozenset({
     "groq.APITimeoutError",
     "langchain_openai.chat_models.base.OpenAITimeoutError",
     "langchain_anthropic.chat_models.AnthropicTimeoutError",
+    "langchain_google_genai.chat_models.GoogleTimeoutError",
+    "langchain_core.exceptions.ModelTimeoutError",
+    "langchain_openai.chat_models._client_utils.StreamChunkTimeoutError",
+    "langchain_anthropic._stream_timeout.StreamChunkTimeoutError",
 })
 _CANCELLATIONS = frozenset({"asyncio.exceptions.CancelledError"})
 
@@ -115,6 +97,31 @@ def failure_kind(error_type: str | None) -> FailureKind | None:
 
     A read and not a column on purpose: a name missing from the set today is
     corrected by adding it, over every row already written.
+
+    **The timeout names were measured on 2026-12-22**, Python 3.13.15, in two
+    ways. The classes were listed from the installed packages: httpx 0.29.0,
+    httpx2 2.18.1, openai 3.66.0, anthropic 2.19.0, groq 1.7.0, langchain-core
+    1.9.3 and the integrations below. Then every client ``ai_common.get_llm``
+    can build was pointed at a local socket that accepts and never answers, sync
+    and async, and what the runnable raised was read off::
+
+        langchain-openrouter 0.3.0     httpx.ReadTimeout
+        langchain-ollama 1.2.0         httpx.ReadTimeout
+        langchain-groq 1.2.1           groq.APITimeoutError
+        langchain-openai 1.8.8         ....chat_models.base.OpenAITimeoutError
+        langchain-anthropic 1.9.0      ....chat_models.AnthropicTimeoutError
+        langchain-google-genai 4.6.0   httpx2.ReadTimeout, or with
+                                       use_interactions_api=True
+                                       ....chat_models.GoogleTimeoutError
+
+    So a set of SDK names alone would have read three integrations' timeouts as
+    ``OTHER``. The rest of the set is listed and was not seen raised: the other
+    httpx phases, the base classes, and the two ``StreamChunkTimeoutError``,
+    which only a streamed call raises and no caller streams.
+    ``GoogleTimeoutError`` is also what that integration raises for an HTTP 408,
+    which the name cannot tell apart. ``tests/test_db_error_types.py`` holds the
+    set to the installed packages in both directions, and says what it cannot
+    find.
     """
     if error_type is None:
         return None

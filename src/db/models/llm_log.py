@@ -128,9 +128,10 @@ class CallStatus(Enum):
 
     **There is no** ``TIMEOUT``, **and there was one until 2026-12-22** (#383).
     The four-value vocabulary was Bertan's, 2026-08-26. The wrapper chose the
-    member by ``isinstance(exc, TimeoutError)``, and no timeout a provider
-    client raises is one, so every real timeout was written as
-    ``TRANSPORT_PROBLEM`` and nothing failed. The alternative was to keep the
+    member by ``isinstance(exc, TimeoutError)``. No timeout a provider client
+    raises on a call that does not stream is one, and none here streams; nor is
+    the ``CancelledError`` an outer deadline arrives as. So every real timeout
+    was written as ``TRANSPORT_PROBLEM`` and nothing failed. The alternative was to keep the
     member and stop writing it. That was rejected because a reader's
     ``status == CallStatus.TIMEOUT.value`` would go on returning no rows, which
     reads as *nothing timed out*: the same silent failure, moved into the read.

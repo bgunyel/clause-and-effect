@@ -913,8 +913,8 @@ deadline in force goes on the call.
    [#383](https://github.com/bgunyel/clause-and-effect/issues/383) showed how a
    write-time classification fails silently: until 2026-12-22 the wrapper wrote
    `llm_call.status` as `TIMEOUT` when the exception was a `TimeoutError`, and
-   no timeout a provider client raises is one, so every real timeout was written
-   as `TRANSPORT_PROBLEM`. The status was retired, `llm_call.error_type` now
+   no timeout a provider client raises on a call that does not stream is one, so
+   every real timeout was written as `TRANSPORT_PROBLEM`. The status was retired, `llm_call.error_type` now
    follows this same rule through the same function
    (`src/db/error_types.py`, `qualified_name`), and `failure_kind` beside it
    draws the distinction in a read. It keeps a library's timeout, a cancellation

@@ -436,13 +436,11 @@ async def llm_call(
     channel problem. ``TRANSPORT_PROBLEM`` is every invocation that raised, and
     a run full of them says nothing about any model's output.
 
-    **Whether a raise was a timeout is not decided here** (#383). This wrapper
-    did decide it, by ``isinstance(exc, TimeoutError)``, and no timeout a
-    provider client raises passes that test, nor does the ``CancelledError`` an
-    outer deadline arrives as. So every real timeout was labelled transport and
-    nothing said so. The row's ``error_type`` holds the class's full name, and
+    **Whether a raise was a timeout is not decided here** (#383). The row's
+    ``error_type`` holds the class's full name, and
     :func:`src.db.error_types.failure_kind` reads it: a rule applied in a read
     can be corrected over rows already written, and one applied here cannot.
+    :class:`~src.db.models.CallStatus` tells what happened when it was.
 
     **What the row's ``error_message`` holds is this tier's wording**, not a
     caller's. A judge stage re-raises as ``JudgeResponseError`` with the stage

@@ -8,8 +8,8 @@ would agree with the reader whatever both of them said.
 The last two tests are about the installed packages and not about the function.
 The reader compares strings, so a client that renames a timeout class, or an
 integration that starts wrapping one, would turn every such row into *anything
-else* with nothing raised (#383 is that failure, one layer up). No workflow runs
-pytest today, so they are as early as the first ``make test`` on a moved lock.
+else* with nothing raised (#383 is that failure, one layer up). CI runs this
+suite on every pull request (#530), so a lock that does either is red there.
 """
 import importlib
 
@@ -34,6 +34,10 @@ TIMEOUTS = [
     "groq.APITimeoutError",
     "langchain_openai.chat_models.base.OpenAITimeoutError",
     "langchain_anthropic.chat_models.AnthropicTimeoutError",
+    "langchain_google_genai.chat_models.GoogleTimeoutError",
+    "langchain_core.exceptions.ModelTimeoutError",
+    "langchain_openai.chat_models._client_utils.StreamChunkTimeoutError",
+    "langchain_anthropic._stream_timeout.StreamChunkTimeoutError",
 ]
 
 
@@ -109,12 +113,17 @@ def test_each_name_is_the_name_of_an_installed_class(error_type):
     assert (cls.__module__, cls.__qualname__) == (module, name)
 
 
-def test_every_timeout_the_installed_clients_define_is_in_the_set():
+def test_every_class_under_a_timeout_root_is_in_the_set():
     """
     The other direction, and the one that has already happened: langchain-openai
     re-raises ``openai.APITimeoutError`` as a subclass of its own, so the SDK's
-    name is not the one a ``ChatOpenAI`` call stores. Walking the subclasses,
-    with every integration ``ai_common`` can build imported, finds the next one.
+    name is not the one a ``ChatOpenAI`` call stores.
+
+    **What it can find is a class under one of these roots**, in a client or an
+    integration ``ai_common`` can build. ``ModelTimeoutError`` is among them
+    because Google's wrapper descends from no SDK's timeout, and the first
+    version of this test, which walked the SDKs alone, passed without it. An
+    integration that raised a timeout under none of the roots would pass still.
     """
     for package in (
         "langchain_openai", "langchain_anthropic", "langchain_groq",
@@ -127,18 +136,24 @@ def test_every_timeout_the_installed_clients_define_is_in_the_set():
         for subclass in cls.__subclasses__():
             yield from with_subclasses(subclass)
 
+    roots = (
+        ("builtins", "TimeoutError"),
+        ("httpx", "TimeoutException"),
+        ("httpx2", "TimeoutException"),
+        ("openai", "APITimeoutError"),
+        ("anthropic", "APITimeoutError"),
+        ("groq", "APITimeoutError"),
+        ("langchain_core.exceptions", "ModelTimeoutError"),
+    )
+    # Clients and integrations only, so that neither a fake in another test
+    # module nor an unrelated library another test imported can change the
+    # answer with the order the suite runs in.
+    clients = ("builtins", "httpx", "httpx2", "openai", "anthropic", "groq", "langchain_")
     installed = {
         f"{cls.__module__}.{cls.__qualname__}"
-        for package, name in (
-            ("httpx", "TimeoutException"),
-            ("httpx2", "TimeoutException"),
-            ("openai", "APITimeoutError"),
-            ("anthropic", "APITimeoutError"),
-            ("groq", "APITimeoutError"),
-        )
-        for cls in with_subclasses(getattr(importlib.import_module(package), name))
-        # A fake another test module defined is not a client's.
-        if not cls.__module__.startswith(("test_", "tests."))
+        for module, name in roots
+        for cls in with_subclasses(getattr(importlib.import_module(module), name))
+        if cls.__module__.partition(".")[0].startswith(clients)
     }
 
-    assert installed == set(TIMEOUTS) - {"builtins.TimeoutError"}
+    assert installed == set(TIMEOUTS)
