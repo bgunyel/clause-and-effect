@@ -2207,7 +2207,7 @@ def test_an_openrouter_attempt_at_the_smallint_bounds_is_kept(rows, attempt):
 
 def test_an_install_under_a_wrapper_that_hides_ours_wraps_again(rows):
     """
-    The residual ``_carries_mark`` states, pinned so that it is a decision and
+    One residual ``_carries_mark`` states, pinned so that it is a decision and
     not a gap: a wrapper with neither our mark nor ``__wrapped__`` hides the
     patch, a second install wraps again, and a request writes two rows. If
     this goes green-to-red, the install learned to see through such a wrapper,
@@ -2254,8 +2254,9 @@ def test_a_replacement_that_names_ours_and_never_calls_it_reads_as_installed(row
     socket_patch.install()
     assert httpx.Client.send is replacement
 
-    assert post_sync(Transport(ok)).status_code == 202
+    response = post_sync(Transport(ok))
     assert rows == []
+    assert response.status_code == 202  # the replacement's own answer
     assert RUN.seam_matched == 1  # the control's; the lost request is not counted
     assert LEDGER.failed == 0
 
@@ -2287,7 +2288,10 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
     not hoped for: the first thread is held inside its read of the flag until
     the second has *arrived*, which means one of two things. Either the second
     found the lock held, or, where no lock excludes it, it has read the flag
-    unset too. No sleep decides which; the timeouts only end a hung run.
+    unset too. On its way out of the lock the first then waits for the second
+    to finish, so a lock that covered the read and not the set would leave the
+    second an unset flag every time, and not only when the scheduler allowed
+    it. No sleep decides anything; the timeouts only end a hung run.
     """
     import threading
 
@@ -2307,7 +2311,8 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
             return False
 
     class ReportsContention:
-        """The module's own lock, saying when a thread finds it held."""
+        """The module's own lock, saying when a thread finds it held, and
+        letting the second thread finish before the first goes on."""
 
         def __enter__(self):
             if not real_lock.acquire(blocking=False):
@@ -2316,6 +2321,8 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
 
         def __exit__(self, *exc_info):
             real_lock.release()
+            if threading.current_thread() is first:
+                second.join(10)
 
     monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", HeldUnset())
     monkeypatch.setattr(socket_patch, "_unmatched_gate_lock", ReportsContention())
@@ -2341,6 +2348,33 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
     ]
     assert len(transport.seen) == 2
     assert LEDGER.failed == 0
+
+
+def test_neither_gate_failure_line_is_logged_under_the_lock(rows, monkeypatch, caplog):
+    """
+    #489: the lock is not reentrant, so a logging handler that itself sent
+    through ``httpx`` while it was held would wait on its own thread for good.
+    """
+    import logging
+
+    under_lock = []
+
+    class AsksTheLock(logging.Handler):
+        def emit(self, record):
+            under_lock.append((record.levelname, socket_patch._unmatched_gate_lock.locked()))
+
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
+    monkeypatch.setattr(
+        logging.getLogger("src.db.capture.socket_patch"), "handlers", [AsksTheLock()],
+    )
+    _raise_from_the_settings(monkeypatch)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+        post_sync(transport, url=GROQ)
+        post_sync(transport, url=GROQ)
+
+    assert under_lock == [("WARNING", False), ("DEBUG", False)]
 
 
 # A value a settings error quotes back. Never a real secret: the point is that
