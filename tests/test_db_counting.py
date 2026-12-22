@@ -3,8 +3,8 @@ The guard around counting a loss (``src/db/counting.py``, #526).
 
 What its four callers do with it is tested where they are: the socket's nets
 in ``test_db_socket``, the recorder's in ``test_db_capture``, the repository's in
-``test_db_repos``, the seam's in ``test_call_log_run``. Here is what none of them can show: which exceptions the
-guard takes, and what is inside it.
+``test_db_repos``, the seam's in ``test_call_log_run``. Here is what none of them
+can show: which exceptions the guard takes, and what is inside it.
 """
 from __future__ import annotations
 

@@ -51,7 +51,8 @@ def count_failed_write(exc: BaseException, *, what: str, lost: str) -> None:
     """
     Count one write lost to ``exc`` in ``LEDGER`` under ``what``, guarded. For
     the three callers outside the repository that count a write: the socket,
-    the recorder (#393) and the seam. The storage imports are deferred, and inside the guard.
+    the recorder (#393) and the seam. The storage imports are deferred, and
+    inside the guard.
     """
     def count() -> None:
         from src.db import engine as engine_module

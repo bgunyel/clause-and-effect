@@ -3,8 +3,9 @@ Unit tests for the capture half: the response readers, the contexts, the row.
 
 **Nothing here calls a model and nothing writes to a database.** The gate that
 makes the second true is the same structural one `test_db_engine` covers, and
-every test that needs the log *on* replaces the recorder as it forces the gate,
-so the only thing a forced gate can reach is a list in this file.
+every test that needs the log *on* also replaces what the forced gate would
+reach: the recorder, or, where the recorder is what is tested (#393), the
+repository or the engine beneath it. So a forced gate reaches a fake in this file.
 
 Three properties get most of the attention, because all three fail silently:
 
@@ -995,7 +996,7 @@ def test_an_interrupted_call_write_is_counted_and_the_interrupt_propagates(
 ):
     """
     The repository absorbs an ``Exception`` and nothing wider, so this passed
-    it uncounted and the report said no write had been attempted.
+    it uncounted, and with no other write the report said none was attempted.
     """
     raised = interrupt()
     asked = _fake_repository(monkeypatch, flavour, call=raised)
@@ -1051,7 +1052,8 @@ def test_a_deadline_that_fires_during_the_write_is_still_a_timeout(
 ):
     """
     ``asyncio.timeout`` turns its own cancellation back into ``TimeoutError``
-    only if the cancellation arrives as it left: not wrapped, not uncancelled.
+    only if what arrives is a cancellation, and nobody uncancelled the task.
+    That it is the same object is the identity tests' to pin.
     """
     class SlowLog:
         async def record_run(self, row):

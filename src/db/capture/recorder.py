@@ -199,10 +199,15 @@ async def record_call(row: LlmCall) -> bool:
     (#393). The case it was filed on is a second cancellation, or a Ctrl-C,
     while :func:`~src.llm.call.llm_call` is logging a call the first one
     ended. The repository's ``_write`` catches ``Exception`` only and leaves
-    the count to its caller (#526), so until then the report said no write had
-    been attempted. It is one failed write, whether it cut short the call row
-    or the run row opened before it, and it goes on by a bare ``raise``:
-    swallowing a cancellation is worse than losing the row.
+    the count to its caller (#526); without one here the report left the write
+    out, and said none had been attempted when it was the only one. It is one
+    failed write, whether it cut short the call row or the run row opened
+    before it, and it goes on by a bare ``raise``: swallowing a cancellation is
+    worse than losing the row.
+
+    **Counted twice in one case** (#550): a Ctrl-C that lands while the
+    repository is counting either row's own outcome is counted here on top of
+    it. Accepted for the reason the seam gives for the run's finish.
     """
     try:
         log = AsyncCallLog()

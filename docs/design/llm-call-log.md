@@ -1581,7 +1581,7 @@ recorder:
 |---|---|
 | after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
 | after a model call has ended, and before the recorder has its row | nothing of the call, which was made and has no row |
-| while the ledger is counting the outcome of the run's finish, of an attempt row or of a call row | two writes for the one made |
+| while the ledger is counting the outcome of the run's finish, of an attempt row or a call row, or of the run row opened before either | two writes for the one made |
 | between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
 
 The first window is a few lines wide. The log writes that stood in it, before

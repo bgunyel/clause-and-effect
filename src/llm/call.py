@@ -16,9 +16,10 @@ own vocabulary — ``stage``-worded messages, ``JudgeResponseError``,
 ``StageResponse`` — is a thin adapter in :mod:`src.eval.sufficiency.llm`.
 
 **The wrapper is behaviour-identical when the log is off.** Nothing above it can
-tell it is here: a failed call is written and then re-raised unchanged, and with
-no ``DB_URL`` nothing is built and nothing is written — no run row, so no git,
-and no engine, connection or row.
+tell it is here: with no ``DB_URL`` nothing is built and nothing is written — no
+run row, so no git, and no engine, connection or row. With the log on, a failed
+call is written and then re-raised unchanged, unless an interrupt lands while it
+is being logged (:func:`llm_call`).
 
 **What the log being off does not avoid is the storage layer's import.** The
 gate the wrappers ask, :func:`src.db.engine.is_enabled`, lives in a module that
@@ -429,9 +430,10 @@ async def llm_call(
     still exists at the provider under an id that, per OpenRouter's
     documentation, no query can recover after the fact. The row is written
     first and the exception propagates unchanged, so nothing above this can tell
-    the log is here. The one exception is a second interrupt, during that write:
-    the caller gets the second, with the first as its ``__context__``, and the
-    recorder counts the write as failed (#393).
+    the log is here. The one exception is an interrupt while the failure is being
+    logged: the caller gets the interrupt, with the failure as its
+    ``__context__``. During the write the recorder counts it as a failed write
+    (#393); a Ctrl-C before that, while the row is built, is counted nowhere.
 
     The three statuses are told apart because they call for different reactions.
     ``STRUCTURE_PROBLEM`` is a model that answered unusably — a prompt or a
@@ -554,10 +556,10 @@ def llm_call_sync(
     claim of the form "everything that docstring says holds here" inherits
     whatever is wrong with the source, and one such sentence did (#454 review
     round 3). The timer stops before the write. A failed call is written and
-    then re-raised unchanged, unless a Ctrl-C lands during that write, which is
-    counted and propagates instead (#393). Every raise is written as ``TRANSPORT_PROBLEM``
-    with its class's full name, and neither body asks whether it was a timeout
-    (#383). With the log off nothing is built or written, though the storage
+    then re-raised unchanged, unless a Ctrl-C lands while it is being logged,
+    which propagates instead and is counted if the write had begun (#393). Every
+    raise is written as ``TRANSPORT_PROBLEM`` with its class's full name, and
+    neither body asks whether it was a timeout (#383). With the log off nothing is built or written, though the storage
     layer is still imported (module docstring). So does the row: it is
     built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
     fresh tally is a real ``seam_matched = 0`` before the socket counts into

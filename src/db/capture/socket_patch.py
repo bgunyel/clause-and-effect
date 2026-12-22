@@ -659,9 +659,9 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     **Guarded itself**, because every safety net in this module calls it, and
     an exception here would escape the net it sits in, into a judged call. If
     counting fails, the loss is still logged — never silent, and never raised —
-    by :func:`~src.db.counting.count_guarded`, which the repository and the
-    seam share (#526) and which says why it logs types and frames and never a
-    message. The target and the redaction read settings, which is what a
+    by :func:`~src.db.counting.count_guarded`, which the recorder, the
+    repository and the seam share (#393, #526) and which says why it logs types
+    and frames and never a message. The target and the redaction read settings, which is what a
     raising gate could not read; both return a placeholder rather than raise
     (#449), so a ``gate`` failure is counted and not only logged.
     """
