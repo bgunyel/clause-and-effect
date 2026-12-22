@@ -726,7 +726,10 @@ standard library.
   went on, because nobody counted and a 0 would say somebody had (#450 review
   round 2). Then one pass of the enrichment sweep (§*The enrichment sweep*,
   #436), after `finish_run` so that a Ctrl-C during it still leaves a
-  finished run. Just before the pass, `_mark_sweep()` snapshots the ledger
+  finished run. An interrupt that lands in the finishing write, or in a read or
+  a write pass of the sweep, propagates and is in the exit report, counted once
+  (#526, §*Failure policy*, which says where that stops holding). Just before
+  the pass, `_mark_sweep()` snapshots the ledger
   (`WriteLedger.snapshot()`) and the socket's passed-through count, so that
   the exit report can state the sweep's work apart from the run's. The
   sweep's fetches pass through the socket, but neither the stamped
@@ -861,15 +864,16 @@ deadline in force goes on the call.
    it left. Nothing above the socket can tell that the row was written.
 3. **A write failure never raises** (*Failure policy*). The repository catches,
    returns a bool, and counts itself in `LEDGER`. **Found while specifying:**
-   `WriteLedger` counts a write only as written or failed, and the repositories
-   catch `Exception`. So if a *second* `BaseException` arrives during the
-   roughly 47 ms insert, the write is counted nowhere. That second exception
-   could be a further cancellation or a Ctrl-C. The socket counts that case as a
+   `WriteLedger` counts a write only as written or failed, and the repositories'
+   `_write` catches `Exception`. So if a *second* `BaseException` arrives during
+   the roughly 47 ms insert, the repository does not count the write. That second
+   exception could be a further cancellation or a Ctrl-C. The socket counts that case as a
    failed write and lets the interrupting exception propagate, because
    swallowing a cancellation is worse than losing the row. The original
    exception rides as its `__context__`. `llm_call()`'s own failure path has the
-   same gap:
-   [#393](https://github.com/bgunyel/clause-and-effect/issues/393).
+   same gap, still open:
+   [#393](https://github.com/bgunyel/clause-and-effect/issues/393). §*Failure
+   policy* says where each kind of statement is counted.
 4. **What the row carries is every phase-1 column the request alone determines.**
    - `call_id` comes from the contextvar, null outside a wrapper as for any
      attempt.
@@ -1344,6 +1348,7 @@ plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 ```
 src/db/
   engine.py          # async engine, session factory, the DB_URL gate
+  counting.py        # the guard around counting a loss (#526); stdlib only
   models/            # SQLAlchemy declarative models
   repos/             # the repository layer the rest of the code talks to
 ```
@@ -1524,6 +1529,54 @@ placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
+
+**An interrupt that lands in a statement is counted once, and propagates**
+([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
+cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the
+nets of rule 1 do not take it, and must not: swallowing a cancellation is worse
+than losing the row. It is re-raised as it arrived, with a bare `raise`. Rule 2
+still holds of what it interrupted, and until #526 it did not for reads, the
+sweep's passes and the run's finish: the report said that no read or write had
+been attempted. Where the count is made depends on the statement, so that no
+two layers both count an interrupted one:
+
+| interrupted | counted | where |
+|---|---|---|
+| a read, its shaping included | one failed read | the repository |
+| an enrichment pass, before its commit or in its retry | one failed write, never retried | the repository |
+| an enrichment pass, at its first commit | the same, after the line saying it *may have landed* (#465) | the repository |
+| the attempt row, or the run row opened before it | one failed write | the socket |
+| the run's finish | one failed write | the entry-point seam |
+| the call row, or the run row opened before it | **not counted yet** | the recorder, [#393](https://github.com/bgunyel/clause-and-effect/issues/393) |
+
+**Decision — Bertan, 2026-12-15.** Counting every write in the repository's
+`_write` was rejected: every interrupted attempt would be counted twice unless
+the socket's handlers were removed, and every test that fakes at the repository
+boundary would bypass it. The price is that a new caller of a single-row write
+has to bring its own count. An interrupted write is counted as failed whether or
+not the server applied it, since nobody can confirm it. And the counting is
+guarded (`src/db/counting.py`): if it raises, the loss is logged by exception
+type and frames, and the interrupt still propagates.
+
+**A Ctrl-C can still be miscounted, because the nets cover the statements and
+not the bookkeeping around them**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Measured on
+2026-12-21, by raising one at every line of the sync repository, the ledger, and
+the seam and the socket where they count a write (the last row is #550's own
+measurement):
+
+| where it lands | what the report says |
+|---|---|
+| after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
+| while the ledger is counting the outcome of the run's finish, or of an attempt row | two writes for the one made |
+| between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
+
+The first window is a few lines wide. The log writes that stood in it, before
+the retry and before a failed commit's count, are now inside a net or a
+`finally`, and a pass's landed writes are counted before its refused rows, whose
+count logs. A cancellation reaches neither of the first two, since there is no
+`await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
+only a second one is raised where it lands.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is
@@ -2069,8 +2122,10 @@ normal exit (§*The entry-point seam*), and `python -m src.scripts.enrichment_sw
 [--passes N]`, which enters the seam itself, mops up rows still inside the lag
 and any backlog one pass did not reach. The working set is **global**, not per
 run, so any exit sweeps any process's pending rows. The sweep is idempotent
-and interruptible: an interrupted pass never commits, so it degrades to *run it
-again*, and a row that is never enriched is still a true record of what was
+and interruptible: a pass interrupted before its commit never commits, so it
+degrades to *run it again*; one interrupted at its commit may have landed, and
+is counted as failed (#526, as #465 counts a commit that failed). And a row that
+is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
 
 **The exit pass runs under a wall-clock budget, the command under none**
@@ -2601,7 +2656,9 @@ pre-registration **as amended through its latest dated append, 2026-12-18**
   A raise from git ends the shaping, and the cache ends with it, so a pair git
   cannot place is never answered. The async repository shapes this read, and
   no other, in a worker thread, so git's subprocesses do not block the event
-  loop (#443). A row whose run names no full hash has nothing to ask git
+  loop (#443). A cancel while it shapes there ends the await and not the
+  thread, and the read is counted as failed (#526). A row whose run names no
+  full hash has nothing to ask git
   of. That is a null `commit_sha`, which a failed `llm_run` write leaves, or
   the `"unknown"` that `git_state` writes into the `NOT NULL` column when git
   is unavailable. Such a row is counted in `n_no_commit` and, where a cause

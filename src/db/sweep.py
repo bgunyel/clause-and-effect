@@ -157,10 +157,13 @@ write set aside, what is left is the database itself, and the next pass would
 fail alike. And one whose commit was not confirmed (#465): its acknowledgement
 was lost, which need not recur, so the next pass may well land; it stops the
 sweep all the same, because both report ``written`` 0 and the sweep cannot
-tell them apart (#511). Interrupted — a Ctrl-C at exit — the open transaction
-is never committed, and the sweep degrades to *run it again*, never to a
-biased sample: the sweep is exhaustive, and a row it did not finish is one it
-did not touch. The report's counts are of what was committed, so a pass that
+tell them apart (#511). Interrupted before its commit — a Ctrl-C at exit — the
+open transaction is never committed, and the sweep degrades to *run it again*,
+never to a biased sample: the sweep is exhaustive, and a row it did not finish
+is one it did not touch. Interrupted at the commit, it is the unconfirmed case
+above, except that the interrupt goes on. Either is counted once, in the
+repository (#526), whose docstring says which interrupts around a pass are
+not (#550). The report's counts are of what was committed, so a pass that
 rolled back counts no outcome. Nor does one whose commit failed (#465), though
 a commit whose acknowledgement was lost may have landed: the repository does
 not retry it, counts it as a failure, and reports it lost, so for such a pass

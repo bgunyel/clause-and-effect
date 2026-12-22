@@ -187,7 +187,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -197,6 +196,7 @@ import httpx
 
 from src.db.capture import response as wire
 from src.db.capture.context import RUN, CallContext, current_call
+from src.db.counting import count_failed_write
 
 logger = logging.getLogger(__name__)
 
@@ -670,29 +670,14 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     shows no label at all.)
     **Guarded itself**, because every safety net in this module calls it, and
     an exception here would escape the net it sits in, into a judged call. If
-    counting fails, the loss is still logged — never silent, and never raised.
-    The target and the redaction read settings, which is what a raising gate
-    could not read; both return a placeholder rather than raise (#449), so
-    a ``gate`` failure is counted and not only logged. **The fallback logs
-    exception types and the failing frames, never a message**: it runs
-    inside the handler of ``exc``, whose text can quote a secret, and
-    ``logger.exception`` printed it as the chained context.
+    counting fails, the loss is still logged — never silent, and never raised —
+    by :func:`~src.db.counting.count_guarded`, which the repository and the
+    seam share (#526) and which says why it logs types and frames and never a
+    message. The target and the redaction read settings, which is what a
+    raising gate could not read; both return a placeholder rather than raise
+    (#449), so a ``gate`` failure is counted and not only logged.
     """
-    try:
-        from src.db import engine as engine_module
-        from src.db.repos.ledger import LEDGER
-
-        LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
-    except Exception as counting:  # noqa: BLE001
-        # Types and frames, never a message (#488's review round 2, C6). A
-        # `logger.exception` printed this exception's message, and the one it
-        # was raised while handling — measured: a settings fault's quoted
-        # `.env` value reached an ERROR through the chain.
-        logger.error(
-            "Call log: an attempt was lost (%s) and could not be counted (%s), at:\n%s",
-            type(exc).__name__, type(counting).__name__,
-            "".join(traceback.format_tb(counting.__traceback__)).rstrip(),
-        )
+    count_failed_write(exc, what=what, lost="an attempt")
 
 
 async def _write_async(row) -> None:
@@ -703,8 +688,10 @@ async def _write_async(row) -> None:
     does; a failed open leaves ``RUN.written`` down for the next writer to retry.
 
     A ``BaseException`` that arrives *during* the write is the one thing that
-    propagates: it is counted as a failed write first, because the repository
-    catches ``Exception`` only and would otherwise count it nowhere (#385, #393).
+    propagates: it is counted as a failed write first, because the repository's
+    ``_write`` catches ``Exception`` only and would otherwise count it nowhere
+    (#385, #393). That stays so: #526 counts interrupted reads and sweep passes
+    in the repository, and leaves the attempt row to this handler.
     """
     if row is None:
         return

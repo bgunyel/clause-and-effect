@@ -53,6 +53,8 @@ ORIGINAL_SYNC_SEND = httpx.Client.send
 REAL_SETUP_LOGGING = logging_setup.setup_logging
 REAL_SWEEP_ASYNC = seam._sweep_async
 REAL_SWEEP_SYNC = seam._sweep_sync
+REAL_FINISH_ASYNC = call_log.AsyncCallLog.finish_run
+REAL_FINISH_SYNC = call_log.SyncCallLog.finish_run
 
 
 @pytest.fixture(autouse=True)
@@ -1720,3 +1722,260 @@ def test_an_exit_sweep_that_raises_is_logged_as_before_and_httpx_comes_back(
     assert messages(swept_for_real)[0] == (
         "Call log: the enrichment sweep failed (RuntimeError: the sweep raised)."
     )
+
+
+# --------------------------------------------------------------------------
+# An interrupted exit (#526): counted once, reported, and still raised
+# --------------------------------------------------------------------------
+
+INTERRUPTS = {"async": asyncio.CancelledError, "sync": KeyboardInterrupt}
+INTERRUPTED_FINISH = {
+    "async": "Call log: 0 of 1 writes landed; 1 failed (1× CancelledError).",
+    "sync": "Call log: 0 of 1 writes landed; 1 failed (1× KeyboardInterrupt).",
+}
+
+
+def raised_by_seam(flavour: str, body=lambda: None):
+    """What the seam raises, or ``None``; caught inside the loop, so it is the same object."""
+    if flavour == "sync":
+        try:
+            run_seam("sync", body)
+        except BaseException as exc:  # noqa: BLE001 — the test's own question
+            return exc
+        return None
+
+    async def main():
+        try:
+            async with seam.call_log_run():
+                body()
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+        return None
+
+    return asyncio.run(main())
+
+
+class _Raising:
+    """An engine whose connection, or transaction, opens and raises at its first ``execute``."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def connect(self):
+        return self
+
+    begin = connect
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execution_options(self, **options):
+        return self
+
+    def execute(self, statement):
+        raise self.exc
+
+
+class _AsyncRaising(_Raising):
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def execution_options(self, **options):
+        return self
+
+    async def execute(self, statement):
+        raise self.exc
+
+
+def the_real_finish_raises(monkeypatch, exc) -> None:
+    """The repository's own ``finish_run`` back in place of ``enabled``'s recorder, over ``exc``."""
+    monkeypatch.setattr(call_log.AsyncCallLog, "finish_run", REAL_FINISH_ASYNC)
+    monkeypatch.setattr(call_log.SyncCallLog, "finish_run", REAL_FINISH_SYNC)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: _AsyncRaising(exc))
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: _Raising(exc))
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_interrupted_finish_is_one_failed_write_in_the_exit_report(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    A Ctrl-C during the finishing write printed a report that left out the
+    write it interrupted. Driven through the real repository, so a count added
+    there as well would show here as two. The interrupt ends the exit: no
+    sweep, and the ``finally`` still reports and disposes.
+    """
+    interrupt = INTERRUPTS[flavour]()
+    the_real_finish_raises(monkeypatch, interrupt)
+
+    with caplog.at_level(logging.INFO):
+        raised = raised_by_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert raised is interrupt
+    assert seam_records(caplog)[0].getMessage() == INTERRUPTED_FINISH[flavour]
+    said = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
+    assert [line.partition(" at ")[0] for line in said] == [
+        "Call log write failed (run.finished_at)"
+    ]
+    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_that_fails_without_an_interrupt_is_counted_once_and_not_raised(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """The repository's count alone: the seam's is for what the repository does not take."""
+    the_real_finish_raises(monkeypatch, OSError("connection reset"))
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        raised = raised_by_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert raised is None
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: 0 of 1 writes landed; 1 failed (1× OSError)."
+    )
+    assert "sweep" in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ctrl_c_while_a_failed_finish_is_being_counted_is_counted_on_top_of_it(
+    enabled, monkeypatch, caplog, flavour
+):
+    """
+    A known miscount, pinned as it is and not as it should be (#550): one
+    write, and two in the report. The repository has counted the failure when
+    the Ctrl-C lands in the warning that says so, and the seam cannot see that.
+    A fix changes this test's literal.
+    """
+    interrupt = KeyboardInterrupt()
+    the_real_finish_raises(monkeypatch, OSError("connection reset"))
+    real, said = ledger_module.logger.warning, []
+
+    def interrupted_once(message, *args, **kwargs):
+        said.append(message)
+        if len(said) == 1:
+            raise interrupt
+        real(message, *args, **kwargs)
+
+    monkeypatch.setattr(ledger_module.logger, "warning", interrupted_once)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is interrupt
+
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: 0 of 2 writes landed; 2 failed (1× KeyboardInterrupt, 1× OSError)."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_that_raises_past_the_repository_is_logged_and_not_counted(
+    enabled, monkeypatch, caplog, flavour
+):
+    """An ``Exception`` out of ``finish_run`` keeps its path: the seam's guard logs it."""
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("finish defect")
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "finish_run", broken)
+    monkeypatch.setattr(call_log.SyncCallLog, "finish_run", broken)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is None
+
+    assert [r.getMessage() for r in seam_records(caplog)][:2] == [
+        "Call log: finishing the run failed (RuntimeError: finish defect).",
+        "Call log: nothing was written (no writes were attempted).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_interrupt_before_the_finishing_write_is_not_counted_as_one(
+    enabled, monkeypatch, caplog, flavour
+):
+    """Computing the finish fields is not a write, so nothing was lost there."""
+    interrupt = INTERRUPTS[flavour]()
+
+    def interrupted():
+        raise interrupt
+
+    monkeypatch.setattr(seam, "_finish_fields", interrupted)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+        assert raised_by_seam(flavour) is interrupt
+
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: nothing was written (no writes were attempted)."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_count_that_fails_never_replaces_the_interrupt(
+    enabled, monkeypatch, caplog, flavour
+):
+    interrupt = INTERRUPTS[flavour]()
+    name = {"async": "CancelledError", "sync": "KeyboardInterrupt"}[flavour]
+    the_real_finish_raises(monkeypatch, interrupt)
+
+    def a_broken_count(self, exc, **kwargs):
+        raise OSError("the ledger is broken")
+
+    monkeypatch.setattr(ledger_module.WriteLedger, "record_failed", a_broken_count)
+
+    with caplog.at_level(logging.INFO):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is interrupt
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert [e.partition("\n")[0] for e in errors] == [
+        f"Call log: the run's finish was lost ({name}) and could not be counted (OSError), at:"
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exit_sweep_interrupted_at_its_write_is_counted_once_across_the_layers(
+    swept_for_real, monkeypatch, flavour
+):
+    """
+    The real sweep over the real ``enrich_attempts``, whose engine raises. The
+    repository counts the pass and the seam adds nothing, so the sweep's line
+    reads one, and the run's line none.
+    """
+    from src.db import repos
+
+    interrupt = INTERRUPTS[flavour]()
+    rows = [(uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001"), "gen-1", False)]
+
+    class SyncLog(call_log.SyncCallLog):
+        def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+    class AsyncLog(call_log.AsyncCallLog):
+        async def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+    monkeypatch.setattr(repos, "SyncCallLog", SyncLog)
+    monkeypatch.setattr(repos, "AsyncCallLog", AsyncLog)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: _AsyncRaising(interrupt))
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: _Raising(interrupt))
+
+    assert raised_by_seam(flavour) is interrupt
+
+    ledger_lines = [m for m in messages(swept_for_real) if " landed" in m or "nothing was" in m]
+    assert ledger_lines == [
+        "Call log: nothing was written (no writes were attempted).",
+        {
+            "async": "Call log, the exit sweep: 0 of 1 writes landed; 1 failed (1× CancelledError).",
+            "sync": "Call log, the exit sweep: 0 of 1 writes landed; 1 failed (1× KeyboardInterrupt).",
+        }[flavour],
+    ]
