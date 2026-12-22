@@ -700,9 +700,10 @@ standard library.
   *Call log: setting up the run failed (…)*, yields `False`, warms up and
   installs nothing and does nothing at exit — and the body runs, so an entry
   point that never calls a model does not depend on the storage layer
-  importing. One that does now fails at its first model call instead, after
-  whatever work came before it, because `llm_call` and `llm_call_sync` import
-  the same layer and ask the same gate unguarded (#491). Then the warm-up;
+  importing. One that does call a model runs too, unlogged: `llm_call` and
+  `llm_call_sync` import the same layer and ask the same gate behind the same
+  guard (#491), so each call logs one warning, *Call log: setting up a model
+  call's row failed (…)*, and is made as with the log off. Then the warm-up;
   then `socket_patch.install()` **if
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit

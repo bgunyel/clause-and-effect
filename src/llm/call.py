@@ -36,6 +36,26 @@ engine before any call is made. Measured 2026-12-01 with ``DB_URL`` empty, with
 ``llm_call_sync``: that call adds one module, ``src.db.capture.recorder``, and
 ``sqlalchemy`` was already loaded. It would buy something only for a process
 that calls a wrapper without entering the seam, which is a test or a bypass.
+
+**When that import fails, or the gate raises, the call runs unlogged** (#491).
+Each wrapper logs one warning naming the exception's class and then behaves as
+with the log off: no row, no call context, and the model's answer or exception
+goes to the caller unchanged. Until #491 the failure was raised in place of
+calling the model; since #451 the entry-point seam survives the same failure, so
+it landed at the first model call, after whatever ``main()`` had done.
+
+- **The warning is the seam's own**, :func:`src.call_log_run._failed`, which
+  redacts and cannot raise when the redactor is what failed to import. The seam
+  module imports only the standard library, so importing it here at module level
+  costs nothing and a broken storage layer cannot take it down.
+  :mod:`src.llm.structured` restates the wording instead, because there the
+  seam's own import is one of the steps being guarded.
+- **One warning per call, not per process.** The trade is a line per call on a
+  run whose storage layer is broken throughout. Nothing else counts these calls
+  — the ledger may be the module that did not import — so a warning that fell
+  silent after the first would leave the size of the loss unstated.
+- **Only the set-up is guarded.** Once the gate has answered ``True``, building
+  the context and writing the row belong to the recorder and the repositories.
 """
 from __future__ import annotations
 
@@ -49,12 +69,14 @@ from typing import (
     Dict,
     Generic,
     Iterable,
+    Literal,
     Tuple,
     TypeVar,
 )
 
 from pydantic import BaseModel
 
+from src.call_log_run import _failed as _log_step_failed
 from src.db.capture import response as response_reader
 from src.llm.structured import StructuredPayload
 
@@ -74,6 +96,16 @@ _ValueT = TypeVar("_ValueT")
 # recognise what came back — a refusal, a prose answer, a truncated object —
 # without pasting a full generation into a traceback.
 _EXCERPT_CHARS = 300
+
+# What the warning says could not be done when the storage layer cannot be
+# reached (#491).
+_SET_UP_STEP = "setting up a model call's row"
+
+# The members of `CallStatus`, by name. The wrappers' handlers say how a call
+# ended before anything has asked whether the log is on, and when the storage
+# layer did not import there is no `CallStatus` to say it with (#491). `record`
+# looks the member up once it knows the log is on.
+_Status = Literal["OK", "STRUCTURE_PROBLEM", "TRANSPORT_PROBLEM"]
 
 
 @dataclass(frozen=True)
@@ -435,6 +467,10 @@ async def llm_call(
     ``__context__``. During the write the recorder counts it as a failed write
     (#393); a Ctrl-C before that, while the row is built, is counted nowhere.
 
+    **A storage layer that does not import, or a gate that raises, costs the row
+    and not the call** (#491): one warning, then the call runs as with the log
+    off (module docstring).
+
     The three statuses are told apart because they call for different reactions.
     ``STRUCTURE_PROBLEM`` is a model that answered unusably — a prompt or a
     channel problem. ``TRANSPORT_PROBLEM`` is every invocation that raised, and
@@ -471,13 +507,19 @@ async def llm_call(
     """
     # Deferred for the reason `structured.py` gives about `get_llm`: the storage
     # layer costs 0.495s to import, and a module that is only imported — by its
-    # tests, or to read a prompt — must not pay it.
-    from src.db import engine as db_engine
-    from src.db.capture import recorder
-    from src.db.capture.context import call_context, current_case, current_deadline
-    from src.db.models import CallStatus
+    # tests, or to read a prompt — must not pay it. Past this block, nothing it
+    # imports may be named unless `enabled` is true: when it failed, some of
+    # those names were never bound.
+    enabled = False
+    try:
+        from src.db import engine as db_engine
+        from src.db.capture import recorder
+        from src.db.capture.context import call_context, current_case, current_deadline
+        from src.db.models import CallStatus
 
-    enabled = db_engine.is_enabled()
+        enabled = db_engine.is_enabled()
+    except Exception as exc:  # noqa: BLE001 — the log never fails a call (#491)
+        _log_step_failed(_SET_UP_STEP, exc)
     # Built only when the log is on: the first call to `RUN.row()` shells out to
     # git, and a fresh clone with no DB_URL must not run a subprocess to make a
     # model call.
@@ -486,7 +528,7 @@ async def llm_call(
         if enabled else None
     )
 
-    async def record(status, *, raw=None, error=None, error_message=None) -> None:
+    async def record(status: _Status, *, raw=None, error=None, error_message=None) -> None:
         if not enabled:
             return
         await recorder.record_call(
@@ -494,7 +536,7 @@ async def llm_call(
                 context=context,
                 model_params=model_params,
                 prompt=prompt,
-                status=status,
+                status=CallStatus[status],
                 started_at=started_at,
                 call_seconds=call_seconds,
                 raw=raw,
@@ -517,7 +559,7 @@ async def llm_call(
         call_seconds = time.perf_counter() - started
         # One status for every raise, whatever its type (#383); see the
         # docstring for why the timeout question is left to a read.
-        await record(CallStatus.TRANSPORT_PROBLEM, error=exc, error_message=str(exc))
+        await record("TRANSPORT_PROBLEM", error=exc, error_message=str(exc))
         raise
     call_seconds = time.perf_counter() - started
 
@@ -531,10 +573,10 @@ async def llm_call(
         # `error_message` carries the full text a human would see — including
         # the audit note naming the generation. `raw_output` stores the model's
         # own words separately and, unlike that message, unshortened.
-        await record(CallStatus.STRUCTURE_PROBLEM, raw=raw, error=exc, error_message=str(exc))
+        await record("STRUCTURE_PROBLEM", raw=raw, error=exc, error_message=str(exc))
         raise
 
-    await record(CallStatus.OK, raw=raw)
+    await record("OK", raw=raw)
     return response
 
 
@@ -559,10 +601,11 @@ def llm_call_sync(
     then re-raised unchanged, unless a Ctrl-C lands while it is being logged,
     which propagates instead and is counted if the write had begun (#393). Every
     raise is written as ``TRANSPORT_PROBLEM`` with its class's full name, and
-    neither body asks whether it was a timeout (#383). With the log off nothing is built or written, though the storage
-    layer is still imported (module docstring). So does the row: it is
-    built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
-    fresh tally is a real ``seam_matched = 0`` before the socket counts into
+    neither body asks whether it was a timeout (#383). With the log off nothing is
+    built or written, though the storage layer's import is still tried; when it
+    fails, or the gate raises, the call warns once and runs unlogged (#491,
+    module docstring). The row is built by the same
+    :func:`~src.db.capture.recorder.build_call_row`, so a fresh tally is a real ``seam_matched = 0`` before the socket counts into
     it, and the deadline and timeout columns are written as that function
     writes them for the async path.
 
@@ -590,19 +633,23 @@ def llm_call_sync(
 
     Returns and raises exactly what :func:`llm_call` does.
     """
-    # Deferred for the reason `llm_call` gives.
-    from src.db import engine as db_engine
-    from src.db.capture import recorder
-    from src.db.capture.context import call_context, current_case, current_deadline
-    from src.db.models import CallStatus
+    # Deferred and guarded for the reasons `llm_call` gives.
+    enabled = False
+    try:
+        from src.db import engine as db_engine
+        from src.db.capture import recorder
+        from src.db.capture.context import call_context, current_case, current_deadline
+        from src.db.models import CallStatus
 
-    enabled = db_engine.is_enabled()
+        enabled = db_engine.is_enabled()
+    except Exception as exc:  # noqa: BLE001 — the log never fails a call (#491)
+        _log_step_failed(_SET_UP_STEP, exc)
     context = (
         recorder.new_call_context(stage, current_case(), current_deadline())
         if enabled else None
     )
 
-    def record(status, *, raw=None, error=None, error_message=None) -> None:
+    def record(status: _Status, *, raw=None, error=None, error_message=None) -> None:
         if not enabled:
             return
         recorder.record_call_sync(
@@ -610,7 +657,7 @@ def llm_call_sync(
                 context=context,
                 model_params=model_params,
                 prompt=prompt,
-                status=status,
+                status=CallStatus[status],
                 started_at=started_at,
                 call_seconds=call_seconds,
                 raw=raw,
@@ -627,7 +674,7 @@ def llm_call_sync(
             payload = runnable.invoke(prompt)
     except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
         call_seconds = time.perf_counter() - started
-        record(CallStatus.TRANSPORT_PROBLEM, error=exc, error_message=str(exc))
+        record("TRANSPORT_PROBLEM", error=exc, error_message=str(exc))
         raise
     call_seconds = time.perf_counter() - started
 
@@ -635,10 +682,10 @@ def llm_call_sync(
     try:
         response = require_payload(payload)
     except LlmResponseError as exc:
-        record(CallStatus.STRUCTURE_PROBLEM, raw=raw, error=exc, error_message=str(exc))
+        record("STRUCTURE_PROBLEM", raw=raw, error=exc, error_message=str(exc))
         raise
 
-    record(CallStatus.OK, raw=raw)
+    record("OK", raw=raw)
     return response
 
 
