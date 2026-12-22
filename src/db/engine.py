@@ -115,6 +115,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -308,11 +309,13 @@ def redact(message: object) -> str:
       whole (both captured), and a positive setting quotes a prefix of that
       many bytes (Postgres's documentation; not captured). Continuation lines
       are unlabelled, so the cut runs from the first field's label to the
-      start of SQLAlchemy's trailer rather than line by line, and that start
-      is read from the end of the text, because the same continuation line
-      quotes a value raw, newlines included, and can spell a ``[SQL:`` of its
-      own (:func:`_withhold_bound_values`). **asyncpg's wrapped text has none
-      of these fields**, but not because asyncpg leaves them out: its own
+      start of SQLAlchemy's trailer rather than line by line. The same
+      continuation line quotes a value raw, newlines included, and can spell
+      any of SQLAlchemy's lines, so **an exception is asked where its trailer
+      starts rather than read for it** (:func:`_withhold_from_exception`,
+      #508); only text is read (:func:`_withhold_bound_values`). **asyncpg's
+      wrapped text has none of these fields**, but not because asyncpg leaves
+      them out: its own
       ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
       ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
       the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
@@ -342,9 +345,19 @@ def redact(message: object) -> str:
     that it survives, so a change that strips it is taken on purpose. **The
     accepted cost: a failure no longer shows which row it was** — the
     statement, the exception's type and its main line remain (#464). **Also
-    accepted: a quoted value that spells one of SQLAlchemy's own lines** can
-    pass for it, in three captured shapes :func:`_withhold_bound_values`
-    names, until #508; **and so is a translated field label**, until #509.
+    accepted, for string input only: a quoted value that spells one of
+    SQLAlchemy's own lines** can pass for it, in three captured shapes
+    :func:`_withhold_bound_values` names. Every caller in ``src`` passes the
+    exception, which closes all three, so the reading was left as it was for
+    text (#508). **And so is a translated field label**, for both, until #509.
+
+    **What an exception's text quotes and SQLAlchemy did not write is cut to
+    the end.** An error that is not a ``StatementError`` has no trailer, so
+    nothing in it is kept past its first field, nor past a ``[parameters: …]``
+    line. That costs the background link of an error that has one of its own
+    and quotes a field, such as ``PendingRollbackError``. Only the exception
+    handed in is read, not its ``__cause__`` or ``__context__``, which
+    ``str()`` does not render.
 
     **Two gaps in stripping the password are open, and either can log it or
     part of it.** A percent-encoded password, quoted other than in the URL
@@ -358,9 +371,11 @@ def redact(message: object) -> str:
 
     **Never raises, for** :func:`safe_target`'s reason — it runs inside
     exception handlers. That takes a guard on each step that runs code this
-    module does not own: rendering the message, reading the settings, parsing
-    the URL. **The first was missing until #493**: an exception whose
-    ``__str__`` raises came out of here, and out of the callers that do not
+    module does not own: rendering the message, reading the exception's
+    attributes, reading the settings, parsing the URL. Where the attributes
+    cannot be read the message is cut as though SQLAlchemy wrote none of it,
+    which can only withhold more. **The first was missing until #493**: an
+    exception whose ``__str__`` raises came out of here, and out of the callers that do not
     guard the call. Such a message is withheld, because there is no text of it
     to redact.
     """
@@ -368,7 +383,13 @@ def redact(message: object) -> str:
         rendered = str(message)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: it could not be rendered as text>"
-    text_out = _withhold_bound_values(rendered)
+    try:
+        if isinstance(message, BaseException):
+            text_out = _withhold_from_exception(message, rendered)
+        else:
+            text_out = _withhold_bound_values(rendered)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        text_out = _withhold_without_a_trailer(rendered)
     try:
         raw = raw_url()
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
@@ -390,9 +411,10 @@ def redact(message: object) -> str:
 # statement, then the parameters or the line saying they are hidden, then the
 # background link of an error that has a code. A value in the parameters line
 # is a repr, newlines escaped; the statement is ours. So once SQLAlchemy's
-# trailer is found, nothing after its start is the server's; where a value
-# spelled what was found instead, it is (the three forgeries
-# `_withhold_bound_values` names, #508).
+# trailer is found, nothing after its start is the server's. An exception says
+# where that is. In text it is searched for, and where a value spelled what was
+# found, what follows is the value's (the three forgeries
+# `_withhold_bound_values` names).
 _SQL_TRAILER = "\n[SQL: "
 _PARAMETERS = "\n[parameters: "
 _BACKGROUND = "\n(Background on this error at: "
@@ -413,7 +435,9 @@ _PARAMETERS_WITHHELD = "\n[parameters withheld (#464)]"
 def _withhold_bound_values(text_in: str) -> str:
     """
     Cut the server's detail fields and SQLAlchemy's parameters out of an
-    exception's text. :func:`redact` says why; this says how.
+    exception's text. :func:`redact` says why; this says how, **where there is
+    only the text**: a caller that holds the exception gets
+    :func:`_withhold_from_exception`.
 
     **Where the server's text ends is read from the end of the message**,
     because a value the server quotes is quoted raw — a ``CONTEXT:`` line can
@@ -425,8 +449,8 @@ def _withhold_bound_values(text_in: str) -> str:
     SQLAlchemy's.
 
     **Three forgeries pass, each accepted and each captured** (#464's review
-    round 1; the fix is #508). Reading text cannot tell a quoted value from
-    the lines SQLAlchemy writes, and what the forged line carries survives:
+    round 1). Reading text cannot tell a quoted value from the lines
+    SQLAlchemy writes, and what the forged line carries survives:
 
     - a wrapped error with **no statement** — one raised at connect, COMMIT or
       rollback — whose field spells ``[SQL:``: the real link closes the text,
@@ -439,9 +463,10 @@ def _withhold_bound_values(text_in: str) -> str:
     - a driver's own text, unwrapped, whose value spells **a statement line
       and then a parameters line**: what lies between them is kept.
 
-    What would tell them apart is the exception rather than its text —
-    whether it is SQLAlchemy's, and whether it has a statement — and that is
-    #508's. The test ``test_accepted_forgery_…`` pins each.
+    The exception tells them apart, and #508 reads it where there is one.
+    These three are accepted **for text only**, because every caller in
+    ``src`` hands :func:`redact` the exception; the test
+    ``test_accepted_forgery_…`` pins each.
     """
     background = _BACKGROUND_LINE.search(text_in)
     end = background.start() if background else len(text_in)
@@ -450,17 +475,63 @@ def _withhold_bound_values(text_in: str) -> str:
         split = -1  # an `[SQL:` that a quoted value spelled, not SQLAlchemy's
     if split < 0:
         split = end
-    body, trailer = text_in[:split], text_in[split:]
+    return _cut_fields(text_in[:split]) + _withhold_parameters(text_in[split:])
+
+
+def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
+    """
+    :func:`_withhold_bound_values`, told by the exception where its trailer
+    starts, so that no marker is searched for to find it (#508).
+
+    SQLAlchemy renders a ``StatementError`` as ``args[0]``, which holds the
+    driver's whole text, and then appends what it writes itself: the statement
+    and parameters lines where there is a statement, and the background link
+    where there is a code. So the trailer starts where ``args[0]`` ends, with a
+    statement or without one, and ``statement`` itself is not read. Read off
+    ``StatementError._sql_message``: the tests build the real classes and
+    assert their ``str()`` against the captures, so a SQLAlchemy that renders
+    otherwise is seen there. Any other exception has no trailer: a driver's
+    error SQLAlchemy did not wrap is the driver's text throughout. **Not
+    ``str(orig)``** for the split: asyncpg's ``str()`` adds ``DETAIL:`` and
+    ``HINT:`` to the ``args[0]`` the wrapper is built from.
+    """
+    if not isinstance(exc, StatementError):
+        return _withhold_without_a_trailer(rendered)
+    (driver_text,) = exc.args
+    end = rendered.index(driver_text) + len(driver_text)
+    return _withhold_without_a_trailer(rendered[:end]) + _withhold_parameters(rendered[end:])
+
+
+def _withhold_without_a_trailer(text_in: str) -> str:
+    """
+    Cut text that holds no trailer of SQLAlchemy's own: from the first server
+    field to the end, and from a ``[parameters: …]`` line too, which an error
+    that quotes another's text can carry with no field in front of it.
+    """
+    body = _cut_fields(text_in)
+    quoted = body.find(_PARAMETERS)
+    if quoted >= 0:
+        body = body[:quoted] + _PARAMETERS_WITHHELD
+    return body
+
+
+def _cut_fields(body: str) -> str:
+    """Cut ``body`` from its first server field to its end, and say so."""
     field = _SERVER_FIELD.search(body)
     if field:
-        body = body[: field.start()] + _FIELDS_WITHHELD
+        return body[: field.start()] + _FIELDS_WITHHELD
+    return body
+
+
+def _withhold_parameters(trailer: str) -> str:
+    """Replace the parameters line of SQLAlchemy's trailer, keeping the link."""
     start = trailer.find(_PARAMETERS)
-    if start >= 0:
-        stop = trailer.rfind(_BACKGROUND)
-        trailer = (
-            trailer[:start] + _PARAMETERS_WITHHELD + (trailer[stop:] if stop > start else "")
-        )
-    return body + trailer
+    if start < 0:
+        return trailer
+    stop = trailer.rfind(_BACKGROUND)
+    return (
+        trailer[:start] + _PARAMETERS_WITHHELD + (trailer[stop:] if stop > start else "")
+    )
 
 
 def get_async_engine() -> AsyncEngine:

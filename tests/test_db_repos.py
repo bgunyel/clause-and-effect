@@ -1061,7 +1061,7 @@ def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplo
     """
     Not counted, and not silent either — and by its type only (#436's review
     round 4, C10): a driver's message may quote a bound value even after
-    ``redact`` — in its main line, or where #508 and #509 say — a sweep
+    ``redact`` — in its main line, or where #509 says — a sweep
     write's binds the whole generation record, and this line is logged every
     pass.
     """
@@ -1206,7 +1206,7 @@ def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
     """
     #436's review round 6, C10: a sweep write binds a whole generation record,
     and the driver's message may quote a bound value even after ``redact`` —
-    in its main line, which it keeps, or where #508 and #509 say. The kind is
+    in its main line, which it keeps, or where #509 says. The kind is
     still counted and said; the message is not, and the reason it gives is
     that one.
     """

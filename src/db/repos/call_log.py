@@ -193,8 +193,8 @@ def _first_try_failed(kind: type[Exception]) -> None:
     every one that failed at it, not once per kind like the ledger's. Since
     #464 :func:`~src.db.engine.redact` would withhold the parameters and the
     server's ``CONTEXT:`` here too, but not a value the main error line
-    quotes, one that spells SQLAlchemy's own lines (#508), or a field whose
-    label a non-English libpq translated (#509), so the type alone stays.
+    quotes, or a field whose label a non-English libpq translated (#509), so
+    the type alone stays.
     """
     logger.warning(
         "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "
