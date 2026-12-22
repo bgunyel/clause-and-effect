@@ -1534,12 +1534,13 @@ in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
-statement's parameters and Postgres's detail fields
-([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
-error line is kept, and any value it quotes with it. Two things still pass,
-each under *Known gaps*: that value, and a field whose label a non-English
-libpq translated. A third, a value that spells SQLAlchemy's own lines, passes
-only where `redact` is given a string, which no caller in `src` does
+statement's parameters
+([#464](https://github.com/bgunyel/clause-and-effect/issues/464)) and every
+line after the error's main line, which is where Postgres's detail fields are
+([#509](https://github.com/bgunyel/clause-and-effect/issues/509)). The main
+error line is kept, and any value it quotes with it, under *Known gaps*. A
+value that spells SQLAlchemy's own lines passes too, only where `redact` is
+given a string, which no caller in `src` does
 ([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Which row
 failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
@@ -3128,15 +3129,27 @@ match, and no number was spent.
   fetches at exit, with a pending row's deferral counted twice. It is accepted
   and unmeasured.
 - **A value the main error line quotes reaches the log.** `redact` withholds
-  a statement's bound parameters and Postgres's `DETAIL:`, `HINT:`, `QUERY:`
-  and `CONTEXT:` fields and `LINE n:` pointer, and both engines hide
-  parameters (#464), but it keeps
+  a statement's bound parameters and everything after the main line, and both
+  engines hide parameters (#464, #509), but it keeps
   the exception's main line, because that line is the error. Postgres's
   `invalid input syntax for type integer: "abc"` quotes the value it refused
   there, and so does asyncpg's client-side `invalid input for query argument
   $1: 'abc'`. A test pins that it survives, so this is a recorded trade and
-  not a silent gap. The enrichment sweep logs its write failures by type
-  only, so its `workspace_id` is not exposed to it.
+  not a silent gap. A value holding a newline is kept up to it. The
+  enrichment sweep logs its write failures by type only, so its
+  `workspace_id` is not exposed to it.
+- **The cut after the main line withholds text that names no value.** It asks
+  no line what it says, because libpq translates its field labels on the
+  client: one built with NLS under a non-English `LC_MESSAGES` writes
+  `DÉTAIL :`, `CONTEXTE :` and the like, and a cut that matched the English
+  ones withheld nothing there
+  ([#509](https://github.com/bgunyel/clause-and-effect/issues/509)). The
+  labels in the tests are SYNTHETIC, read from libpq's French and Turkish
+  catalogs: no live error through an NLS libpq has been captured. The cost is
+  diagnostic. psycopg's refused connection loses its second line, the hint
+  that asks whether the server is running; and given a string, a
+  `StatementError` under `hide_parameters=True` loses its statement, which
+  the exception, the form every caller passes, keeps.
 - **A string that spells SQLAlchemy's own lines can pass for them.** Postgres
   quotes a value raw, newlines included. Given an exception, `redact` asks it
   where the server's text ends: a `StatementError`'s own lines stand around
@@ -3149,16 +3162,6 @@ match, and no number was spent.
   rollback, such as a deferred constraint, of which the schema has none), and
   two driver errors SQLAlchemy did not wrap. `_withhold_from_text` names
   them and a test pins each. Every caller in `src` passes the exception.
-- **A translated field label is not cut.** `redact` matches libpq's English
-  labels. libpq translates them on the client, through gettext, so a libpq
-  built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
-  `CONTEXTE :` and the like, and none of the server's fields is withheld.
-  The libpq psycopg bundles, which is what loads here
-  (`psycopg.pq.__impl__` is `binary`), imports no gettext function, so it
-  always writes English. The system libpq does, and is reached under
-  `PSYCOPG_IMPL=python` or `c`. A test pins the gap with the labels from
-  libpq's own French catalog; it is
-  [#509](https://github.com/bgunyel/clause-and-effect/issues/509).
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
