@@ -321,7 +321,8 @@ def redact(message: object) -> str:
       the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
       asyncpg error is cut like psycopg's. The drivers' shapes were captured,
       not written from memory; the tests carry them as literals with their
-      provenance, and mark SYNTHETIC what is not a capture. ``QUERY:`` is listed though no capture has it first — libpq wrote it
+      provenance, and mark SYNTHETIC what is not a capture.
+      ``QUERY:`` is listed though no capture has it first — libpq wrote it
       after ``LINE n:``, whose cut takes it — because a label left out can
       only leak, and one listed can only withhold more; a fixture marked
       synthetic is what tells the label from its removal. ``LINE n:`` is a
@@ -350,9 +351,9 @@ def redact(message: object) -> str:
     exception, which closes all three, so the reading was left as it was for
     text (#508). **And so is a translated field label**, for both, until #509.
 
-    **An exception that is not a ``StatementError`` has no trailer**, so
-    nothing in it is kept past its first field, nor past a ``[parameters: …]``
-    line. Where it quotes another error, as ``PendingRollbackError`` does,
+    **An exception that is not a ``StatementError`` has no trailer of its
+    own**, so nothing in it is kept past its first field, nor past a
+    ``[parameters: …]`` line. Where it quotes another error, as ``PendingRollbackError`` does,
     that costs what follows the cut: its own background link, and whatever of
     the quoted trailer stood after it. Only the exception handed in is read,
     not its ``__cause__`` or ``__context__``, which ``str()`` does not render.
@@ -498,9 +499,14 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
 
     Read off ``StatementError._sql_message``: the tests build the real classes
     and assert their ``str()``, with a ``detail`` line and without, so a
-    SQLAlchemy that renders otherwise is seen there. Any other exception has no
-    trailer of its own: a driver's error SQLAlchemy did not wrap is the
-    driver's text throughout, and a trailer one quotes from another is cut.
+    SQLAlchemy that renders otherwise is seen there.
+
+    Any other exception has no trailer of its own: a driver's error SQLAlchemy
+    did not wrap is the driver's text throughout. **Of a trailer such an error
+    quotes from another, only what stands from its first server field or
+    ``[parameters: …]`` line on is cut**; a quoted ``[SQL: …]`` line in front of
+    both stays. The type decides this, not an attribute: asyncpg's errors have
+    a ``detail`` too, the server's ``DETAIL`` text or ``None``.
     """
     if not isinstance(exc, StatementError):
         return _withhold_without_a_trailer(rendered)

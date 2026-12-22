@@ -30,6 +30,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from asyncpg.exceptions import PostgresError
 from pydantic import SecretStr
 from sqlalchemy.exc import (
     DataError,
@@ -359,11 +360,11 @@ PSYCOPG_JSONB_HIDDEN = (
 )
 
 
-def _driver_error(name, rendered, main_line=None, base=Exception):
+def _driver_error(name, rendered, base=Exception):
     """
-    A fake of the driver's exception ``name`` whose ``str()`` is ``rendered``.
-    ``main_line`` is its ``args[0]`` where that is not the whole text: asyncpg's
-    own ``str()`` adds ``DETAIL:`` and ``HINT:`` to a main-line ``args[0]``.
+    A fake of the exception ``name`` whose ``str()`` and ``args[0]`` are
+    ``rendered``. Not for asyncpg's own errors, which have attributes this
+    lacks: see :func:`_asyncpg_error`.
     """
     module, _, cls_name = name.rpartition(".")
     cls = type(
@@ -371,7 +372,20 @@ def _driver_error(name, rendered, main_line=None, base=Exception):
         (base,),
         {"__module__": module or "builtins", "__str__": lambda self: rendered},
     )
-    return cls(rendered if main_line is None else main_line)
+    return cls(rendered)
+
+
+def _asyncpg_error(rendered, message="raised for a reason", **fields):
+    """
+    asyncpg's own exception class, built from the wire fields it arrives with:
+    ``M`` the message, ``D`` the detail, ``H`` the hint. The real class, because
+    it has a ``detail`` attribute, which SQLAlchemy's ``StatementError`` also
+    has and means something else by. The assert holds it to ``rendered``.
+    """
+    error = PostgresError.new({"S": "ERROR", "C": "P0001", "M": message, **fields})
+    assert str(error) == rendered
+    assert error.args == (message,)
+    return error
 
 
 def _sqlalchemy_error(captured, error_class, statement=None, params=None, hidden=True):
@@ -701,27 +715,32 @@ def test_accepted_residual_a_value_quoted_in_the_main_error_line_survives(
 # that catches below SQLAlchemy would log it. Captured with the driver alone,
 # no engine, on the same server with `log_parameter_max_length_on_error = -1`.
 @pytest.mark.parametrize(
-    "captured,main_line",
+    "captured,as_error",
     [
         # psycopg, `SELECT raise464(%s)` with `'MARKER-x'`.
         ("raised for a reason\n"
         "DETAIL:  detail quotes MARKER-x\n"
         "HINT:  hint quotes MARKER-x\n"
         "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
-        "unnamed portal with parameters: $1 = 'MARKER-x'", None),
+        "unnamed portal with parameters: $1 = 'MARKER-x'",
+        lambda text: _driver_error("psycopg.errors.RaiseException", text)),
         # asyncpg, `SELECT raise464($1)` with `'MARKER-x'`. Its own `str()`
         # carries DETAIL and HINT, though not CONTEXT (that is `exc.context`);
         # SQLAlchemy's wrapper drops both because it takes `exc.args[0]`.
         ("raised for a reason\n"
         "DETAIL:  detail quotes MARKER-x\n"
-        "HINT:  hint quotes MARKER-x", "raised for a reason"),
+        "HINT:  hint quotes MARKER-x",
+        lambda text: _asyncpg_error(
+            text, D="detail quotes MARKER-x", H="hint quotes MARKER-x"
+        )),
         # psycopg, `SELECT ctx464(%s)` with `'x\n[SQL: MARKER-x'`: the value
         # spells a statement line, and no SQLAlchemy line follows it, so it
         # is not taken for one.
         ("raised for a reason\n"
         "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
         "unnamed portal with parameters: $1 = 'x\n"
-        "[SQL: MARKER-x'", None),
+        "[SQL: MARKER-x'",
+        lambda text: _driver_error("psycopg.errors.RaiseException", text)),
         # psycopg, `SELECT ctx464(%s)` with `'x\n[parameters: y\n[SQL:
         # MARKER-p1'` (#464's review round 1): a parameters line that comes
         # *before* the statement line is not SQLAlchemy's, whose parameters
@@ -730,7 +749,8 @@ def test_accepted_residual_a_value_quoted_in_the_main_error_line_survives(
         "CONTEXT:  PL/pgSQL function ctx464(text) line 3 at RAISE\n"
         "unnamed portal with parameters: $1 = 'x\n"
         "[parameters: y\n"
-        "[SQL: MARKER-p1'", None),
+        "[SQL: MARKER-p1'",
+        lambda text: _driver_error("psycopg.errors.RaiseException", text)),
     ],
     ids=[
         "psycopg", "asyncpg", "psycopg-value-spells-a-statement",
@@ -739,13 +759,13 @@ def test_accepted_residual_a_value_quoted_in_the_main_error_line_survives(
 )
 @pytest.mark.parametrize("as_exception", [False, True], ids=["text", "exception"])
 def testredact_withholds_the_fields_of_a_driver_error_sqlalchemy_did_not_wrap(
-    db_url, captured, main_line, as_exception
+    db_url, captured, as_error, as_exception
 ):
     """With no trailer of SQLAlchemy's to stop at, everything after the main line goes."""
     db_url()
     given = captured
     if as_exception:
-        given = _driver_error("drivers.Error", captured, main_line)
+        given = as_error(captured)
     assert engine_module.redact(given) == (
         "raised for a reason\n"
         "[server message fields withheld (#464)]"
@@ -1072,12 +1092,11 @@ def test_redact_reads_an_error_with_no_statement_by_its_type_not_its_text(db_url
     [
         # (ii) asyncpg's own exception: `args[0]` is the main line, and its
         # `str()` adds the HINT, whose value ends the text with a spelled link.
-        _driver_error(
-            "asyncpg.exceptions.RaiseError",
+        _asyncpg_error(
             "raised for a reason\n"
             "HINT:  hint quotes x\n"
             "(Background on this error at: MARKER-f2)",
-            main_line="raised for a reason",
+            H="hint quotes x\n(Background on this error at: MARKER-f2)",
         ),
         # (iii) psycopg's: a value spelling a statement line and then a
         # parameters line.
@@ -1096,7 +1115,6 @@ def test_redact_reads_an_error_with_no_statement_by_its_type_not_its_text(db_url
             "raised for a reason\n"
             "HINT:  hint quotes x\n"
             "(Background on this error at: MARKER-f2)",
-            main_line="raised for a reason",
             base=BaseException,
         ),
     ],
@@ -1112,6 +1130,42 @@ def test_redact_finds_no_trailer_in_an_error_sqlalchemy_did_not_wrap(db_url, giv
     """
     db_url()
     assert engine_module.redact(given) == (
+        "raised for a reason\n[server message fields withheld (#464)]"
+    )
+
+
+@pytest.mark.parametrize(
+    "rendered,fields",
+    [
+        # `detail` is '': read as SQLAlchemy's list of detail lines it puts the
+        # end of `args[0]` at its length, and the whole hint follows it.
+        (
+            "raised for a reason\nHINT:  hint quotes MARKER-d",
+            {"D": "", "H": "hint quotes MARKER-d"},
+        ),
+        # A `detail` of one character puts the search past the first
+        # `args[0]`, onto the copy of it the hint makes.
+        (
+            "raised for a reason\n"
+            "DETAIL:  k\n"
+            "HINT:  raised for a reason MARKER-d",
+            {"D": "k", "H": "raised for a reason MARKER-d"},
+        ),
+    ],
+    ids=["empty-detail", "hint-repeats-the-message"],
+)
+def test_redact_does_not_read_an_asyncpg_errors_detail_as_sqlalchemys(
+    db_url, rendered, fields
+):
+    """
+    **SYNTHETIC — not captured.** What says an error is SQLAlchemy's is its
+    type. asyncpg's errors have the two attributes the exception path reads,
+    ``args`` and ``detail``, so without the type check one whose ``detail`` is
+    a string is read as a ``StatementError``'s, and nothing raises for the
+    fallback to catch.
+    """
+    db_url()
+    assert engine_module.redact(_asyncpg_error(rendered, **fields)) == (
         "raised for a reason\n[server message fields withheld (#464)]"
     )
 
