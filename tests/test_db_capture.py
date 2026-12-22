@@ -22,6 +22,8 @@ than recomputed with ``hashlib``, and the status strings as ``"OK"`` rather than
 ``CallStatus.OK.value``.
 """
 import asyncio
+import inspect
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +31,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
@@ -43,7 +46,7 @@ from src.db.capture.context import (
     reset_run,
 )
 from src.db.models import CallStatus, LlmCall, LlmRun
-from src.db.repos import statements
+from src.db.repos import LEDGER, WriteLedger, reset_ledger, statements
 from src.llm import call as call_module
 from src.llm.call import LlmResponseError, llm_call, llm_call_sync
 
@@ -95,8 +98,10 @@ MODEL_PARAMS = {
 @pytest.fixture(autouse=True)
 def _clean_run():
     reset_run()
+    reset_ledger()
     yield
     reset_run()
+    reset_ledger()
 
 
 @pytest.fixture
@@ -902,3 +907,262 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, 
         call(_FakeRunnable(raises=raised))
     assert caught.value is raised
     assert current_call() is None
+
+
+# --------------------------------------------------------------------------
+# A write cut short (#393): counted once, and the interrupt propagates
+# --------------------------------------------------------------------------
+
+
+# What interrupts each path. A cancellation can only reach the async one; a
+# Ctrl-C reaches either. The name is the literal the ledger must file it under.
+INTERRUPTS = [
+    pytest.param("async", asyncio.CancelledError, "CancelledError", id="async-cancelled"),
+    pytest.param("async", KeyboardInterrupt, "KeyboardInterrupt", id="async-ctrl-c"),
+    pytest.param("sync", KeyboardInterrupt, "KeyboardInterrupt", id="sync-ctrl-c"),
+]
+
+
+def _outcome(call):
+    """
+    ``(result, raised)`` of ``call``, one of them ``None``. Caught inside the
+    loop, because ``asyncio.run`` replaces a cancellation or a Ctrl-C with an
+    exception of its own making, and these tests ask for **the same object**.
+    """
+    async def main():
+        try:
+            result = call()
+            if inspect.isawaitable(result):
+                result = await result
+        except BaseException as exc:  # noqa: BLE001 — the test's own question
+            return None, exc
+        return result, None
+
+    return asyncio.run(main())
+
+
+def _fake_repository(monkeypatch, flavour, *, run=True, call=True):
+    """
+    Replace the flavour's repository with one whose two writes answer ``run``
+    and ``call``, raising an answer that is an exception. Returns what was
+    asked of it, in order.
+    """
+    asked = []
+
+    def answer(name, outcome):
+        asked.append(name)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    class FakeAsyncLog:
+        async def record_run(self, row):
+            return answer("run", run)
+
+        async def record_call(self, row):
+            return answer("call", call)
+
+    class FakeSyncLog:
+        def record_run(self, row):
+            return answer("run", run)
+
+        def record_call(self, row):
+            return answer("call", call)
+
+    if flavour == "async":
+        monkeypatch.setattr(recorder, "AsyncCallLog", FakeAsyncLog)
+    else:
+        monkeypatch.setattr(recorder, "SyncCallLog", FakeSyncLog)
+    return asked
+
+
+_RECORDERS = {"async": recorder.record_call, "sync": recorder.record_call_sync}
+
+
+@pytest.fixture
+def gate_open(monkeypatch):
+    """The log enabled, on a URL nothing here connects to."""
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "get_settings",
+        lambda: SimpleNamespace(DB_URL=SecretStr("postgresql://h/d")),
+    )
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupted_call_write_is_counted_and_the_interrupt_propagates(
+    monkeypatch, fake_run, flavour, interrupt, name,
+):
+    """
+    The repository absorbs an ``Exception`` and nothing wider, so this passed
+    it uncounted and the report said no write had been attempted.
+    """
+    raised = interrupt()
+    asked = _fake_repository(monkeypatch, flavour, call=raised)
+
+    _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    assert asked == ["run", "call"]
+    assert LEDGER.failed == 1
+    assert LEDGER.failures == {name: 1}
+    assert LEDGER.report() == f"Call log: 0 of 1 writes landed; 1 failed (1× {name})."
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupted_run_open_is_counted_once_and_the_call_is_not_tried(
+    monkeypatch, fake_run, flavour, interrupt, name,
+):
+    raised = interrupt()
+    asked = _fake_repository(monkeypatch, flavour, run=raised)
+
+    _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    assert asked == ["run"]
+    assert context_module.RUN.written is False
+    assert LEDGER.report() == f"Call log: 0 of 1 writes landed; 1 failed (1× {name})."
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupt_while_a_failed_call_is_logged_carries_the_original(
+    monkeypatch, fake_run, gate_open, flavour, interrupt, name,
+):
+    """
+    The case #393 was filed on: a cancelled call is being logged when a second
+    interrupt lands. The caller gets the second, with the first as its context.
+    """
+    first, second = interrupt("first"), interrupt("second")
+    _fake_repository(monkeypatch, flavour, call=second)
+    runnable = _FakeRunnable(raises=first)
+    call = {"async": llm_call, "sync": llm_call_sync}[flavour]
+
+    _, caught = _outcome(
+        lambda: call(runnable, "the prompt", model_params=MODEL_PARAMS, stage="A2")
+    )
+
+    assert caught is second
+    assert caught.__context__ is first
+    assert LEDGER.failures == {name: 1}
+
+
+def test_a_deadline_that_fires_during_the_write_is_still_a_timeout(
+    monkeypatch, fake_run, gate_open,
+):
+    """
+    ``asyncio.timeout`` turns its own cancellation back into ``TimeoutError``
+    only if the cancellation arrives as it left: not wrapped, not uncancelled.
+    """
+    class SlowLog:
+        async def record_run(self, row):
+            return True
+
+        async def record_call(self, row):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(recorder, "AsyncCallLog", SlowLog)
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            await llm_call(
+                _FakeRunnable(a_payload(parsed=_Parsed())), "the prompt",
+                model_params=MODEL_PARAMS, stage="A2",
+            )
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert LEDGER.failures == {"CancelledError": 1}
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_a_count_that_fails_does_not_replace_the_interrupt(
+    monkeypatch, fake_run, caplog, flavour, interrupt, name,
+):
+    """
+    A cancellation that arrives above as an ``OSError`` is one nobody honours.
+    The loss is logged by type, and the message that could quote a secret is not.
+    """
+    raised = interrupt()
+    _fake_repository(monkeypatch, flavour, call=raised)
+    # Built here, because the log quotes the source line that raises.
+    fault = OSError("a secret")
+
+    def broken(self, exc, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(WriteLedger, "record_failed", broken)
+
+    with caplog.at_level(logging.ERROR):
+        _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    (record,) = caplog.records
+    assert record.getMessage().startswith(
+        f"Call log: a call was lost ({name}) and could not be counted (OSError), at:\n"
+    )
+    assert "a secret" not in caplog.text
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_ordinary_write_failure_is_counted_once_and_not_raised(
+    monkeypatch, fake_run, gate_open, flavour,
+):
+    """
+    The real repository, over a connection whose ``execute`` raises: it counts
+    an ``Exception`` itself, so a recorder that counted it too would say 2.
+    """
+    class Connection:
+        def execution_options(self, **options):
+            return self
+
+        def execute(self, statement):
+            raise OSError("reset by peer")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    class AsyncConnection:
+        async def execution_options(self, **options):
+            return self
+
+        async def execute(self, statement):
+            raise OSError("reset by peer")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    connection = {"async": AsyncConnection, "sync": Connection}[flavour]
+    monkeypatch.setattr(
+        engine_module, f"get_{flavour}_engine", lambda: SimpleNamespace(connect=connection)
+    )
+    context_module.RUN.written = True
+
+    result, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert (result, caught) == (False, None)
+    assert LEDGER.failures == {"OSError": 1}
+    assert LEDGER.failed == 1
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exception_that_escapes_the_repository_is_neither_counted_nor_absorbed_here(
+    monkeypatch, fake_run, flavour,
+):
+    """
+    Only an interrupt is this net's. The repository counts every ``Exception``
+    it takes, so one arriving here is a defect, and goes on as it always did.
+    """
+    defect = RuntimeError("repository defect")
+    _fake_repository(monkeypatch, flavour, call=defect)
+
+    _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is defect
+    assert LEDGER.attempted == 0

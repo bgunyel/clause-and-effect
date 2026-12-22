@@ -8,8 +8,8 @@ by the counting there would escape into a judged call, or replace the interrupt
 on its way out — and a ``CancelledError`` that arrives above as an ``OSError``
 is a cancellation nobody honours. So the counting runs inside this guard.
 
-One copy, because the socket, the repository and the entry-point seam all need
-it. Beside :mod:`src.db.engine` and not in :mod:`src.db.repos`, whose
+One copy, because the socket, the recorder, the repository and the entry-point
+seam all need it. Beside :mod:`src.db.engine` and not in :mod:`src.db.repos`, whose
 ``__init__`` loads SQLAlchemy: the socket patch and the seam import this module
 without paying for storage. Stdlib only.
 """
@@ -50,8 +50,8 @@ def count_guarded(count: Callable[[], None], exc: BaseException, *, lost: str) -
 def count_failed_write(exc: BaseException, *, what: str, lost: str) -> None:
     """
     Count one write lost to ``exc`` in ``LEDGER`` under ``what``, guarded. For
-    the two callers outside the repository that count a write: the socket and
-    the seam. The storage imports are deferred, and inside the guard.
+    the three callers outside the repository that count a write: the socket,
+    the recorder (#393) and the seam. The storage imports are deferred, and inside the guard.
     """
     def count() -> None:
         from src.db import engine as engine_module

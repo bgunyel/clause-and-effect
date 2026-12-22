@@ -429,7 +429,9 @@ async def llm_call(
     still exists at the provider under an id that, per OpenRouter's
     documentation, no query can recover after the fact. The row is written
     first and the exception propagates unchanged, so nothing above this can tell
-    the log is here.
+    the log is here. The one exception is a second interrupt, during that write:
+    the caller gets the second, with the first as its ``__context__``, and the
+    recorder counts the write as failed (#393).
 
     The three statuses are told apart because they call for different reactions.
     ``STRUCTURE_PROBLEM`` is a model that answered unusably — a prompt or a
@@ -552,7 +554,8 @@ def llm_call_sync(
     claim of the form "everything that docstring says holds here" inherits
     whatever is wrong with the source, and one such sentence did (#454 review
     round 3). The timer stops before the write. A failed call is written and
-    then re-raised unchanged. Every raise is written as ``TRANSPORT_PROBLEM``
+    then re-raised unchanged, unless a Ctrl-C lands during that write, which is
+    counted and propagates instead (#393). Every raise is written as ``TRANSPORT_PROBLEM``
     with its class's full name, and neither body asks whether it was a timeout
     (#383). With the log off nothing is built or written, though the storage
     layer is still imported (module docstring). So does the row: it is

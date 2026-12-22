@@ -855,8 +855,7 @@ deadline in force goes on the call.
    is a probe's `asyncio.wait_for`, which reaches the socket as
    `asyncio.CancelledError`, and that class is not an `Exception`. A handler on
    `Exception` would log the library's own timeouts and miss every outer-deadline
-   one. `llm_call()` already draws the line at the same place
-   (`src/llm/call.py:483`).
+   one. `llm_call()` already draws the line at the same place.
 2. **The original exception is re-raised unchanged.** That means a bare
    `raise`: never wrapped, never `raise … from`. The task's cancellation state is
    not touched either (no `uncancel()`), because `asyncio.timeout` turns a
@@ -870,9 +869,9 @@ deadline in force goes on the call.
    exception could be a further cancellation or a Ctrl-C. The socket counts that case as a
    failed write and lets the interrupting exception propagate, because
    swallowing a cancellation is worse than losing the row. The original
-   exception rides as its `__context__`. `llm_call()`'s own failure path has the
-   same gap, still open:
-   [#393](https://github.com/bgunyel/clause-and-effect/issues/393). §*Failure
+   exception rides as its `__context__`. `llm_call()`'s own failure path does the
+   same for the call row, in the recorder
+   ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)). §*Failure
    policy* says where each kind of statement is counted.
 4. **What the row carries is every phase-1 column the request alone determines.**
    - `call_id` comes from the contextvar, null outside a wrapper as for any
@@ -1559,7 +1558,7 @@ two layers both count an interrupted one:
 | an enrichment pass, at its first commit | the same, after the line saying it *may have landed* (#465) | the repository |
 | the attempt row, or the run row opened before it | one failed write | the socket |
 | the run's finish | one failed write | the entry-point seam |
-| the call row, or the run row opened before it | **not counted yet** | the recorder, [#393](https://github.com/bgunyel/clause-and-effect/issues/393) |
+| the call row, or the run row opened before it | one failed write | the recorder ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)) |
 
 **Decision — Bertan, 2026-12-15.** Counting every write in the repository's
 `_write` was rejected: every interrupted attempt would be counted twice unless
@@ -1575,18 +1574,21 @@ not the bookkeeping around them**
 ([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Measured on
 2026-12-21, by raising one at every line of the sync repository, the ledger, and
 the seam and the socket where they count a write (the last row is #550's own
-measurement):
+measurement), and on 2026-12-22 the same way through `llm_call_sync` and the
+recorder:
 
 | where it lands | what the report says |
 |---|---|
 | after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
-| while the ledger is counting the outcome of the run's finish, or of an attempt row | two writes for the one made |
+| after a model call has ended, and before the recorder has its row | nothing of the call, which was made and has no row |
+| while the ledger is counting the outcome of the run's finish, of an attempt row or of a call row | two writes for the one made |
 | between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
 
 The first window is a few lines wide. The log writes that stood in it, before
 the retry and before a failed commit's count, are now inside a net or a
 `finally`, and a pass's landed writes are counted before its refused rows, whose
-count logs. A cancellation reaches neither of the first two, since there is no
+count logs. The second is the building of the call's row, which touches no
+database. A cancellation reaches none of the first three, since there is no
 `await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
 only a second one is raised where it lands.
 
