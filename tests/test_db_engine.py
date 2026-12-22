@@ -229,8 +229,11 @@ def test_redact_withholds_a_message_that_cannot_be_rendered(db_url):
 
 def test_redact_survives_a_url_it_cannot_parse(db_url, monkeypatch):
     """
-    #493's review: no test drove the guard around ``make_url``. With the URL
-    unparsed its password is not known, so only the URL as quoted is stripped.
+    #493's review: no test drove the guard around ``make_url``. **The expected
+    line pins a known gap, not safe behaviour**: with the URL unparsed only the
+    URL as quoted is stripped, and a message that quotes part of the password
+    some other way keeps it, as ``make_url``'s own parse error can (#566, open).
+    A fix that withholds such a message changes this line.
     """
     db_url()
 

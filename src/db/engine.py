@@ -346,6 +346,12 @@ def redact(message: object) -> str:
     pass for it, in three captured shapes :func:`_withhold_bound_values`
     names, until #508; **and so is a translated field label**, until #509.
 
+    **Two gaps in stripping the password are open, and either can log it or
+    part of it.** A percent-encoded password, quoted other than in the URL
+    exactly as configured, is not matched (#565). When :func:`make_url` raises,
+    only that exact URL is stripped, and an unescaped ``@`` in the password
+    makes it raise or end the password early (#566).
+
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
     let through on the hope that it does not.
