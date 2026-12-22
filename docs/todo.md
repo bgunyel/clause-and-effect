@@ -2587,10 +2587,13 @@ per the priority order above.
   copy; that should be fixed there before anything is built on top of it.
 
 - [ ] **The probe scripts carry their own status vocabulary.**
-  `probe_wire_params.py:222`, `probe_panel_roster.py:164` and
-  `probe_reasoning_channel.py:108,155,162` write the string literals
+  `probe_wire_params.py:225,227`, `probe_panel_roster.py:165,168` and
+  `probe_reasoning_channel.py:160,167` write the string literals
   `"STRUCTURE"` and `"TRANSPORT"` and never touch `CallStatus`. After the
-  2026-08-26 rename they disagree with the log. Importing `CallStatus` and
+  2026-08-26 rename they disagree with the log. The first and the
+  third also write `"TIMEOUT"`, which has had no counterpart there since #383
+  retired that status, and should not get one: it marks a deadline the probe
+  itself imposed. Importing `CallStatus` and
   writing `.value` is the fix, and it is **Bertan's call because it is not
   free**: new eval reports would say `STRUCTURE_PROBLEM` where
   `2026-08-25-reasoning-channel-061136.md` says `STRUCTURE`, and committed

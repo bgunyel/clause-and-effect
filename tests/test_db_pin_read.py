@@ -1794,6 +1794,7 @@ UNSERVED = dict(served_provider=None, http_status=None, routing_chain=None, endp
 ROW_SHAPES = {
     "served": [{}],
     "unserved-transport": [dict(UNSERVED, status="TRANSPORT_PROBLEM", error_type="httpx.ReadTimeout")],
+    # A status only a row from before #383 can hold: the read takes it as text.
     "unserved-timeout": [dict(UNSERVED, status="TIMEOUT", error_type="asyncio.exceptions.CancelledError")],
     "structure-failure": [dict(status=FAILED)],
     "retried-call": [dict(call_id=RETRIED, seq=1), dict(call_id=RETRIED, seq=2)],

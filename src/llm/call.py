@@ -9,7 +9,7 @@ raw message ``include_raw=True`` keeps. Every caller gets an
 without any call site having to know how spend is totalled.
 
 **Nothing in this module is judge-specific**, which is why it sits beside
-``config.py`` rather than under ``src/eval/``. The four outcomes it tells apart
+``config.py`` rather than under ``src/eval/``. The three outcomes it tells apart
 are properties of calling a model through LangChain: a structured-output call on
 the product path fails to coerce exactly as a judge stage's does. The judge's
 own vocabulary — ``stage``-worded messages, ``JudgeResponseError``,
@@ -431,10 +431,16 @@ async def llm_call(
     first and the exception propagates unchanged, so nothing above this can tell
     the log is here.
 
-    The four statuses are told apart because they call for different reactions.
+    The three statuses are told apart because they call for different reactions.
     ``STRUCTURE_PROBLEM`` is a model that answered unusably — a prompt or a
-    channel problem. ``TIMEOUT`` and ``TRANSPORT_PROBLEM`` are the network or
-    the provider, and a run full of them says nothing about any model's output.
+    channel problem. ``TRANSPORT_PROBLEM`` is every invocation that raised, and
+    a run full of them says nothing about any model's output.
+
+    **Whether a raise was a timeout is not decided here** (#383). The row's
+    ``error_type`` holds the class's full name, and
+    :func:`src.db.error_types.failure_kind` reads it: a rule applied in a read
+    can be corrected over rows already written, and one applied here cannot.
+    :class:`~src.db.models.CallStatus` tells what happened when it was.
 
     **What the row's ``error_message`` holds is this tier's wording**, not a
     caller's. A judge stage re-raises as ``JudgeResponseError`` with the stage
@@ -505,13 +511,9 @@ async def llm_call(
             payload = await runnable.ainvoke(prompt)
     except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
         call_seconds = time.perf_counter() - started
-        # `TimeoutError` and `asyncio.TimeoutError` are the same class from
-        # Python 3.11, so one branch catches both. Everything else is transport:
-        # the distinction worth drawing is "we gave up waiting" against "it went
-        # wrong", and inventing finer categories from exception names would be
-        # guessing about libraries we do not control.
-        status = CallStatus.TIMEOUT if isinstance(exc, TimeoutError) else CallStatus.TRANSPORT_PROBLEM
-        await record(status, error=exc, error_message=str(exc))
+        # One status for every raise, whatever its type (#383); see the
+        # docstring for why the timeout question is left to a read.
+        await record(CallStatus.TRANSPORT_PROBLEM, error=exc, error_message=str(exc))
         raise
     call_seconds = time.perf_counter() - started
 
@@ -550,11 +552,10 @@ def llm_call_sync(
     claim of the form "everything that docstring says holds here" inherits
     whatever is wrong with the source, and one such sentence did (#454 review
     round 3). The timer stops before the write. A failed call is written and
-    then re-raised unchanged. The statuses are told apart by the same test,
-    ``isinstance(exc, TimeoutError)`` — which no timeout httpx or openai raises
-    passes, so ``TIMEOUT`` is unreachable on both paths until #383 is fixed.
-    With the log off nothing is built or written, though the storage layer is
-    still imported (module docstring). So does the row: it is
+    then re-raised unchanged. Every raise is written as ``TRANSPORT_PROBLEM``
+    with its class's full name, and neither body asks whether it was a timeout
+    (#383). With the log off nothing is built or written, though the storage
+    layer is still imported (module docstring). So does the row: it is
     built by the same :func:`~src.db.capture.recorder.build_call_row`, so a
     fresh tally is a real ``seam_matched = 0`` before the socket counts into
     it, and the deadline and timeout columns are written as that function
@@ -621,8 +622,7 @@ def llm_call_sync(
             payload = runnable.invoke(prompt)
     except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
         call_seconds = time.perf_counter() - started
-        status = CallStatus.TIMEOUT if isinstance(exc, TimeoutError) else CallStatus.TRANSPORT_PROBLEM
-        record(status, error=exc, error_message=str(exc))
+        record(CallStatus.TRANSPORT_PROBLEM, error=exc, error_message=str(exc))
         raise
     call_seconds = time.perf_counter() - started
 

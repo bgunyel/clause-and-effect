@@ -116,7 +116,7 @@ class CallStatus(Enum):
     How a logical call ended, as seen by the wrapper.
 
     **Nothing here is specific to the judge** — Bertan, 2026-08-26. Any model
-    call in this repository ends one of these four ways: the product path's
+    call in this repository ends one of these three ways: the product path's
     structured-output call can fail to coerce exactly as a judge stage's can,
     and both paths sit behind the same network. The vocabulary lives beside the
     column it is written into rather than beside any one caller.
@@ -124,8 +124,28 @@ class CallStatus(Enum):
     ``_PROBLEM`` on the two that would otherwise read as nouns for *parts of the
     system* rather than as *outcomes*. ``STRUCTURE`` and ``TRANSPORT`` name
     layers; ``STRUCTURE_PROBLEM`` and ``TRANSPORT_PROBLEM`` name what went wrong
-    in them, which is what a status column holds. ``TIMEOUT`` needs no suffix —
-    it is already an event and not a layer.
+    in them, which is what a status column holds.
+
+    **There is no** ``TIMEOUT``, **and there was one until 2026-12-22** (#383).
+    The four-value vocabulary was Bertan's, 2026-08-26. The wrapper chose the
+    member by ``isinstance(exc, TimeoutError)``. No client timeout that reaches
+    the wrapper from a call that does not stream is one, and none here streams;
+    nor is the ``CancelledError`` an outer deadline arrives as. So every real
+    timeout was written as ``TRANSPORT_PROBLEM`` and nothing failed. The
+    alternative was to keep the member and stop writing it. That was rejected
+    because a reader's ``status == CallStatus.TIMEOUT.value`` would go on
+    returning no rows, which reads as *nothing timed out*: the same silent
+    failure, moved into the read.
+    Without the member that read is an ``AttributeError``.
+
+    **What retiring it gives up.** The status alone no longer claims to say that
+    a call timed out; ask :func:`src.db.error_types.failure_kind` of the row's
+    ``error_type``. And the column is text, so a row written before the change
+    can still hold ``'TIMEOUT'``, from a bare ``TimeoutError`` raised inside the
+    runnable. Such a row is left as it is. A reader comparing strings sees a
+    status that is not ``OK``, which is right, but ``CallStatus("TIMEOUT")``
+    raises ``ValueError``. Nothing in ``src/`` or ``scripts/`` maps the column
+    back onto this enum, checked when the member was retired.
 
     Deliberately a plain ``Enum`` and **not** ``StrEnum``, so that writing
     ``.value`` is the only way to get the string and the discipline is the same
@@ -140,11 +160,13 @@ class CallStatus(Enum):
     # pydantic schema it was asked for. Also covers a model that answered in
     # prose instead of calling the tool at all, on the `tool_call_auto` path.
     STRUCTURE_PROBLEM = "STRUCTURE_PROBLEM"
-    TIMEOUT = "TIMEOUT"
-    # Anything that went wrong getting to the provider or back. A row with this
-    # status may sit on top of three upstream attempts, since `.with_retry`
-    # retries a raise; a STRUCTURE_PROBLEM row never does, because the
-    # coercion failure is reported in the payload rather than raised.
+    # The invocation raised, whatever it raised: a client's timeout, a
+    # cancellation (an outer deadline's or any other), a reset, an HTTP error
+    # the client turned into an exception, a bug inside the runnable.
+    # `error_type` says which, in full. A row with this status may sit on top of
+    # three upstream attempts, since `.with_retry` retries a raise; a
+    # STRUCTURE_PROBLEM row never does, because the coercion failure is reported
+    # in the payload rather than raised.
     TRANSPORT_PROBLEM = "TRANSPORT_PROBLEM"
 
 
@@ -338,6 +360,9 @@ class LlmCall(Base):
     # the content was empty or merely unparseable is still unknown because the
     # excerpt did not reach far enough.
     raw_output: Mapped[str | None] = mapped_column(Text)
+    # The raised exception's qualified class name, verbatim, by the rule and
+    # the function `llm_attempt.error_type` is written with (#383). A row
+    # written before that holds the bare `__name__`, `ReadTimeout`.
     error_type: Mapped[str | None] = mapped_column(String)
     error_message: Mapped[str | None] = mapped_column(Text)
 

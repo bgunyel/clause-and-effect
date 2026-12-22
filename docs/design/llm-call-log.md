@@ -455,7 +455,7 @@ that both halves of the project can reach, together with everything else in that
 module that encoded a fact about LangChain and OpenRouter rather than about the
 judge: `build_structured_llm` (renamed — nothing about it judges),
 `StructuredPayload`, `payload_from_tool_call`, `sum_costs`, `CallRecord`,
-`LlmResponse`, and the classification of the four statuses.
+`LlmResponse`, and the classification of the three statuses.
 `src/eval/sufficiency/llm.py` is now an adapter holding the judge's vocabulary:
 `JudgeResponseError`, `StageResponse`, and the `stage=` labels.
 
@@ -910,10 +910,17 @@ deadline in force goes on the call.
    stored as the name and never classified at write time, on `served_provider`'s
    directionality argument: a mapping applied in a read can be revised, and one
    applied in a write cannot.
-   [#383](https://github.com/bgunyel/clause-and-effect/issues/383) shows how a
-   write-time classification fails silently: `llm_call.status` cannot hold
-   `TIMEOUT`, because no timeout the stack raises is a `TimeoutError`. The
-   column joins the `llm_attempt` table in
+   [#383](https://github.com/bgunyel/clause-and-effect/issues/383) showed how a
+   write-time classification fails silently: until 2026-12-22 the wrapper wrote
+   `llm_call.status` as `TIMEOUT` when the exception was a `TimeoutError`, and
+   no client timeout that reaches the wrapper from a call that does not stream
+   is one, so every real timeout was written as `TRANSPORT_PROBLEM`. The status
+   was retired, `llm_call.error_type` now follows this same rule through the
+   same function
+   (`src/db/error_types.py`, `qualified_name`), and `failure_kind` beside it
+   draws the distinction in a read. It keeps a library's timeout, a cancellation
+   and anything else apart, and does not say whether a cancellation counts as a
+   timeout. The column joins the `llm_attempt` table in
    [#24](https://github.com/bgunyel/clause-and-effect/issues/24)'s replacement,
    and rides the same migration.
 
@@ -1349,8 +1356,12 @@ plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 src/db/
   engine.py          # async engine, session factory, the DB_URL gate
   counting.py        # the guard around counting a loss (#526); stdlib only
+  error_types.py     # the name an exception is stored under, and what a stored
+                     # name says about the failure (#383); stdlib only
   models/            # SQLAlchemy declarative models
   repos/             # the repository layer the rest of the code talks to
+  capture/           # the write side: contexts, recorder, response readers, socket patch
+  sweep.py           # the enrichment sweep (#436)
 ```
 
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
@@ -1361,9 +1372,10 @@ of them.
 
 ### The repository layer — `src/db/repos/`
 
-**Built 2026-08-26.** Three modules, and the split between the first two is what
-makes the layer checkable: `statements.py` builds SQLAlchemy Core constructs and
-never executes them, `call_log.py` executes them and carries the failure policy,
+**Built 2026-08-26**, as three modules; `reads.py` (#429) and `pin_read.py`
+(#430) came later and have sections of their own. One split is what makes the
+layer checkable: `statements.py` builds SQLAlchemy Core constructs and never
+executes them, `call_log.py` executes them and carries the failure policy,
 `ledger.py` counts the writes that landed and did not, and the reads that ran
 and did not. A repository that built and executed in one method could only be
 checked against a database; this way the SQL the log is
@@ -1623,14 +1635,15 @@ NOTHING`), so no entry point has to remember to open one.
 | `model`, `channel` | the config entry | `channel` is the `structured_output` mode |
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
-| `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TIMEOUT` / `TRANSPORT_PROBLEM` |
+| `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TRANSPORT_PROBLEM`, the last for every invocation that raised, a timeout included. A row written before 2026-12-22 can hold `TIMEOUT`, which is no longer in the vocabulary ([#383](https://github.com/bgunyel/clause-and-effect/issues/383)) |
 | `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432), floored at 0 with a warning ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)) |
 | `started_at` | wrapper | **departure 2** — places the call against the clock, not merely inside its run |
 | `generation_id`, `cost`, `finish_reason` | `response_metadata` | **what the caller believed** — the last attempt only |
 | `prompt_tokens`, `completion_tokens`, `reasoning_tokens` | `usage_metadata` | |
 | `prompt_sha256` | wrapper | see *what is not stored* |
 | `raw_output` | wrapper | failures only, **in full** |
-| `error_type`, `error_message` | wrapper | |
+| `error_type` | wrapper | the raised exception's qualified class name, verbatim, by `llm_attempt.error_type`'s rule; null on an `OK` call. A row written before 2026-12-22 holds the bare class name ([#383](https://github.com/bgunyel/clause-and-effect/issues/383)). `failure_kind` reads either |
+| `error_message` | wrapper | |
 | `metadata` | call site | JSONB, for whatever a site knows that has no column |
 | `seam_matched` | the socket, through the call's context | `NOT NULL` — requests matched while this call was active; 0 is a real zero, and `llm_server = 'openrouter' AND seam_matched = 0` is headerless ([#34](https://github.com/bgunyel/clause-and-effect/issues/34)) |
 | `outer_deadline_seconds` | `deadline_in_force` | the declared outer bound; null when declared none or undeclared, never 0 ([#385](https://github.com/bgunyel/clause-and-effect/issues/385)) |
