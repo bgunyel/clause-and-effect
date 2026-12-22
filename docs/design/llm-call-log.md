@@ -358,7 +358,8 @@ them. The same mechanism works unchanged on the synchronous product path.
 
 **An attempt row with a null call id is a feature, not a gap.** It means a
 request was made outside any wrapper — which is exactly the bypass that trap 8
-worries about, and this way the log reports it instead of missing it.
+worries about — or inside one whose own set-up failed (#491, §*Failure policy*),
+and this way the log reports it instead of missing it.
 
 ### The case is named by whoever iterates the inputs — `with_case`
 
@@ -875,7 +876,7 @@ deadline in force goes on the call.
    ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)). §*Failure
    policy* says where each kind of statement is counted.
 4. **What the row carries is every phase-1 column the request alone determines.**
-   - `call_id` comes from the contextvar, null outside a wrapper as for any
+   - `call_id` comes from the contextvar, null outside a call as for any
      attempt.
    - `seq`, `llm_server`, `started_at` and #26's `run_id` are recorded as on any
      attempt. `seq` is the call's own count of matched requests; outside a
@@ -2731,8 +2732,8 @@ Decided here, and flagged on the pull request rather than settled silently:
   counted in `n_no_commit` and blocks nothing.
 - **An orphan is its own count, and any orphan blocks a pass** (#474). An
   orphan is an attempt whose `call_id` matches no `llm_call` row, which
-  departure 3a allows and a failed call write leaves. It is not a bypass: the
-  wrapper ran. The pin read's inner join to the call used to drop it uncounted;
+  departure 3a allows and a failed call write leaves. It is not a bypass: it
+  names a call. The pin read's inner join to the call used to drop it uncounted;
   `scope_orphans` now counts it by run and slug, scope-wide like the bypass
   statement, and `orphan_clean` fails on any. The bypass read reports it as
   `Bypass.n_orphaned`, in no group and not in `n_attributed`. The trade: an

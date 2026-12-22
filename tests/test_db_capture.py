@@ -32,7 +32,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
@@ -1081,14 +1081,90 @@ def test_every_call_that_loses_its_row_says_so(wrapper, monkeypatch, caplog):
     assert [r.getMessage() for r in caplog.records] == [STORAGE_FAULTS["gate"][1]] * 2
 
 
-def test_an_interrupt_during_the_set_up_is_not_taken_for_a_storage_failure(
-    wrapper, monkeypatch
-):
-    """The guard is for ``Exception``: a Ctrl-C while the storage layer loads stops the run."""
-    def interrupted():
-        raise KeyboardInterrupt
+class _StorageDefect(Exception):
+    """
+    Derived from ``Exception`` and nothing narrower, so a guard that lists the
+    failures it expects lets this through whatever the list holds.
+    """
 
-    monkeypatch.setattr(engine_module, "is_enabled", interrupted)
+
+class _ModuleThatRaises(ModuleType):
+    """
+    A module that raises when ``wanted`` is imported from it. Only then: pytest
+    reads other attributes off loaded modules, and an interrupt raised at one of
+    those ends the session instead of failing a test.
+    """
+
+    def __init__(self, name, wanted, exc):
+        super().__init__(name)
+        self._wanted, self._exc = wanted, exc
+
+    def __getattr__(self, attribute):
+        if attribute == self._wanted:
+            raise self._exc
+        raise AttributeError(attribute)
+
+
+# What each import statement of the set-up reads first, and from which module.
+IMPORTED = {
+    "engine": ("src.db", "engine"),
+    "recorder": ("src.db.capture", "recorder"),
+    "context": ("src.db.capture.context", "call_context"),
+    "models": ("src.db.models", "CallStatus"),
+}
+
+
+def _step_raises(monkeypatch, step, exc):
+    """
+    Make one step of the wrappers' set-up raise ``exc``: an import, or the gate.
+    The gate is replaced whole, not broken through ``get_settings`` as
+    ``_gate_raises`` does: the redactor reads the settings too, so an interrupt
+    planted there is raised a second time by the warning, and a guard that
+    swallowed the first would pass.
+    """
+    if step == "gate":
+        def raising():
+            raise exc
+
+        monkeypatch.setattr(engine_module, "is_enabled", raising)
+    else:
+        module, wanted = IMPORTED[step]
+        monkeypatch.setitem(sys.modules, module, _ModuleThatRaises(module, wanted, exc))
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_a_set_up_failure_of_any_class_costs_the_row_and_not_the_call(
+    wrapper, monkeypatch, caplog, step
+):
+    """
+    ``STORAGE_FAULTS`` raises two classes, and a guard narrowed to those two
+    passed every test over it (#491's review, round 1). It let through the
+    likeliest gate failure, a setting that does not validate, which is a
+    ``ValueError``. Every step, because a guard split in two can be right about
+    the gate and narrow about the imports.
+    """
+    _step_raises(monkeypatch, step, _StorageDefect("a defect"))
+    parsed = _Parsed()
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        result = wrapper.call(_FakeRunnable(a_payload(parsed=parsed)))
+
+    assert result.value is parsed
+    assert wrapper.rows == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Call log: setting up a model call's row failed (_StorageDefect: a defect)."
+    ]
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_an_interrupt_during_the_set_up_is_not_taken_for_a_storage_failure(
+    wrapper, monkeypatch, step
+):
+    """
+    The guard is for ``Exception``: a Ctrl-C while the storage layer loads, or
+    while the gate is asked, stops the run.
+    """
+    _step_raises(monkeypatch, step, KeyboardInterrupt())
     runnable = _FakeRunnable(a_payload(parsed=_Parsed()))
 
     with pytest.raises(KeyboardInterrupt):

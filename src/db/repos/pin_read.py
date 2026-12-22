@@ -693,8 +693,10 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
 
 def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
     """
-    The attempts written outside any wrapper in the scope's runs, by run and
-    by the slug off the request body, the only model such an attempt can name.
+    The attempts in the scope's runs that name no call, by run and by the slug
+    off the request body, the only model such an attempt can name. Either no
+    wrapper was entered or the wrapper's own set-up failed
+    (:class:`~src.db.repos.reads.Bypass`).
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -715,8 +717,8 @@ def scope_orphans(run_ids: Collection[uuid.UUID]) -> Select:
 
     ``llm_attempt.call_id`` has no foreign key (departure 3a), and a call write
     that fails does not raise, so an attempt can name a call that is not there.
-    It is not a bypass, which is a null ``call_id``: the wrapper ran and its
-    write failed. Like a bypass it is read scope-wide and not by model, because
+    It is not a bypass, which is a null ``call_id``: this one names its call.
+    Like a bypass it is read scope-wide and not by model, because
     it has no ``llm_call.model`` to be filtered on, and the request body's slug
     is the only model it can name. The outer join to ``llm_call`` is on its
     primary key, so it cannot multiply an attempt.
@@ -854,8 +856,9 @@ class Admissibility:
       in scope has a routing request ``reads._only_of`` cannot read, an empty
       ``only`` among them. A null request is not one: it is another routing,
       which ``regime_uniform`` weighs (ADR 0009).
-    - ``bypass_clean``: no attempt in the scope's runs was written outside a
-      wrapper. Every bypass blocks; naming its cause is the caller's.
+    - ``bypass_clean``: no attempt in the scope's runs has a null ``call_id``.
+      Every bypass blocks; naming its cause, a wrapper never entered or one
+      whose own set-up failed (#491), is the caller's.
     - ``n_declared``: the cell reached exactly its declared n, and under a pin
       went no further.
     - ``cases_match``: the counted attempts' cases are the case list's first n,

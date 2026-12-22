@@ -690,7 +690,7 @@ def test_a_complete_attempt_names_every_column_the_schema_requires():
 
 def test_an_attempt_without_a_call_id_is_allowed():
     """
-    A null `call_id` means a request made outside any wrapper. That is how trap
+    A null `call_id` means a request made outside any call. That is how trap
     8 reports itself instead of hiding, so it must not be refused.
     """
     compiled = sql(statements.insert_attempt(an_attempt(call_id=None)))

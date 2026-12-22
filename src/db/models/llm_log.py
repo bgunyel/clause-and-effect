@@ -51,7 +51,8 @@ marked ``DEPARTURE`` at its column so it is easy to reverse:
     ``Base``, so the marker is in ``src/db/models/base.py`` rather than here.
 6.  ``llm_attempt`` gains ``run_id``. Not join convenience — **3a makes
     ``call_id`` nullable, so an attempt with no call has no path to its run at
-    all**, and those are exactly the rows written when the wrapper never ran.
+    all**, and those are exactly the rows written when no wrapper published a
+    call.
 
 **Five is not missing.** Departure 5 is the failure policy — the first failure
 of each kind is logged, not every failure — which is behaviour rather than a
@@ -422,7 +423,7 @@ class LlmAttempt(Base):
     )
 
     # DEPARTURE 3a. Nullable by design — a null means a request made outside any
-    # wrapper, which is how trap 8 reports itself instead of hiding.
+    # call, which is how trap 8 reports itself instead of hiding.
     #
     # Carrying **no foreign key** is the departure, and the reason is write
     # ordering. The socket writes this row while the request is in flight; the
@@ -436,8 +437,8 @@ class LlmAttempt(Base):
     call_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
     # DEPARTURE 6. Not join convenience: 3a makes `call_id` nullable, so an
     # attempt written outside any call has no path to its run at all — and
-    # those are exactly the rows the socket will write when the wrapper never
-    # ran, the ones a bypass count by `(entry_point, model)` most needs to
+    # those are exactly the rows the socket will write when no wrapper published
+    # a call, the ones a bypass count by `(entry_point, model)` most needs to
     # reach. Required, because the socket will always know the process's run.
     # Carries no foreign key for 3a's own reason: the socket opens the run
     # before its first attempt row (#432), but that open is a write like any

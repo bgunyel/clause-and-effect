@@ -31,8 +31,9 @@ between them; the same mechanism works unchanged on the synchronous product
 path, where there is one context and nothing to isolate.
 
 **An attempt row with a null call id is a feature.** It means a request was made
-outside any wrapper — the bypass trap 8 worries about — and this way the log
-reports it instead of missing it.
+outside any wrapper — the bypass trap 8 worries about — or inside one whose own
+set-up failed (#491, :func:`current_call`), and this way the log reports it
+instead of missing it.
 """
 from __future__ import annotations
 
