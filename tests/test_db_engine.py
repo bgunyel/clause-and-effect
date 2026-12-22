@@ -932,6 +932,67 @@ def test_accepted_trade_a_refused_connections_hint_is_withheld(
     assert engine_module.redact(given) == expected
 
 
+# `psycopg.connect('host=127.0.0.1,127.0.0.2 port=1,2 dbname=x user=x
+# connect_timeout=2')` with nothing listening, no engine. Captured 2026-12-23,
+# psycopg 3.3.10 (binary, libpq 180007). The first line is the **last**
+# attempt's error; every attempt is listed after it, that one included.
+SEVERAL_ADDRESSES_REFUSED = (
+    'connection failed: connection to server at "127.0.0.2", port 2 failed: '
+    "Connection refused\n"
+    "\tIs the server running on that host and accepting TCP/IP connections?\n"
+    "Multiple connection attempts failed. All failures were:\n"
+    "- host: '127.0.0.1', port: '1', hostaddr: '127.0.0.1': connection failed: "
+    'connection to server at "127.0.0.1", port 1 failed: Connection refused\n'
+    "\tIs the server running on that host and accepting TCP/IP connections?\n"
+    "- host: '127.0.0.2', port: '2', hostaddr: '127.0.0.2': connection failed: "
+    'connection to server at "127.0.0.2", port 2 failed: Connection refused\n'
+    "\tIs the server running on that host and accepting TCP/IP connections?"
+)
+# The same through an engine, SQLAlchemy 2.1.10, captured the same day:
+# `create_engine('postgresql+psycopg://x@/x?host=127.0.0.1:1&host=127.0.0.2:2',
+# hide_parameters=True, connect_args={'connect_timeout': 2}).connect()`.
+SEVERAL_ADDRESSES_REFUSED_WRAPPED = (
+    f"(psycopg.OperationalError) {SEVERAL_ADDRESSES_REFUSED}\n"
+    "(Background on this error at: https://sqlalche.me/e/21/e3q8)"
+)
+
+
+@pytest.mark.parametrize(
+    "captured,as_error,expected",
+    [
+        (
+            SEVERAL_ADDRESSES_REFUSED,
+            lambda text: _driver_error("psycopg.OperationalError", text),
+            'connection failed: connection to server at "127.0.0.2", port 2 failed: '
+            "Connection refused\n"
+            "[text after the main line withheld (#464)]",
+        ),
+        (
+            SEVERAL_ADDRESSES_REFUSED_WRAPPED,
+            lambda text: _sqlalchemy_error(text, OperationalError),
+            "(psycopg.OperationalError) connection failed: connection to server at "
+            '"127.0.0.2", port 2 failed: Connection refused\n'
+            "[text after the main line withheld (#464)]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/e3q8)",
+        ),
+    ],
+    ids=["driver", "wrapped"],
+)
+@pytest.mark.parametrize("as_exception", [False, True], ids=["text", "exception"])
+def test_accepted_trade_only_the_last_of_several_connection_attempts_is_kept(
+    db_url, captured, as_error, expected, as_exception
+):
+    """
+    **The accepted trade, and more than a hint** (#509, review). Where psycopg
+    made more than one attempt, every earlier one stands after the main line
+    and is cut. An earlier address that failed for another reason than the
+    last leaves no trace of that reason in the log.
+    """
+    db_url()
+    given = as_error(captured) if as_exception else captured
+    assert engine_module.redact(given) == expected
+
+
 @pytest.mark.parametrize("as_exception", [False, True], ids=["text", "exception"])
 def test_accepted_trade_a_value_with_a_newline_in_the_main_line_loses_its_tail(
     db_url, as_exception
@@ -1384,13 +1445,26 @@ _SPLIT_SECRETS = [
         "bad dsn postgresql://usr:secret@host.example:5432\n/db here",
         "bad dsn ",
     ),
+    # Quoted twice: the cut falls in the first quote, and it is that one the
+    # cut has to move back over.
+    (
+        _url_with("sec%0Aret"),
+        'password "sec\nret" rejected, retried "sec\nret"',
+        'password "',
+    ),
 ]
 
 
 @pytest.mark.parametrize(
     "raw,message,kept",
     _SPLIT_SECRETS,
-    ids=["encoded-password", "raw-password", "url", "url-split-after-the-port"],
+    ids=[
+        "encoded-password",
+        "raw-password",
+        "url",
+        "url-split-after-the-port",
+        "quoted-twice",
+    ],
 )
 @pytest.mark.parametrize("form", ["text", "plain", "wrapped", "fallback"])
 def testredact_moves_the_cut_back_to_the_start_of_a_secret_it_would_split(

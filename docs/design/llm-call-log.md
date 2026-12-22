@@ -3149,7 +3149,10 @@ match, and no number was spent.
   labels in the tests are SYNTHETIC, read from libpq's French and Turkish
   catalogs: no live error through an NLS libpq has been captured. The cost is
   diagnostic. psycopg's refused connection loses its second line, the hint
-  that asks whether the server is running. Given a string, a `StatementError`
+  that asks whether the server is running. Where psycopg made more than one
+  attempt, one for each address a host name resolves to, only the last
+  attempt's main line is left, and an earlier address that failed for another
+  reason is not logged. Given a string, a `StatementError`
   under `hide_parameters=True` loses its statement, and an error a
   Query-invoked autoflush raised loses the driver's main line, which stands
   behind SQLAlchemy's `detail` line; the exception, the form every caller

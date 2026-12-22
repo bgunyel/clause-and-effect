@@ -346,11 +346,15 @@ def redact(message: object) -> str:
     1. a main line whose quoted value holds a newline loses its tail;
     2. text that is not the server's loses everything after its first line,
        and ``redact`` is handed such text by the warm-ups, the run seam, the
-       structured-LLM diagnostic and the ledger. psycopg's refused connection
-       is ``connection failed: connection to server at "127.0.0.1", port 1
-       failed: Connection refused`` and then, on a second line, ``Is the
-       server running on that host and accepting TCP/IP connections?``, which
-       goes;
+       structured-LLM diagnostic and the ledger. **What goes can be a cause,
+       not only advice.** psycopg's refused connection is ``connection failed:
+       connection to server at "127.0.0.1", port 1 failed: Connection refused``
+       and then, on a second line, ``Is the server running on that host and
+       accepting TCP/IP connections?``, which goes. And where it made more
+       than one attempt, one for each address a host name resolves to, its
+       first line is the last attempt's error and every attempt is listed
+       below: only the last one's main line is left, so an earlier address
+       that failed for another reason is not logged;
     3. **as text only**, a ``StatementError`` under ``hide_parameters=True``
        loses its statement: of one, ``(builtins.ValueError) refused`` is what
        is left. Its trailer has no line the reading looks for, neither a
@@ -366,8 +370,8 @@ def redact(message: object) -> str:
        No SQLAlchemy 2.1.10 caller writes one.
 
     So the marker says "text after the main line" and not "server message
-    fields": it stands in for the hint of 2, the statement of 3 and the main
-    line of 4 as well.
+    fields": it stands in for the hint and the earlier attempts of 2, the
+    statement of 3 and the main line of 4 as well.
 
     **Also accepted, for string input only: a quoted value that spells one of
     SQLAlchemy's own lines** can pass for it, in three captured shapes
