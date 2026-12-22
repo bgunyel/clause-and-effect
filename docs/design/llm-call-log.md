@@ -1536,9 +1536,11 @@ is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
 statement's parameters and Postgres's detail fields
 ([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
-error line is kept, and any value it quotes with it. Three things still pass,
-each under *Known gaps*: that value, a value that spells SQLAlchemy's own
-lines, and a field whose label a non-English libpq translated. Which row
+error line is kept, and any value it quotes with it. Two things still pass,
+each under *Known gaps*: that value, and a field whose label a non-English
+libpq translated. A third, a value that spells SQLAlchemy's own lines, passes
+only where `redact` is given a string, which no caller in `src` does
+([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Which row
 failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
@@ -3135,16 +3137,18 @@ match, and no number was spent.
   $1: 'abc'`. A test pins that it survives, so this is a recorded trade and
   not a silent gap. The enrichment sweep logs its write failures by type
   only, so its `workspace_id` is not exposed to it.
-- **A value that spells SQLAlchemy's own lines can pass for them.** `redact`
-  finds where the server's text ends by reading the text, and Postgres quotes
-  a value raw, newlines included. Three shapes were captured in which a
-  value's forged `[SQL:` line or background link is kept, and what it
-  carries with it: a wrapped error with no statement (one at connect, COMMIT
-  or rollback, such as a deferred constraint, of which the schema has none),
-  and two driver errors SQLAlchemy did not wrap. `_withhold_bound_values`
-  names them and a test pins each; telling them apart needs the exception
-  rather than its text, which is
-  [#508](https://github.com/bgunyel/clause-and-effect/issues/508).
+- **A string that spells SQLAlchemy's own lines can pass for them.** Postgres
+  quotes a value raw, newlines included. Given an exception, `redact` asks it
+  where the server's text ends: a `StatementError`'s own lines stand around
+  its `args[0]`, its detail lines in front and the rest after, and any other
+  exception has none of its own
+  ([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Given a
+  string it still reads the text, and three shapes were captured in which a
+  value's forged `[SQL:` line or background link is kept, and what it carries
+  with it: a wrapped error with no statement (one at connect, COMMIT or
+  rollback, such as a deferred constraint, of which the schema has none), and
+  two driver errors SQLAlchemy did not wrap. `_withhold_from_text` names
+  them and a test pins each. Every caller in `src` passes the exception.
 - **A translated field label is not cut.** `redact` matches libpq's English
   labels. libpq translates them on the client, through gettext, so a libpq
   built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
