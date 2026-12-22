@@ -701,10 +701,12 @@ standard library.
   *Call log: setting up the run failed (…)*, yields `False`, warms up and
   installs nothing and does nothing at exit — and the body runs, so an entry
   point that never calls a model does not depend on the storage layer
-  importing. One that does call a model runs too, unlogged: `llm_call` and
-  `llm_call_sync` import the same layer and ask the same gate behind the same
-  guard (#491), so each call logs one warning, *Call log: setting up a model
-  call's row failed (…)*, and is made as with the log off. Then the warm-up;
+  importing. One that does call a model runs too, unlogged while the fault
+  lasts: `llm_call` and `llm_call_sync` import the same layer and ask the same
+  gate behind the same guard (#491), so each call logs one warning, *Call log:
+  setting up a model call's row failed (…)*, and is made as with the log off. If
+  the fault clears mid-run, the calls after it are logged, under a run that no
+  exit finishes or reports (#562). After a set-up that worked, the warm-up;
   then `socket_patch.install()` **if
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit
@@ -1549,8 +1551,9 @@ storage layer does not import, or the gate raises, `llm_call` and
 `llm_call_sync` warn once per call and make the call unlogged. The ledger may be
 the module that did not import, so nothing counts these calls, and the lines are
 the total. No call row is written. If only the recorder failed to import, the
-socket patch is on and still writes the call's attempt rows, with a null
-`call_id`, so the bypass count includes them. **The exit report then reads as
+seam's set-up succeeds, and the socket patch, unless the entry point opted out of
+it, still writes the call's attempt rows, with a null `call_id`, so the bypass
+count includes them. **The exit report then reads as
 complete.** Its ledger line counts the writes that were attempted, and these
 call rows never were: three model calls that lost all three rows reported *5 of
 5 writes landed* (measured over a faked engine, on both seams). The

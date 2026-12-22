@@ -287,8 +287,9 @@ class LlmRun(Base):
     # `seam_matched` is what the patch *saw* against `COUNT(llm_attempt)`'s
     # what *landed*: `calls > 0, matched = 0` is blind,
     # `matched > 0, attempts = 0` is storage loss, `calls = 0, matched = 0` is
-    # no traffic. `calls = 0, matched > 0` is traffic with no call row: every
-    # call bypassed the wrapper, lost its row, or ran unlogged (#491).
+    # no traffic the patch matches, which is OpenRouter's only.
+    # `calls = 0, matched > 0` is traffic with no call row: every call bypassed
+    # the wrapper, lost its row, or ran unlogged (#491).
     # `seam_matched ≥ SUM(llm_call.seam_matched)`; the difference is matches
     # outside any call, whose attempts carry `call_id IS NULL`.
     seam_matched: Mapped[int | None] = mapped_column(Integer)

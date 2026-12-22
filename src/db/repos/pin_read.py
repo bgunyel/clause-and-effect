@@ -694,9 +694,8 @@ def pin_read_attempts(model: str, run_ids: Collection[uuid.UUID]) -> Select:
 def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
     """
     The attempts in the scope's runs that name no call, by run and by the slug
-    off the request body, the only model such an attempt can name. Either no
-    wrapper was entered or the wrapper's own set-up failed
-    (:class:`~src.db.repos.reads.Bypass`).
+    off the request body, the only model such an attempt can name. What can
+    cause one is under :class:`~src.db.repos.reads.Bypass`.
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -857,8 +856,8 @@ class Admissibility:
       ``only`` among them. A null request is not one: it is another routing,
       which ``regime_uniform`` weighs (ADR 0009).
     - ``bypass_clean``: no attempt in the scope's runs has a null ``call_id``.
-      Every bypass blocks; naming its cause, a wrapper never entered or one
-      whose own set-up failed (#491), is the caller's.
+      Every bypass blocks; naming its cause (:class:`~src.db.repos.reads.Bypass`)
+      is the caller's.
     - ``n_declared``: the cell reached exactly its declared n, and under a pin
       went no further.
     - ``cases_match``: the counted attempts' cases are the case list's first n,

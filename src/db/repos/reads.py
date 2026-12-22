@@ -444,7 +444,8 @@ class Bypass:
     size.
 
     **There are two causes, and the rows cannot tell them apart.** Either the
-    request was made outside any wrapper, or it was made inside one whose own
+    request was made outside any wrapper's context, which a plain thread started
+    inside a wrapper is too, or it was made inside one whose own
     set-up failed, which makes the call unlogged (#491, :mod:`src.llm.call`).
     The second logs one warning per call, *setting up a model call's row
     failed*, so look for it in the run's output before looking for a caller

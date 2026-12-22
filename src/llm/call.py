@@ -58,9 +58,10 @@ it landed at the first model call, after whatever ``main()`` had done.
   run whose storage layer is broken throughout.
 - **An attempt row can still be written, and it reads as a bypass.** When only
   :mod:`src.db.capture.recorder` fails to import, which the seam does not
-  import on entry, the socket patch goes on and writes the call's requests with
-  a null ``call_id``, there being no call context to read. The warning is what
-  tells such a row from a wrapper that was never entered. The exit report does
+  import on entry, the socket patch goes on, unless the entry point opted out
+  of it, and writes the call's requests with a null ``call_id``, there being no
+  call context to read. The warning is what tells such a row from a wrapper that
+  was never entered. The exit report does
   not: the ledger counts writes that were attempted, and this call's row never
   was, so its line reads *5 of 5 writes landed* over three calls that all lost
   their rows.
