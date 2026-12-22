@@ -319,10 +319,9 @@ def redact(message: object) -> str:
       ``str()`` carries ``DETAIL:`` and ``HINT:`` (``CONTEXT:`` is only its
       ``context`` attribute), and SQLAlchemy 2.1.4's asyncpg adapter builds
       the wrapper from ``exc.args[0]``, the main line alone. An unwrapped
-      asyncpg error is cut like psycopg's. Every shape but two was captured
-      from the drivers, not written from memory; the tests carry them as
-      literals with their provenance, and mark the two that are synthetic.
-      ``QUERY:`` is listed though no capture has it first — libpq wrote it
+      asyncpg error is cut like psycopg's. The drivers' shapes were captured,
+      not written from memory; the tests carry them as literals with their
+      provenance, and mark SYNTHETIC what is not a capture. ``QUERY:`` is listed though no capture has it first — libpq wrote it
       after ``LINE n:``, whose cut takes it — because a label left out can
       only leak, and one listed can only withhold more; a fixture marked
       synthetic is what tells the label from its removal. ``LINE n:`` is a

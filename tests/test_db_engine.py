@@ -288,8 +288,9 @@ def testredact_leaves_an_unrelated_message_alone(db_url, form):
 # --------------------------------------------------------------------------
 # Bound values — #464
 #
-# The fixtures are driver output, captured and pasted, never written from
-# memory, but for two marked SYNTHETIC that say why. Captured 2026-12-04
+# The captured fixtures are driver output, captured and pasted, never written
+# from memory; one that is not a capture is marked SYNTHETIC beside it. The
+# captures are from 2026-12-04
 # against a throwaway PostgreSQL 17.4 (Ubuntu 17.4-1.pgdg22.04+2) on
 # localhost, through SQLAlchemy 2.1.4 with psycopg 3.3.6 and asyncpg 0.32.0,
 # `hide_parameters=False` so the `[parameters: …]` line is in the text unless
@@ -1160,6 +1161,7 @@ def test_redact_does_not_raise_on_an_error_whose_attribute_access_raises(
     db_url, attribute, expected
 ):
     """
+    **SYNTHETIC — not captured.**
     ``redact`` runs inside exception handlers. ``args`` and ``detail`` are what
     the exception path reads, and where either fails the message is cut as
     though SQLAlchemy wrote none of it: nothing after the first field survives.
@@ -1224,6 +1226,8 @@ def test_redact_starts_the_trailer_after_the_detail_lines_in_front_of_it(
     db_url, details, in_front_kept
 ):
     """
+    **SYNTHETIC — composed** from PSYCOPG_RAISE and a ``detail`` line, which
+    SQLAlchemy's own ``add_detail`` renders; no one capture holds both.
     SQLAlchemy writes ``detail`` in front of ``args[0]``, so the trailer does
     not start at the length of ``args[0]``; and ``args[0]`` is looked for only
     past those lines, or a line quoting it would be taken for it.
@@ -1271,6 +1275,7 @@ def test_redact_looks_for_the_driver_text_rather_than_assuming_where_it_is(db_ur
 
 def test_redact_is_not_moved_by_a_parameter_that_repeats_the_driver_text(db_url):
     """
+    **SYNTHETIC — not captured.** The parameter is made up to repeat the text.
     The first occurrence past the ``detail`` lines is ``args[0]``. A later one
     can be a bound value: asyncpg's ``args[0]`` is one line, so a parameter's
     repr carries it unchanged, and an error stored in a column is such a value.
@@ -1353,6 +1358,7 @@ def test_redact_withholds_a_quoted_parameters_line_where_no_trailer_is_placed(
     db_url, args_0
 ):
     """
+    **SYNTHETIC — not captured.**
     The fallback cuts what the path for a driver's error cuts, the quoted
     parameters line included, and not the server's fields alone. Neither row's
     trailer can be placed: reading the first one's ``args`` raises, and the
