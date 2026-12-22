@@ -3149,9 +3149,13 @@ match, and no number was spent.
   labels in the tests are SYNTHETIC, read from libpq's French and Turkish
   catalogs: no live error through an NLS libpq has been captured. The cost is
   diagnostic. psycopg's refused connection loses its second line, the hint
-  that asks whether the server is running; and given a string, a
-  `StatementError` under `hide_parameters=True` loses its statement, which
-  the exception, the form every caller passes, keeps.
+  that asks whether the server is running. Given a string, a `StatementError`
+  under `hide_parameters=True` loses its statement, and an error a
+  Query-invoked autoflush raised loses the driver's main line, which stands
+  behind SQLAlchemy's `detail` line; the exception, the form every caller
+  passes, keeps both. A password or URL holding a newline would be split by
+  the cut and match neither replacement, so the cut moves back to where it
+  starts, and the rest of the main line goes too.
 - **A string that spells SQLAlchemy's own lines can pass for them.** Postgres
   quotes a value raw, newlines included. Given an exception, `redact` asks it
   where the server's text ends: a `StatementError`'s own lines stand around

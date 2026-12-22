@@ -356,10 +356,18 @@ def redact(message: object) -> str:
        is left. Its trailer has no line the reading looks for, neither a
        background link nor a parameters line, so the statement line and the
        hidden-parameters line are cut as the driver's. Given the exception,
-       #508's reading keeps both.
+       #508's reading keeps both;
+    4. **as text only**, an error a Query-invoked autoflush raised loses the
+       driver's main line, server fields or none: SQLAlchemy writes a
+       ``detail`` line in front of it, so that is the text's first line. Given
+       the exception, the main line is read from ``args[0]`` and kept;
+    5. a ``detail`` entry of more than one line is cut into, which loses the
+       driver's main line in both forms (:func:`_withhold_from_exception`).
+       No SQLAlchemy 2.1.10 caller writes one.
 
     So the marker says "text after the main line" and not "server message
-    fields": it stands in for the hint of 2 and the statement of 3 as well.
+    fields": it stands in for the hint of 2, the statement of 3 and the main
+    line of 4 as well.
 
     **Also accepted, for string input only: a quoted value that spells one of
     SQLAlchemy's own lines** can pass for it, in three captured shapes
@@ -373,6 +381,16 @@ def redact(message: object) -> str:
     trailer and the error's own background link. Only the exception handed in
     is read, not its ``__cause__`` or ``__context__``, which ``str()`` does
     not render.
+
+    **The password and the URL are stripped after the cut, not before it.**
+    Stripped first, a password that is part of one of SQLAlchemy's lines is
+    replaced there too: with the password ``meter``, ``[parameters: `` becomes
+    ``[para***s: ``, the parameters line is not found, and the bound values are
+    logged. So the cut is made first, **and where it would fall inside a
+    secret, it moves back to the secret's start** (:func:`_before_any_secret`).
+    Only a secret holding a newline can be split that way, and its first part
+    would match neither replacement. What follows it on the main line goes
+    with it.
 
     **Two gaps in stripping the password are open, and either can log it or
     part of it.** A percent-encoded password, quoted other than in the URL
@@ -400,27 +418,33 @@ def redact(message: object) -> str:
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: it could not be rendered as text>"
     try:
-        if isinstance(message, BaseException):
-            text_out = _withhold_from_exception(message, rendered)
-        else:
-            text_out = _withhold_from_text(rendered)
-    except Exception:  # noqa: BLE001 — a failure path's helper; see above
-        text_out = _keep_main_line(rendered)
-    try:
-        raw = raw_url()
+        secrets = _secrets(raw_url())
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: DB_URL unreadable, so it cannot be redacted>"
+    try:
+        if isinstance(message, BaseException):
+            text_out = _withhold_from_exception(message, rendered, secrets)
+        else:
+            text_out = _withhold_from_text(rendered, secrets)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        text_out = _keep_main_line(rendered, secrets)
+    for secret, stand_in in secrets:
+        text_out = text_out.replace(secret, stand_in)
+    return text_out
+
+
+def _secrets(raw: str) -> list[tuple[str, str]]:
+    """
+    What :func:`redact` strips out of a message, each with what stands for it:
+    the URL ``raw`` first, then its password. Empty with no URL configured.
+    """
     if not raw:
-        return text_out
-    if raw in text_out:
-        text_out = text_out.replace(raw, "<DB_URL>")
+        return []
     try:
         password = make_url(raw).password
-    except Exception:
+    except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
         password = None
-    if password:
-        text_out = text_out.replace(password, "***")
-    return text_out
+    return [(raw, "<DB_URL>")] + ([(password, "***")] if password else [])
 
 
 # SQLAlchemy's trailer, which it appends after the driver's text: the
@@ -448,7 +472,7 @@ _AFTER_MAIN_LINE_WITHHELD = "\n[text after the main line withheld (#464)]"
 _PARAMETERS_WITHHELD = "\n[parameters withheld (#464)]"
 
 
-def _withhold_from_text(text_in: str) -> str:
+def _withhold_from_text(text_in: str, secrets: list[tuple[str, str]]) -> str:
     """
     Cut what follows the main line, and SQLAlchemy's parameters, out of an
     exception's text. :func:`redact` says why; this says how, **where there is
@@ -491,10 +515,14 @@ def _withhold_from_text(text_in: str) -> str:
         split = -1  # an `[SQL:` that a quoted value spelled, not SQLAlchemy's
     if split < 0:
         split = end
-    return _keep_main_line(text_in[:split]) + _withhold_parameters(text_in[split:])
+    return _keep_main_line(text_in[:split], secrets) + _withhold_parameters(
+        text_in[split:]
+    )
 
 
-def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
+def _withhold_from_exception(
+    exc: BaseException, rendered: str, secrets: list[tuple[str, str]]
+) -> str:
     """
     :func:`_withhold_from_text`, told by the exception where its trailer
     starts, so that no marker is searched for to find it (#508).
@@ -530,7 +558,7 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
     too, the server's ``DETAIL`` text or ``None``.
     """
     if not isinstance(exc, StatementError):
-        return _keep_main_line(rendered)
+        return _keep_main_line(rendered, secrets)
     (driver_text,) = exc.args
     detail_ends, multiline_detail_starts = 0, None
     for line in exc.detail:
@@ -543,17 +571,39 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
         start if multiline_detail_starts is None else multiline_detail_starts
     )
     return (
-        _keep_main_line(rendered[:end], main_line_starts)
+        _keep_main_line(rendered[:end], secrets, main_line_starts)
         + _withhold_parameters(rendered[end:])
     )
 
 
-def _keep_main_line(body: str, main_line_starts: int = 0) -> str:
-    """Cut ``body`` after the line that starts at ``main_line_starts``, and say so."""
+def _keep_main_line(
+    body: str, secrets: list[tuple[str, str]], main_line_starts: int = 0
+) -> str:
+    """
+    Cut ``body`` after the line that starts at ``main_line_starts``, or before
+    a secret that cut would split, and say so.
+    """
     end = body.find("\n", main_line_starts)
     if end < 0:
         return body
-    return body[:end] + _AFTER_MAIN_LINE_WITHHELD
+    return body[: _before_any_secret(body, end, secrets)] + _AFTER_MAIN_LINE_WITHHELD
+
+
+def _before_any_secret(body: str, cut: int, secrets: list[tuple[str, str]]) -> int:
+    """
+    ``cut``, moved back until no secret starts before it and ends after it.
+
+    Repeated until nothing moves: a move made for one secret can land inside
+    another, as where the password's start is also the URL's end.
+    """
+    moved = True
+    while moved:
+        moved = False
+        for secret, _ in secrets:
+            start = body.find(secret, max(cut - len(secret) + 1, 0))
+            if 0 <= start < cut:
+                cut, moved = start, True
+    return cut
 
 
 def _withhold_parameters(trailer: str) -> str:

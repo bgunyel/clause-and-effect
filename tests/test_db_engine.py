@@ -1358,6 +1358,136 @@ def test_redact_does_not_raise_on_an_error_whose_attribute_access_raises(
     assert engine_module.redact(broken(driver_text, "SELECT 1", None, None)) == expected
 
 
+# --------------------------------------------------------------------------
+# A secret the cut would split (#509, review)
+# --------------------------------------------------------------------------
+
+
+def _url_with(password, after_the_port=""):
+    return f"postgresql://usr:{password}@host.example:5432{after_the_port}/db"
+
+
+# **SYNTHETIC — no driver has been seen to quote a secret holding a newline.**
+# Each row: the configured URL, the message, what is left of it.
+_SPLIT_SECRETS = [
+    # The newline percent-encoded in the URL: the parsed password holds it.
+    (_url_with("sec%0Aret"), 'password "sec\nret" rejected', 'password "'),
+    (_url_with("sec\nret"), 'password "sec\nret" rejected', 'password "'),
+    (
+        _url_with("sec\nret"),
+        "bad dsn postgresql://usr:sec\nret@host.example:5432/db here",
+        "bad dsn ",
+    ),
+    # The password is whole here: it is the URL the line break splits.
+    (
+        _url_with("secret", "\n"),
+        "bad dsn postgresql://usr:secret@host.example:5432\n/db here",
+        "bad dsn ",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "raw,message,kept",
+    _SPLIT_SECRETS,
+    ids=["encoded-password", "raw-password", "url", "url-split-after-the-port"],
+)
+@pytest.mark.parametrize("form", ["text", "plain", "wrapped", "fallback"])
+def testredact_moves_the_cut_back_to_the_start_of_a_secret_it_would_split(
+    db_url, raw, message, kept, form
+):
+    """
+    The cut falls at a newline, and a secret may hold one. Its first part would
+    match neither replacement, so the cut moves back to where the secret starts.
+    One row for each place the main line is cut: ``fallback`` is an exception
+    whose ``args`` cannot be read.
+    """
+    db_url(raw)
+    expected = f"{kept}\n[text after the main line withheld (#464)]"
+    given = message
+    if form == "plain":
+        given = RuntimeError(message)
+    elif form == "wrapped":
+        trailer = (
+            "\n[SQL: SELECT 1]\n"
+            "(Background on this error at: https://sqlalche.me/e/21/f405)"
+        )
+        given = _sqlalchemy_error(
+            f"(psycopg.ProgrammingError) {message}{trailer}",
+            ProgrammingError,
+            "SELECT 1",
+        )
+        expected = f"(psycopg.ProgrammingError) {expected}{trailer}"
+    elif form == "fallback":
+        broken = type(
+            "Broken",
+            (StatementError,),
+            {
+                "args": property(_raising_attribute, lambda self, value: None),
+                "__str__": lambda self: message,
+            },
+        )
+        given = broken(message, None, None, None)
+    assert engine_module.redact(given) == expected
+
+
+def testredact_moves_the_cut_again_where_the_first_move_splits_another_secret(db_url):
+    """
+    **SYNTHETIC, and contrived.** The URL ends where the message's line does,
+    and the password, ``b\\nx``, starts on the URL's last character. Moving the
+    cut back to the password's start splits the URL, which would then keep all
+    but that character, the percent-encoded password with it.
+    """
+    db_url("postgresql://usr:b%0Ax@host.example/db")
+    assert engine_module.redact(
+        "postgresql://usr:b%0Ax@host.example/db\nx rejected"
+    ) == "\n[text after the main line withheld (#464)]"
+
+
+def testredact_strips_a_password_that_ends_where_the_cut_falls(db_url):
+    """It is whole in what is kept, so it is replaced and not cut back to."""
+    db_url()
+    assert engine_module.redact("rejected hunter2\nDETAIL:  more") == (
+        "rejected ***\n[text after the main line withheld (#464)]"
+    )
+
+
+@pytest.mark.parametrize("as_exception", [False, True], ids=["text", "exception"])
+def testredact_withholds_bound_values_under_a_password_that_is_part_of_a_marker(
+    db_url, as_exception
+):
+    """
+    **SYNTHETIC — not captured.** The other direction: stripped before the cut,
+    the password ``meter`` turns ``[parameters: `` into ``[para***s: ``, the
+    line is not found and the bound value is logged. Stripped after, it reaches
+    only the marker ``redact`` wrote.
+    """
+    db_url(_url_with("meter"))
+    captured = (
+        "(psycopg.ProgrammingError) refused meter\n"
+        "DETAIL:  detail quotes MARKER-v\n"
+        "[SQL: SELECT %(v)s]\n"
+        "[parameters: {'v': 'MARKER-v'}]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+    given = captured
+    if as_exception:
+        given = _sqlalchemy_error(
+            captured,
+            ProgrammingError,
+            "SELECT %(v)s",
+            {"v": "MARKER-v"},
+            hidden=False,
+        )
+    assert engine_module.redact(given) == (
+        "(psycopg.ProgrammingError) refused ***\n"
+        "[text after the main line withheld (#464)]\n"
+        "[SQL: SELECT %(v)s]\n"
+        "[para***s withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
 # A `Session`'s own words (`orm/session.py`, SQLAlchemy 2.1.10), the one
 # `add_detail` caller in that version. An autoflush over sqlite rendered them
 # as the first line of its `IntegrityError`, in front of `args[0]`.
@@ -1430,6 +1560,65 @@ def test_redact_starts_the_trailer_after_the_detail_lines_in_front_of_it(
     assert engine_module.redact(given) == (
         f"{in_front_kept}\n"
         "[text after the main line withheld (#464)]\n"
+        "[SQL: SELECT raise464(%(x)s)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+_RAISE_WITH_NO_SERVER_FIELD = (
+    "(psycopg.errors.RaiseException) raised for a reason\n"
+    "[SQL: SELECT raise464(%(x)s)]\n"
+    "[parameters: {'x': 'MARKER-x'}]\n"
+    "(Background on this error at: https://sqlalche.me/e/21/f405)"
+)
+
+
+_AUTOFLUSH_KEPT_LINES = (
+    f"({AUTOFLUSH_DETAIL})\n"
+    "(psycopg.errors.RaiseException) raised for a reason"
+)
+_MARKER_LINE = "\n[text after the main line withheld (#464)]"
+
+
+@pytest.mark.parametrize(
+    "captured,as_exception,kept",
+    [
+        (PSYCOPG_RAISE, False, f"({AUTOFLUSH_DETAIL}){_MARKER_LINE}"),
+        (PSYCOPG_RAISE, True, f"{_AUTOFLUSH_KEPT_LINES}{_MARKER_LINE}"),
+        (
+            _RAISE_WITH_NO_SERVER_FIELD,
+            False,
+            f"({AUTOFLUSH_DETAIL}){_MARKER_LINE}",
+        ),
+        # Nothing follows the main line, so nothing is cut and no marker stands.
+        (_RAISE_WITH_NO_SERVER_FIELD, True, _AUTOFLUSH_KEPT_LINES),
+    ],
+    ids=["fields-text", "fields-exception", "none-text", "none-exception"],
+)
+def test_accepted_trade_an_autoflush_error_given_as_text_loses_its_main_line(
+    db_url, captured, as_exception, kept
+):
+    """
+    **SYNTHETIC — composed** as in the test above. **The accepted trade, for
+    text only** (#509): the ``detail`` line stands in front of ``args[0]``, so
+    it is the text's first line, and the driver's main line goes with what
+    follows, server fields or none. The exception says where ``args[0]``
+    starts, and every caller in ``src`` passes it.
+    """
+    db_url()
+    given = f"({AUTOFLUSH_DETAIL})\n{captured}"
+    if as_exception:
+        given = _sqlalchemy_error(
+            captured,
+            ProgrammingError,
+            "SELECT raise464(%(x)s)",
+            {"x": "MARKER-x"},
+            hidden=False,
+        )
+        given.add_detail(AUTOFLUSH_DETAIL)
+    assert engine_module.redact(given) == (
+        f"{kept}\n"
         "[SQL: SELECT raise464(%(x)s)]\n"
         "[parameters withheld (#464)]\n"
         "(Background on this error at: https://sqlalche.me/e/21/f405)"
