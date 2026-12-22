@@ -21,7 +21,6 @@ import asyncio
 import io
 import logging
 import sys
-import traceback
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1265,65 +1264,61 @@ def test_a_set_up_that_fails_still_leaves_every_register_it_reached_fresh(
     assert seen == [FRESH_AFTER[fault]]
 
 
-class _ModelThatAnswersNothing:
-    """A runnable that records being invoked. The trade is that it never is."""
+class _ModelThatAnswers:
+    """A runnable that records being invoked and answers ``"the answer"``."""
 
     def __init__(self, events):
         self._events = events
 
     def invoke(self, prompt):
         self._events.append("model")
+        return {"raw": None, "parsed": "the answer", "parsing_error": None}
 
     async def ainvoke(self, prompt):
-        self._events.append("model")
+        return self.invoke(prompt)
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
-def test_a_body_that_calls_a_model_still_raises_at_the_call(
+def test_a_body_that_calls_a_model_runs_it_unlogged_when_the_storage_layer_is_broken(
     enabled, events, monkeypatch, caplog, flavour
 ):
     """
-    The trade #451 makes, pinned (review round 1, G1): for an entry point that
-    calls a model, the storage layer's failure is moved, not removed. The seam
-    warns and runs the body, the body does its work, and its first model call
-    raises what entering used to, from the wrapper's own unguarded import,
-    before the model is invoked. Before #451 nothing had run. #491 owns the
-    wrappers, and flips this test.
+    The seam's guard (#451) and the wrappers' (#491) together, over one broken
+    storage layer: the seam warns and runs the body, the body does its work,
+    and its model call is made, warns and returns the model's answer. Between
+    the two issues the call raised instead, after the body's work was done.
 
     ``src.db.capture.context`` is the module broken because the set-up and both
     wrappers import it by name, so it fails both whatever this process has
     already imported.
     """
     monkeypatch.setitem(sys.modules, "src.db.capture.context", None)
-    model = _ModelThatAnswersNothing(events)
+    model = _ModelThatAnswers(events)
 
     def sync_main():
         with seam.call_log_run_sync() as verdict:
             events.append(("work", verdict))
-            llm_call_sync(model, "the prompt", model_params={"model": "m"})
+            return llm_call_sync(model, "the prompt", model_params={"model": "m"})
 
     async def async_main():
         async with seam.call_log_run() as verdict:
             events.append(("work", verdict))
-            await llm_call(model, "the prompt", model_params={"model": "m"})
+            return await llm_call(model, "the prompt", model_params={"model": "m"})
 
     with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
-        with pytest.raises(ModuleNotFoundError) as raised:
-            if flavour == "sync":
-                sync_main()
-            else:
-                asyncio.run(async_main())
+        response = sync_main() if flavour == "sync" else asyncio.run(async_main())
 
-    assert str(raised.value) == "import of src.db.capture.context halted; None in sys.modules"
-    assert any(
-        frame.filename.endswith("src/llm/call.py")
-        for frame in traceback.extract_tb(raised.value.__traceback__)
-    )
-    assert events == ["setup_logging", ("work", False)]
+    assert response.value == "the answer"
+    assert events == ["setup_logging", ("work", False), "model"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         (
             "WARNING",
             "Call log: setting up the run failed (ModuleNotFoundError: "
+            "import of src.db.capture.context halted; None in sys.modules).",
+        ),
+        (
+            "WARNING",
+            "Call log: setting up a model call's row failed (ModuleNotFoundError: "
             "import of src.db.capture.context halted; None in sys.modules).",
         ),
     ]

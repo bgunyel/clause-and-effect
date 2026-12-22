@@ -31,8 +31,9 @@ between them; the same mechanism works unchanged on the synchronous product
 path, where there is one context and nothing to isolate.
 
 **An attempt row with a null call id is a feature.** It means a request was made
-outside any wrapper — the bypass trap 8 worries about — and this way the log
-reports it instead of missing it.
+outside any wrapper — the bypass trap 8 worries about — or inside one whose own
+set-up failed (#491, :func:`current_call`), and this way the log reports it
+instead of missing it.
 """
 from __future__ import annotations
 
@@ -176,7 +177,9 @@ def current_call() -> CallContext | None:
 
     **``None`` is a real answer and the socket must record it as one**: a
     request made outside any wrapper writes an attempt row with a null
-    ``call_id``, which is how a bypassed wrapper reports itself.
+    ``call_id``, which is how a bypassed wrapper reports itself. A wrapper whose
+    own set-up failed publishes no call either, so its requests read the same;
+    it logs a warning per call (#491, :mod:`src.llm.call`).
     """
     return _current_call.get()
 
@@ -301,11 +304,13 @@ class ForgottenContext:
     adapter, so it is never counted.
 
     **A sibling of the contextvars, not a widened** ``WriteLedger``. The ledger
-    answers *are these all the rows?* — ``attempted == written + failed`` — and
+    answers *are these all the rows?* — ``attempted == written + failed``, for
+    every row a wrapper got as far as attempting (#491) — and
     a misattributed row that landed has no place in that sum. This answers *do
     the rows say what they claim?*, a different fact with a different reader,
     and it sits here because what it counts is that this module's contextvar
-    was never set.
+    was never set. It counts calls and not rows, so its line says *written* of
+    a call whose row was lost, too.
 
     **Every forgotten call is counted, and the first of each stage is also
     logged.** :meth:`observe` says when a call is its stage's first forgotten

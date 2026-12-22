@@ -403,7 +403,7 @@ def test_an_orphaned_attempt_is_counted_apart_from_the_attributed_and_the_bypass
     """
     An orphan names a call with no row (departure 3a, #474): a call write that
     failed, or one not yet made for a call in flight, which the rows cannot
-    tell apart. It is not a bypass, since its wrapper ran, so it is no group;
+    tell apart. It is not a bypass, since it names a call, so it is no group;
     and it did not have a call, so ``n_attributed`` does not count it. It is
     summed over entry point and slug, which the statement groups it by on the
     way.

@@ -432,8 +432,9 @@ def shape_attempts_per_call(
 @dataclass(frozen=True)
 class Bypass:
     """
-    Attempts written outside any wrapper, grouped by ``(entry_point, model)``,
-    with the attempts that had a call and the orphans counted beside them.
+    Attempts that name no call (a null ``call_id``), grouped by
+    ``(entry_point, model)``, with the attempts that had a call and the orphans
+    counted beside them.
 
     The gate on every other read: a bypassed call is real but invisible to the
     pin read, so a number taken while this is unexplained is a number over an
@@ -441,6 +442,14 @@ class Bypass:
     explanation, not a threshold, because a threshold is exactly where a
     systematic bypass hides (#7 §7). So every group is reported, whatever its
     size.
+
+    **There are two causes, and the rows cannot tell them apart.** Either the
+    request was made outside any wrapper's context, which a plain thread started
+    inside a wrapper is too, or it was made inside one whose own
+    set-up failed, which makes the call unlogged (#491, :mod:`src.llm.call`).
+    The second logs one warning per call, *setting up a model call's row
+    failed*, so look for it in the run's output before looking for a caller
+    that skipped the wrapper.
 
     - The **model** is ``llm_attempt.requested_slug``, the slug off the request
       body, and not ``llm_call.model``. A bypassed attempt has no call row, so
@@ -457,7 +466,7 @@ class Bypass:
 
     ``n_orphaned`` is the attempts that name a call with no row: ``call_id``
     set and no ``llm_call`` row to match it (departure 3a, #474). Such an
-    attempt is not a bypass, since its wrapper ran, so it is in no group; nor
+    attempt is not a bypass, since it names a call, so it is in no group; nor
     did it have a call, so it is not in ``n_attributed``. Each is counted in
     exactly one of the three.
 

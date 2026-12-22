@@ -25,16 +25,22 @@ than recomputed with ``hashlib``, and the status strings as ``"OK"`` rather than
 import asyncio
 import inspect
 import logging
+import os
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
+import src.db as db_package
+import src.db.capture as capture_package
 from src.db import engine as engine_module
 from src.db.capture import context as context_module
 from src.db.capture import recorder, response
@@ -909,6 +915,322 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, 
         call(_FakeRunnable(raises=raised))
     assert caught.value is raised
     assert current_call() is None
+
+
+# --------------------------------------------------------------------------
+# A storage layer that cannot be reached (#491): the call runs unlogged
+# --------------------------------------------------------------------------
+
+
+def _module_gone(module, package=None):
+    """
+    A storage fault: ``module`` cannot import. ``None`` in ``sys.modules``
+    makes the import raise though this process has long since loaded it.
+    ``from package import name`` reads the package's attribute first and never
+    gets as far as ``sys.modules``, so for a module imported that way the
+    attribute goes too.
+    """
+    def fault(monkeypatch):
+        if package is not None:
+            monkeypatch.delattr(package, module.rpartition(".")[2])
+        monkeypatch.setitem(sys.modules, module, None)
+    return fault
+
+
+def _gate_raises(monkeypatch):
+    """A storage fault that is not an import: the gate raises from the settings it reads."""
+    def unreadable():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+
+
+# Every step of the wrappers' set-up that can fail, in the order it runs, with
+# the one warning it logs. One row per statement inside the `try`, so moving
+# any of them out of the guard is a red test.
+STORAGE_FAULTS = {
+    "engine": (
+        _module_gone("src.db.engine", db_package),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.db.engine).",
+    ),
+    "recorder": (
+        _module_gone("src.db.capture.recorder", capture_package),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.db.capture.recorder halted; None in sys.modules).",
+    ),
+    "context": (
+        _module_gone("src.db.capture.context"),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.db.capture.context halted; None in sys.modules).",
+    ),
+    "models": (
+        _module_gone("src.db.models"),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.db.models halted; None in sys.modules).",
+    ),
+    "gate": (
+        _gate_raises,
+        "Call log: setting up a model call's row failed (RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>).",
+    ),
+}
+
+
+@pytest.fixture(params=list(STORAGE_FAULTS))
+def broken(request, wrapper, monkeypatch, caplog):
+    """
+    ``wrapper`` with one step of its storage set-up broken, on a log that is
+    otherwise **on**: with the gate shut, "nothing was written" would hold
+    whatever the wrapper did.
+    """
+    inject, warning = STORAGE_FAULTS[request.param]
+    inject(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+
+    def said():
+        return [(r.levelname, r.getMessage()) for r in caplog.records
+                if r.name.startswith("src.")]
+
+    return SimpleNamespace(call=wrapper.call, rows=wrapper.rows, warning=warning, said=said)
+
+
+def test_a_broken_storage_layer_costs_the_row_and_not_the_call(broken):
+    """
+    A logging failure never fails a judged call and is never silent (#491).
+    Before, the wrapper raised this failure in place of calling the model.
+    Unlogged means no call context either, as with the log off.
+    """
+    parsed = _Parsed()
+    runnable = _FakeRunnable(a_payload(parsed=parsed))
+
+    result = broken.call(runnable)
+
+    assert result.value is parsed
+    assert result.cost == 3.235e-05
+    assert runnable.seen_context is None
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+def test_a_call_that_raises_on_a_broken_storage_layer_raises_its_own_exception(broken):
+    """
+    The trap in the guard: a handler that names ``CallStatus`` before asking
+    whether the log is on raises ``UnboundLocalError`` here, in place of the
+    model's own failure. ``__context__`` is empty, so the traceback does not
+    present the log's failure as the call's cause.
+    """
+    raised = ConnectionError("reset by peer")
+
+    with pytest.raises(BaseException) as caught:
+        broken.call(_FakeRunnable(raises=raised))
+
+    assert caught.value is raised
+    assert raised.__context__ is None
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+@pytest.mark.parametrize(
+    ("payload", "message", "cost"),
+    [
+        (
+            None,
+            "the model returned no output at all. [no generation id was reported, "
+            "so this call cannot be matched against the provider's console; "
+            "cost not reported]",
+            None,
+        ),
+        (
+            a_payload(raw=a_message(content="I cannot answer that."),
+                      parsing_error="not valid JSON"),
+            "the model's output would not coerce into its schema ('not valid JSON'). "
+            "It returned: I cannot answer that.. "
+            "[generation gen-1787636121-eAEcEp3BID10rZPfqZgv; cost $0.000032]",
+            3.235e-05,
+        ),
+    ],
+    ids=["nothing", "prose"],
+)
+def test_an_unparseable_response_on_a_broken_storage_layer_raises_as_with_the_log_off(
+    broken, payload, message, cost
+):
+    """The second handler, which names a status of its own and has the same trap."""
+    with pytest.raises(LlmResponseError) as caught:
+        broken.call(_FakeRunnable(payload))
+
+    assert str(caught.value) == message
+    assert caught.value.cost == cost
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+def test_every_call_that_loses_its_row_says_so(wrapper, monkeypatch, caplog):
+    """
+    One warning per call and not per process: the ledger may be the module that
+    failed to import, so nothing counts these, and a warning that fell silent
+    after the first would leave the size of the loss unstated.
+    """
+    _gate_raises(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+        wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+
+    assert [r.getMessage() for r in caplog.records] == [STORAGE_FAULTS["gate"][1]] * 2
+
+
+class _StorageDefect(Exception):
+    """
+    Derived from ``Exception`` and nothing narrower, so a guard that lists the
+    failures it expects lets this through whatever the list holds.
+    """
+
+
+class _ModuleThatRaises(ModuleType):
+    """
+    A module that raises when ``wanted`` is imported from it. Only then: pytest
+    reads other attributes off loaded modules, and an interrupt raised at one of
+    those ends the session instead of failing a test.
+    """
+
+    def __init__(self, name, wanted, exc):
+        super().__init__(name)
+        self._wanted, self._exc = wanted, exc
+
+    def __getattr__(self, attribute):
+        if attribute == self._wanted:
+            raise self._exc
+        raise AttributeError(attribute)
+
+
+# What each import statement of the set-up reads first, and from which module.
+IMPORTED = {
+    "engine": ("src.db", "engine"),
+    "recorder": ("src.db.capture", "recorder"),
+    "context": ("src.db.capture.context", "call_context"),
+    "models": ("src.db.models", "CallStatus"),
+}
+
+
+def _step_raises(monkeypatch, step, exc):
+    """
+    Make one step of the wrappers' set-up raise ``exc``: an import, or the gate.
+    The gate is replaced whole, not broken through ``get_settings`` as
+    ``_gate_raises`` does: the redactor reads the settings too, so an interrupt
+    planted there is raised a second time by the warning, and a guard that
+    swallowed the first would pass.
+    """
+    if step == "gate":
+        def raising():
+            raise exc
+
+        monkeypatch.setattr(engine_module, "is_enabled", raising)
+    else:
+        module, wanted = IMPORTED[step]
+        monkeypatch.setitem(sys.modules, module, _ModuleThatRaises(module, wanted, exc))
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_a_set_up_failure_of_any_class_costs_the_row_and_not_the_call(
+    wrapper, monkeypatch, caplog, step
+):
+    """
+    ``STORAGE_FAULTS`` raises two classes, and a guard narrowed to those two
+    passed every test over it (#491's review, round 1). It let through the
+    likeliest gate failure, a setting that does not validate, which is a
+    ``ValueError``. Every step, because a guard split in two can be right about
+    the gate and narrow about the imports.
+    """
+    _step_raises(monkeypatch, step, _StorageDefect("a defect"))
+    parsed = _Parsed()
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+        result = wrapper.call(_FakeRunnable(a_payload(parsed=parsed)))
+
+    assert result.value is parsed
+    assert wrapper.rows == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Call log: setting up a model call's row failed (_StorageDefect: a defect)."
+    ]
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_an_interrupt_during_the_set_up_is_not_taken_for_a_storage_failure(
+    wrapper, monkeypatch, step
+):
+    """
+    The guard is for ``Exception``: a Ctrl-C while the storage layer loads, or
+    while the gate is asked, stops the run.
+    """
+    _step_raises(monkeypatch, step, KeyboardInterrupt())
+    runnable = _FakeRunnable(a_payload(parsed=_Parsed()))
+
+    with pytest.raises(KeyboardInterrupt):
+        wrapper.call(runnable)
+
+    assert runnable.seen_context == "not invoked"
+
+
+@pytest.mark.parametrize("module", ["sqlalchemy", "src.db.repos.ledger"])
+def test_the_measured_breakages_reach_neither_the_import_nor_the_call(module):
+    """
+    The two modes #491 was measured in, in a fresh interpreter, where the
+    storage layer has never been loaded and so fails the way a broken install
+    does. Importing the module succeeds, because nothing it imports at module
+    level reaches the storage layer; then each wrapper returns the model's
+    answer and re-raises the model's exception, warning once per call.
+    """
+    probe = f"""
+import sys
+sys.modules[{module!r}] = None
+import src.llm.call as call
+print("imported")
+import asyncio
+
+class Model:
+    def invoke(self, prompt):
+        if prompt == "raise":
+            raise ConnectionError("reset by peer")
+        return {{"raw": None, "parsed": "the answer", "parsing_error": None}}
+    async def ainvoke(self, prompt):
+        return self.invoke(prompt)
+
+def run(prompt, flavour):
+    if flavour == "sync":
+        return call.llm_call_sync(Model(), prompt, model_params={{}})
+    return asyncio.run(call.llm_call(Model(), prompt, model_params={{}}))
+
+for flavour in ("async", "sync"):
+    print(run("answer", flavour).value)
+    try:
+        run("raise", flavour)
+    except Exception as exc:
+        print(repr(exc))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        # No database to reach, whatever this machine's `.env` holds.
+        env={**os.environ, "DB_URL": ""},
+        capture_output=True, text=True,
+    )
+
+    assert result.stdout.splitlines() == [
+        "imported",
+        "the answer", "ConnectionError('reset by peer')",
+        "the answer", "ConnectionError('reset by peer')",
+    ], result.stderr
+    said = result.stderr.splitlines()
+    assert len(said) == 4, result.stderr
+    assert all(
+        line.startswith(
+            "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        )
+        and module in line
+        for line in said
+    ), result.stderr
 
 
 # --------------------------------------------------------------------------

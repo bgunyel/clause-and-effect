@@ -12,6 +12,11 @@ This module is the second rule. Without it the first one is just a bare
 ``except`` and the log becomes an instrument that reports 100% coverage of
 whatever happened to get through.
 
+**It counts what was attempted, so a row lost before that is outside it.** A
+model call whose wrapper could not import the recorder is one such (#491): the
+report can read complete without its row, and the wrapper's warning, one per
+call, is what says so (:mod:`src.llm.call`).
+
 **Reads are counted apart from writes** (#440). The acceptance reads and the
 sweep's working-set reads were booked through :meth:`WriteLedger.record_failed`,
 so a process that only read, and had one read of seven fail, reported "0 of 1

@@ -703,7 +703,7 @@ def test_an_attempt_references_its_call_without_a_foreign_key():
     implementation choice.
 
     The column stays nullable for the other reason: a null means a request made
-    outside any wrapper, which is how trap 8 reports itself instead of hiding.
+    outside any call, which is how trap 8 reports itself instead of hiding.
     """
     call_id = column(LlmAttempt, "call_id")
     assert list(call_id.foreign_keys) == []

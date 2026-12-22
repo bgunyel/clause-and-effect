@@ -31,17 +31,21 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   nothing at exit. No disabled line: a log that could not be set up was not
   switched off. Before #451 the failure propagated before ``main()`` ran, so an
   entry point that never calls a model — ``generate_chunks``, ``golden_qa`` —
-  failed on a storage layer it does not use. **The trade, for an entry point
-  that does call a model** (#451's review, round 1): the failure is moved, not
-  removed. ``llm_call`` and ``llm_call_sync`` import the same storage layer and
-  ask the same gate, unguarded, so the body's first model call raises what
-  entering used to — after the body has done whatever work comes before it,
-  where before #451 nothing had run. Guarding the wrappers is #491's, and
-  the yielded ``False`` is no way round it until then: it is also what every
-  clone with no ``DB_URL`` gets, and the seam exposes nothing that tells the
-  two apart, so an entry point that refused on it would refuse every unlogged
-  run, not only a broken one (#451's review round 2). ``test_a_body_that_calls_a_model_still_raises_at_the_call``
-  pins the raise, and #491 flips it. The warm-up is not guarded here, because it cannot
+  failed on a storage layer it does not use. **An entry point that does call a
+  model runs too, unlogged** (#491): ``llm_call`` and ``llm_call_sync`` import
+  the same storage layer and ask the same gate behind the same guard, so while
+  the fault lasts each model call warns once, through :func:`_failed`, and is
+  made. **The trade:** a paid run on a storage layer that stays broken goes to
+  its end with no row, where before #451 it stopped before it began, and the
+  warnings are all that says so. The
+  yielded ``False`` does not: it is also what every clone with no ``DB_URL``
+  gets, and the seam exposes nothing that tells the two apart, so an entry
+  point that refused on it would refuse every unlogged run, not only a broken
+  one (#451's review round 2).
+  ``test_a_body_that_calls_a_model_runs_it_unlogged_when_the_storage_layer_is_broken``
+  pins the pair. If the fault clears mid-run, the calls after it are logged,
+  under a run this seam does not finish (#562, and the ``finally`` bullet
+  below). The warm-up is not guarded here, because it cannot
   raise once the run is set up: the one step outside its own ``try`` that can
   is ``is_enabled()``, which has just answered, on settings that are
   ``lru_cache``'d; the rest are a clock, arithmetic and a log line whose
@@ -87,20 +91,23 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   be written — but with no row written their counts describe no row, and the
   warning ``stage_call`` logs on each stage's first is what a disabled run
   shows. Nor after a set-up
-  that failed (#451), where nothing can have been written either, by another
-  route: a storage layer that cannot import fails each writer's own import of
-  it, and a gate that raises fails each writer's own gate — the wrappers raise
-  at the call (the trade above), and a socket patch an earlier lifecycle left
+  that failed (#451), where nothing is written either while the fault lasts, by
+  another route: a storage layer that cannot import fails each writer's own
+  import of it, and a gate that raises fails each writer's own gate — the wrappers warn
+  and make the call unlogged (#491), and a socket patch an earlier lifecycle left
   on passes the request through untouched, counting a matched one's lost row
-  and warning once. The one exception is a reset that raised, and the resets
-  are in-memory counters: then the gate was never asked, and on an enabled log
-  the body's model calls, and a patch an earlier lifecycle left on, write rows
-  that no exit finishes or reports — under the earlier lifecycle's run row,
-  already finished, if the reset that raised was ``reset_run`` (review round
-  3, N13) — through an engine they build and no exit
+  and warning once. **Two cases are known that do write.** One is a reset that
+  raised, and the resets are in-memory counters: then the gate was never asked,
+  and on an enabled log the body's model calls, and a patch an earlier
+  lifecycle left on, write rows that no exit finishes or reports — under the
+  earlier lifecycle's run row, already finished, if the reset that raised was
+  ``reset_run`` (review round 3, N13) — through an engine they build and no exit
   disposes, so its pool is held until the process ends. Accepted rather than
   acted on, because acting on a partial set-up would mean an exit that guesses
-  which steps ran.
+  which steps ran. The other is a fault that clears while the body runs, such as
+  a setting that is corrected: every call tries the imports and the gate again,
+  so the calls after it write rows that no exit finishes or reports, through an
+  engine no exit disposes. What to do about that one is #562's.
 
 **``finish_run`` is the normal path's and never the ``finally``'s.** A run with
 no ``finished_at`` is a run that did not finish (``statements.finish_run``), and
@@ -422,7 +429,10 @@ def _report() -> None:
 
 def _failed(what: str, exc: Exception) -> None:
     """
-    A step of the seam failed: say so, redacted, and let the run go on.
+    A step of the seam failed: say so, redacted, and let the run go on. Also
+    how ``llm_call`` and ``llm_call_sync`` say that a call's own set-up failed
+    (#491), so the one redaction path that survives a broken storage layer is
+    written once for both.
 
     **Never raises, and so imports the redactor inside a guard** (#451). The
     redactor is ``src.db.engine``'s, and the failure being reported can be that

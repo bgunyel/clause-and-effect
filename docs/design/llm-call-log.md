@@ -358,7 +358,8 @@ them. The same mechanism works unchanged on the synchronous product path.
 
 **An attempt row with a null call id is a feature, not a gap.** It means a
 request was made outside any wrapper — which is exactly the bypass that trap 8
-worries about, and this way the log reports it instead of missing it.
+worries about — or inside one whose own set-up failed (#491, §*Failure policy*),
+and this way the log reports it instead of missing it.
 
 ### The case is named by whoever iterates the inputs — `with_case`
 
@@ -700,9 +701,12 @@ standard library.
   *Call log: setting up the run failed (…)*, yields `False`, warms up and
   installs nothing and does nothing at exit — and the body runs, so an entry
   point that never calls a model does not depend on the storage layer
-  importing. One that does now fails at its first model call instead, after
-  whatever work came before it, because `llm_call` and `llm_call_sync` import
-  the same layer and ask the same gate unguarded (#491). Then the warm-up;
+  importing. One that does call a model runs too, unlogged while the fault
+  lasts: `llm_call` and `llm_call_sync` import the same layer and ask the same
+  gate behind the same guard (#491), so each call logs one warning, *Call log:
+  setting up a model call's row failed (…)*, and is made as with the log off. If
+  the fault clears mid-run, the calls after it are logged, under a run that no
+  exit finishes or reports (#562). After a set-up that worked, the warm-up;
   then `socket_patch.install()` **if
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit
@@ -874,7 +878,7 @@ deadline in force goes on the call.
    ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)). §*Failure
    policy* says where each kind of statement is counted.
 4. **What the row carries is every phase-1 column the request alone determines.**
-   - `call_id` comes from the contextvar, null outside a wrapper as for any
+   - `call_id` comes from the contextvar, null outside a call as for any
      attempt.
    - `seq`, `llm_server`, `started_at` and #26's `run_id` are recorded as on any
      attempt. `seq` is the call's own count of matched requests; outside a
@@ -1540,6 +1544,22 @@ placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
+
+**One failure is logged every time: a model call whose own set-up failed**
+([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the
+storage layer does not import, or the gate raises, `llm_call` and
+`llm_call_sync` warn once per call and make the call unlogged. The ledger may be
+the module that did not import, so nothing counts these calls, and the lines are
+the total. No call row is written. If only the recorder failed to import, the
+seam's set-up succeeds, and the socket patch, unless the entry point opted out of
+it, still writes the call's attempt rows, with a null `call_id`, so the bypass
+count includes them. **The exit report then reads as
+complete.** Its ledger line counts the writes that were attempted, and these
+call rows never were: three model calls that lost all three rows reported *5 of
+5 writes landed* (measured over a faked engine, on both seams). The
+forgotten-context registers count judge calls and not rows, so their lines say
+*written* of these calls too. The warnings are the only thing in the run's
+output that says otherwise.
 
 **An interrupt that lands in a statement is counted once, and propagates**
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
@@ -2721,8 +2741,8 @@ Decided here, and flagged on the pull request rather than settled silently:
   counted in `n_no_commit` and blocks nothing.
 - **An orphan is its own count, and any orphan blocks a pass** (#474). An
   orphan is an attempt whose `call_id` matches no `llm_call` row, which
-  departure 3a allows and a failed call write leaves. It is not a bypass: the
-  wrapper ran. The pin read's inner join to the call used to drop it uncounted;
+  departure 3a allows and a failed call write leaves. It is not a bypass: it
+  names a call. The pin read's inner join to the call used to drop it uncounted;
   `scope_orphans` now counts it by run and slug, scope-wide like the bypass
   statement, and `orphan_clean` fails on any. The bypass read reports it as
   `Bypass.n_orphaned`, in no group and not in `n_attributed`. The trade: an
