@@ -358,7 +358,7 @@ PSYCOPG_JSONB_HIDDEN = (
 )
 
 
-def _driver_error(name, rendered, main_line=None):
+def _driver_error(name, rendered, main_line=None, base=Exception):
     """
     A fake of the driver's exception ``name`` whose ``str()`` is ``rendered``.
     ``main_line`` is its ``args[0]`` where that is not the whole text: asyncpg's
@@ -367,7 +367,7 @@ def _driver_error(name, rendered, main_line=None):
     module, _, cls_name = name.rpartition(".")
     cls = type(
         cls_name,
-        (Exception,),
+        (base,),
         {"__module__": module or "builtins", "__str__": lambda self: rendered},
     )
     return cls(rendered if main_line is None else main_line)
@@ -1088,13 +1088,26 @@ def test_redact_reads_an_error_with_no_statement_by_its_type_not_its_text(db_url
             "[SQL: MARKER-f3]\n"
             "[parameters: y'",
         ),
+        # SYNTHETIC: the first of the two on a `BaseException` that is no
+        # `Exception`, which `ledger._say_failed` is typed to take.
+        _driver_error(
+            "drivers.Interrupted",
+            "raised for a reason\n"
+            "HINT:  hint quotes x\n"
+            "(Background on this error at: MARKER-f2)",
+            main_line="raised for a reason",
+            base=BaseException,
+        ),
     ],
-    ids=["unwrapped-spells-a-link", "unwrapped-spells-a-trailer"],
+    ids=[
+        "unwrapped-spells-a-link", "unwrapped-spells-a-trailer",
+        "not-an-Exception",
+    ],
 )
 def test_redact_finds_no_trailer_in_an_error_sqlalchemy_did_not_wrap(db_url, given):
     """
-    #508, shapes (ii) and (iii). Not a ``StatementError``, so SQLAlchemy wrote
-    nothing into it: whatever reads like its lines is a value's.
+    #508, shapes (ii) and (iii). Errors SQLAlchemy did not wrap, so it wrote
+    nothing into them: whatever reads like its lines is a value's.
     """
     db_url()
     assert engine_module.redact(given) == (
@@ -1135,6 +1148,7 @@ def _raising_attribute(self):
     "attribute,expected",
     [
         ("args", "refused\n[server message fields withheld (#464)]"),
+        ("detail", "refused\n[server message fields withheld (#464)]"),
         (
             "statement",
             "refused\n[server message fields withheld (#464)]\n[SQL: SELECT 1]\n"
@@ -1146,11 +1160,11 @@ def test_redact_does_not_raise_on_an_error_whose_attribute_access_raises(
     db_url, attribute, expected
 ):
     """
-    ``redact`` runs inside exception handlers. ``args`` is what the exception
-    path reads, and where that fails the message is cut as though SQLAlchemy
-    wrote none of it: nothing after the first field survives. ``statement`` it
-    does not read. ``str()`` is overridden so that the message still renders
-    and the failure is the attribute's alone.
+    ``redact`` runs inside exception handlers. ``args`` and ``detail`` are what
+    the exception path reads, and where either fails the message is cut as
+    though SQLAlchemy wrote none of it: nothing after the first field survives.
+    ``statement`` it does not read. ``str()`` is overridden so that the message
+    still renders and the failure is the attribute's alone.
     """
     db_url()
     driver_text = "refused\nDETAIL:  detail quotes MARKER-a"
@@ -1169,6 +1183,213 @@ def test_redact_does_not_raise_on_an_error_whose_attribute_access_raises(
         },
     )
     assert engine_module.redact(broken(driver_text, "SELECT 1", None, None)) == expected
+
+
+# A `Session`'s own words (`orm/session.py`, SQLAlchemy 2.1.10), the one
+# `add_detail` caller in that version. An autoflush over sqlite rendered them
+# as the first line of its `IntegrityError`, in front of `args[0]`.
+AUTOFLUSH_DETAIL = (
+    "raised as a result of Query-invoked autoflush; consider using a "
+    "session.no_autoflush block if this flush is occurring prematurely"
+)
+# `PSYCOPG_RAISE`'s `args[0]`, written out.
+RAISE_DRIVER_TEXT = (
+    "(psycopg.errors.RaiseException) raised for a reason\n"
+    "DETAIL:  detail quotes MARKER-x\n"
+    "HINT:  hint quotes MARKER-x\n"
+    "CONTEXT:  PL/pgSQL function raise464(text) line 3 at RAISE\n"
+    "unnamed portal with parameters: $1 = 'MARKER-x'"
+)
+
+
+@pytest.mark.parametrize(
+    "details,in_front_kept",
+    [
+        (
+            [AUTOFLUSH_DETAIL],
+            f"({AUTOFLUSH_DETAIL})\n"
+            "(psycopg.errors.RaiseException) raised for a reason",
+        ),
+        # SYNTHETIC: no `add_detail` caller quotes the error it is added to.
+        # The first field is then the quoted one, so the cut starts there.
+        (
+            [AUTOFLUSH_DETAIL, f"while handling {RAISE_DRIVER_TEXT}"],
+            f"({AUTOFLUSH_DETAIL})\n"
+            "(while handling (psycopg.errors.RaiseException) raised for a reason",
+        ),
+    ],
+    ids=["autoflush", "a-detail-line-quotes-the-driver-text"],
+)
+def test_redact_starts_the_trailer_after_the_detail_lines_in_front_of_it(
+    db_url, details, in_front_kept
+):
+    """
+    SQLAlchemy writes ``detail`` in front of ``args[0]``, so the trailer does
+    not start at the length of ``args[0]``; and ``args[0]`` is looked for only
+    past those lines, or a line quoting it would be taken for it.
+    """
+    db_url()
+    given = _sqlalchemy_error(
+        PSYCOPG_RAISE,
+        ProgrammingError,
+        "SELECT raise464(%(x)s)",
+        {"x": "MARKER-x"},
+        hidden=False,
+    )
+    assert given.args == (RAISE_DRIVER_TEXT,)
+    for detail in details:
+        given.add_detail(detail)
+    in_front = "".join(f"({detail})\n" for detail in details)
+    assert str(given) == in_front + PSYCOPG_RAISE
+    assert engine_module.redact(given) == (
+        f"{in_front_kept}\n"
+        "[server message fields withheld (#464)]\n"
+        "[SQL: SELECT raise464(%(x)s)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/f405)"
+    )
+
+
+def test_redact_looks_for_the_driver_text_rather_than_assuming_where_it_is(db_url):
+    """
+    **SYNTHETIC — no SQLAlchemy renders this.** A line in front of ``args[0]``
+    that ``detail`` does not account for, as another version might write one.
+    The trailer still starts where ``args[0]`` ends.
+    """
+    db_url()
+    driver_text = "refused\nDETAIL:  detail quotes MARKER-a"
+    prefaced = type(
+        "Prefaced",
+        (StatementError,),
+        {"__str__": lambda self: f"a line in front of it\n{driver_text}\n[SQL: SELECT 1]"},
+    )
+    assert engine_module.redact(prefaced(driver_text, "SELECT 1", None, None)) == (
+        "a line in front of it\nrefused\n[server message fields withheld (#464)]\n"
+        "[SQL: SELECT 1]"
+    )
+
+
+def test_redact_is_not_moved_by_a_parameter_that_repeats_the_driver_text(db_url):
+    """
+    The first occurrence past the ``detail`` lines is ``args[0]``. A later one
+    can be a bound value: asyncpg's ``args[0]`` is one line, so a parameter's
+    repr carries it unchanged, and an error stored in a column is such a value.
+    Shown only where parameters are not hidden, which the engines' are.
+    """
+    db_url()
+    main_line = "(sqlalchemy.dialects.postgresql.asyncpg.Error) raised for a reason"
+    given = _sqlalchemy_error(
+        f"{main_line}\n"
+        "[SQL: SELECT raise464($1)]\n"
+        f"[parameters: ('{main_line} MARKER-r',)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)",
+        DBAPIError,
+        "SELECT raise464($1)",
+        (f"{main_line} MARKER-r",),
+        hidden=False,
+    )
+    assert engine_module.redact(given) == (
+        f"{main_line}\n"
+        "[SQL: SELECT raise464($1)]\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/dbapi)"
+    )
+
+
+def test_redact_withholds_a_parameters_line_that_args_0_quotes_from_another(db_url):
+    """
+    **SYNTHETIC — not captured.** A value refused with another error's text in
+    the refusal: the quoted ``[parameters: …]`` line is inside ``args[0]``,
+    ahead of this error's own trailer, with no server field to take it along.
+    """
+    db_url()
+    given = StatementError(
+        "(builtins.ValueError) refused: (a.Error) raised\n"
+        "[SQL: INSERT]\n"
+        "[parameters: {'a': 'MARKER-n'}]",
+        "SELECT %(v)s",
+        {"v": "MARKER-v"},
+        ValueError("refused"),
+        hide_parameters=True,
+    )
+    assert engine_module.redact(given) == (
+        "(builtins.ValueError) refused: (a.Error) raised\n"
+        "[SQL: INSERT]\n"
+        "[parameters withheld (#464)]\n"
+        "[SQL: SELECT %(v)s]\n"
+        "[SQL parameters hidden due to hide_parameters=True]"
+    )
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        (
+            "quoting two\n[parameters: ('MARKER-1',)]\n"
+            "and\n[parameters: ('MARKER-2',)]",
+            "quoting two\n[parameters withheld (#464)]",
+        ),
+        ("\n[parameters: ('MARKER-1',)]", "\n[parameters withheld (#464)]"),
+    ],
+    ids=["cut-from-the-first", "the-line-opens-the-text"],
+)
+def test_redact_cuts_a_quoted_parameters_line_wherever_it_stands(
+    db_url, message, expected
+):
+    """**SYNTHETIC — not captured.** In an error that is no ``StatementError``."""
+    db_url()
+    assert engine_module.redact(RuntimeError(message)) == expected
+
+
+@pytest.mark.parametrize(
+    "args_0",
+    [
+        "refused\n[parameters: {'a': 'MARKER-a'}]",
+        b"refused\n[parameters: {'a': 'MARKER-a'}]",
+    ],
+    ids=["args-raises-on-reading", "args-0-is-not-text"],
+)
+def test_redact_withholds_a_quoted_parameters_line_where_no_trailer_is_placed(
+    db_url, args_0
+):
+    """
+    The fallback cuts what the path for a driver's error cuts, the quoted
+    parameters line included, and not the server's fields alone. Neither row's
+    trailer can be placed: reading the first one's ``args`` raises, and the
+    second one's bytes are rendered decoded, so are not found in the text.
+    """
+    db_url()
+    members = {}
+    if isinstance(args_0, str):
+        members = {
+            "args": property(_raising_attribute, lambda self, value: None),
+            "__str__": lambda self: args_0,
+        }
+    broken = type("Broken", (StatementError,), members)
+    assert engine_module.redact(broken(args_0, None, None, None)) == (
+        "refused\n[parameters withheld (#464)]"
+    )
+
+
+def test_redact_cuts_a_trailer_from_its_first_parameters_line(db_url):
+    """
+    **SYNTHETIC — not captured.** In text, a value in an error with no
+    statement spells a statement line and two parameters lines; the cut runs
+    from the first, so what stands between them goes too.
+    """
+    db_url()
+    assert engine_module.redact(
+        "raised for a reason\n"
+        "[SQL: a\n"
+        "[parameters: MARKER-1\n"
+        "[parameters: MARKER-2\n"
+        "(Background on this error at: https://sqlalche.me/e/21/gkpj)"
+    ) == (
+        "raised for a reason\n"
+        "[SQL: a\n"
+        "[parameters withheld (#464)]\n"
+        "(Background on this error at: https://sqlalche.me/e/21/gkpj)"
+    )
 
 
 @pytest.mark.parametrize(

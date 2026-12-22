@@ -3139,8 +3139,9 @@ match, and no number was spent.
   only, so its `workspace_id` is not exposed to it.
 - **A string that spells SQLAlchemy's own lines can pass for them.** Postgres
   quotes a value raw, newlines included. Given an exception, `redact` asks it
-  where the server's text ends: a `StatementError`'s own lines follow its
-  `args[0]`, and any other exception has none
+  where the server's text ends: a `StatementError`'s own lines stand around
+  its `args[0]`, its detail lines in front and the rest after, and any other
+  exception has none of its own
   ([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Given a
   string it still reads the text, and three shapes were captured in which a
   value's forged `[SQL:` line or background link is kept, and what it carries

@@ -371,12 +371,13 @@ def redact(message: object) -> str:
     **Never raises, for** :func:`safe_target`'s reason — it runs inside
     exception handlers. That takes a guard on each step that runs code this
     module does not own: rendering the message, reading the exception's
-    attributes, reading the settings, parsing the URL. Where the attributes
-    cannot be read the message is cut as though SQLAlchemy wrote none of it,
+    attributes, reading the settings, parsing the URL. Where the trailer
+    cannot be placed, because an attribute raises or ``args[0]`` is not text in
+    the message, the message is cut as though SQLAlchemy wrote none of it,
     which can only withhold more. **The first was missing until #493**: an
-    exception whose ``__str__`` raises came out of here, and out of the callers that do not
-    guard the call. Such a message is withheld, because there is no text of it
-    to redact.
+    exception whose ``__str__`` raises came out of here, and out of the callers
+    that do not guard the call. Such a message is withheld, because there is no
+    text of it to redact.
     """
     try:
         rendered = str(message)
@@ -482,28 +483,40 @@ def _withhold_from_exception(exc: BaseException, rendered: str) -> str:
     :func:`_withhold_from_text`, told by the exception where its trailer
     starts, so that no marker is searched for to find it (#508).
 
-    SQLAlchemy renders a ``StatementError`` as ``args[0]``, which holds the
-    driver's whole text, and then appends what it writes itself: the statement
-    and parameters lines where there is a statement, and the background link
-    where there is a code. So the trailer starts where ``args[0]`` ends, with a
-    statement or without one, and ``statement`` itself is not read. Read off
-    ``StatementError._sql_message``: the tests build the real classes and
-    assert their ``str()`` against the captures, so a SQLAlchemy that renders
-    otherwise is seen there. Any other exception has no trailer: a driver's
-    error SQLAlchemy did not wrap is the driver's text throughout.
+    SQLAlchemy renders a ``StatementError`` as a ``(…)`` line for each entry of
+    its ``detail``, then ``args[0]``, which holds all of the driver's text that
+    ``str()`` carries, then what it writes after it: the statement line where
+    there is a statement, the parameters line, or the line saying they are
+    hidden, where that statement has parameters, and the background link where
+    there is a code. So the trailer starts where ``args[0]`` ends, with a
+    statement or without one, and ``statement`` itself is not read.
+
+    **``args[0]`` need not open the text**: a Query-invoked autoflush adds a
+    ``detail`` line in front of it (``Session._autoflush``, SQLAlchemy 2.1.10).
+    So it is searched for, from where the ``detail`` lines end, and one of them
+    that quoted ``args[0]`` is not taken for it. That one caller writes a
+    constant, so no error SQLAlchemy raises quotes it there.
+
+    Read off ``StatementError._sql_message``: the tests build the real classes
+    and assert their ``str()``, with a ``detail`` line and without, so a
+    SQLAlchemy that renders otherwise is seen there. Any other exception has no
+    trailer of its own: a driver's error SQLAlchemy did not wrap is the
+    driver's text throughout, and a trailer one quotes from another is cut.
     """
     if not isinstance(exc, StatementError):
         return _withhold_without_a_trailer(rendered)
     (driver_text,) = exc.args
-    end = rendered.index(driver_text) + len(driver_text)
+    detail_ends = sum(len(f"({line})\n") for line in exc.detail)
+    end = rendered.index(driver_text, detail_ends) + len(driver_text)
     return _withhold_without_a_trailer(rendered[:end]) + _withhold_parameters(rendered[end:])
 
 
 def _withhold_without_a_trailer(text_in: str) -> str:
     """
-    Cut text that holds no trailer of SQLAlchemy's own: from the first server
-    field to the end, and from a ``[parameters: …]`` line too, which an error
-    that quotes another's text can carry with no field in front of it.
+    Cut text that holds no trailer of SQLAlchemy's own, or one that could not
+    be placed: from the first server field to the end, and from a
+    ``[parameters: …]`` line too, which an error that quotes another's text can
+    carry with no field in front of it.
     """
     body = _cut_fields(text_in)
     quoted = body.find(_PARAMETERS)
