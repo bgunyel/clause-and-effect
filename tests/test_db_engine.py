@@ -179,8 +179,15 @@ def test_safe_target_survives_an_absent_url(db_url):
     assert safe_target() == "<no DB_URL>"
 
 
+class UnforeseenError(Exception):
+    """
+    Derives from ``Exception`` and from nothing narrower, so a guard driven with
+    it goes red when narrowed to a built-in subclass (#493's review).
+    """
+
+
 def _unreadable_settings():
-    raise RuntimeError("settings defect")
+    raise UnforeseenError("settings defect")
 
 
 def test_safe_target_survives_settings_that_cannot_be_read(monkeypatch):
@@ -205,7 +212,7 @@ class UnprintableError(RuntimeError):
     """An exception whose message cannot be rendered."""
 
     def __str__(self):
-        raise ValueError("str broke")
+        raise UnforeseenError("str broke")
 
 
 def test_redact_withholds_a_message_that_cannot_be_rendered(db_url):
@@ -217,6 +224,22 @@ def test_redact_withholds_a_message_that_cannot_be_rendered(db_url):
     db_url()
     assert engine_module.redact(UnprintableError(FAKE_URL)) == (
         "<message withheld: it could not be rendered as text>"
+    )
+
+
+def test_redact_survives_a_url_it_cannot_parse(db_url, monkeypatch):
+    """
+    #493's review: no test drove the guard around ``make_url``. With the URL
+    unparsed its password is not known, so only the URL as quoted is stripped.
+    """
+    db_url()
+
+    def unparseable(raw):
+        raise UnforeseenError(raw)
+
+    monkeypatch.setattr(engine_module, "make_url", unparseable)
+    assert engine_module.redact(f"could not connect to {FAKE_URL}") == (
+        "could not connect to <DB_URL>"
     )
 
 

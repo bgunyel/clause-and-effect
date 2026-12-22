@@ -23,7 +23,7 @@ import logging
 import sys
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
@@ -1020,6 +1020,13 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
 SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
 
 
+class UnforeseenError(Exception):
+    """
+    Derives from ``Exception`` and from nothing narrower, so a guard driven with
+    it goes red when narrowed to a built-in subclass (#493's review).
+    """
+
+
 def _cannot_import(module: str):
     """A set-up fault: ``None`` in ``sys.modules`` makes ``module``'s import raise, as a broken module would."""
     def fault(monkeypatch):
@@ -1035,9 +1042,39 @@ def _redactor_raises(monkeypatch):
     the defect's own could: it must not reach the line either.
     """
     def broken(message):
-        raise RuntimeError(f"redactor defect at {SECRET_URL}")
+        raise UnforeseenError(f"redactor defect at {SECRET_URL}")
 
     monkeypatch.setattr(engine_module, "redact", broken)
+
+
+def _redactor_import_raises(monkeypatch):
+    """
+    A redactor whose import raises something other than an ``ImportError``, as a
+    module that fails while executing does. The stand-in is in ``sys.modules``
+    only: ``from src.db import engine`` is answered from the package's
+    attribute, so just ``from src.db.engine import redact`` meets it.
+    """
+    def fails(name):
+        raise UnforeseenError(f"src.db.engine failed to execute, at {SECRET_URL}")
+
+    broken = ModuleType("src.db.engine")
+    broken.__getattr__ = fails
+    monkeypatch.setitem(sys.modules, "src.db.engine", broken)
+
+
+def _raises_import_error(module, name: str, named: str | None):
+    """
+    A fault that is a plain ``ImportError``, not the ``ModuleNotFoundError``
+    ``_cannot_import`` gives: what ``from m import x`` raises with no ``x``
+    (#451's review round 3, N12). ``named`` is its ``.name``; with ``None`` it
+    names no module.
+    """
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise ImportError(f"cannot import, at {SECRET_URL}", name=named)
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
 
 
 def _raises_attribute_error_naming(module, name: str):
@@ -1205,7 +1242,7 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
 
 
 # What the guard's warning says when the redactor cannot load: the module, when
-# the failure is an import and so has one to name, and nothing more otherwise.
+# the failure is an ImportError that names one, and nothing more otherwise.
 WITHHELD_FAULTS = {
     "an import": (
         _cannot_import("src.db.repos.ledger"),
@@ -1216,6 +1253,17 @@ WITHHELD_FAULTS = {
     "not an import": (
         _raises(context_module, "reset_run"),
         "Call log: setting up the run failed (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a plain ImportError": (
+        _raises_import_error(context_module, "reset_run", "src.db.models"),
+        "Call log: setting up the run failed (ImportError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.db.models).",
+    ),
+    "an ImportError naming no module": (
+        _raises_import_error(context_module, "reset_run", None),
+        "Call log: setting up the run failed (ImportError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
     # Since Python 3.10 an `AttributeError` carries `.name`, and it names no
@@ -1238,8 +1286,9 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     layer that cannot import can take the redactor down with it (#451). The
     warning still names the step and the exception's class, and withholds the
     message, which may quote ``DB_URL`` and cannot be redacted (#449's reason).
-    An ``ImportError`` names its module as well, which cannot quote the URL and
-    is the one thing #451's own case needs said (review round 1, N4).
+    An ``ImportError`` that names a module has it said as well: a module's name
+    cannot quote the URL and is the one thing #451's own case needs (review
+    round 1, N4).
     """
     inject, warning = WITHHELD_FAULTS[fault]
     inject(monkeypatch)
@@ -1263,17 +1312,29 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     assert not seam.entered()
 
 
+# A redactor that raises, at its call or at its import, and what the line then
+# says in the message's place.
+RAISING_REDACTORS = {
+    "its call": (_redactor_raises, "<message withheld: the redactor raised>"),
+    "its import": (_redactor_import_raises, "<message withheld: the redactor could not be loaded>"),
+}
+
+
+@pytest.mark.parametrize("redactor", list(RAISING_REDACTORS))
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_redactor_that_raises_withholds_the_message_and_never_raises(
-    enabled, events, monkeypatch, caplog, flavour
+    enabled, events, monkeypatch, caplog, flavour, redactor
 ):
     """
     #493: only the redactor's import was driven, so moving its call out of the
-    guard stayed green. The line says the redactor raised, and not that it
-    could not be loaded, because it did load.
+    guard stayed green. A redactor whose call raises is not said to be one that
+    could not be loaded, because it did load. Both faults raise
+    ``UnforeseenError``, so neither guard can be narrowed to the failure
+    expected of it.
     """
+    break_redactor, withheld = RAISING_REDACTORS[redactor]
     _raises(context_module, "reset_run")(monkeypatch)
-    _redactor_raises(monkeypatch)
+    break_redactor(monkeypatch)
 
     def body():
         events.append("body")
@@ -1284,12 +1345,9 @@ def test_a_redactor_that_raises_withholds_the_message_and_never_raises(
     assert verdict is False
     assert events == ["setup_logging", "body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
-        (
-            "WARNING",
-            "Call log: setting up the run failed (RuntimeError: "
-            "<message withheld: the redactor raised>).",
-        ),
+        ("WARNING", f"Call log: setting up the run failed (RuntimeError: {withheld})."),
     ]
+    assert SECRET_URL not in caplog.text
     assert not seam.entered()
 
 
@@ -1436,11 +1494,11 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
 # The runtime net's own failure: redacted, and once per process (#452)
 # --------------------------------------------------------------------------
 
-def _raises_quoting_the_url(module, name: str):
+def _raises_quoting_the_url(module, name: str, error: type[Exception] = RuntimeError):
     """A check fault: ``module.name`` raises with the URL and its password in the message."""
     def fault(monkeypatch):
         def broken(*args, **kwargs):
-            raise RuntimeError(f"could not connect to {SECRET_URL}; password hunter2 rejected")
+            raise error(f"could not connect to {SECRET_URL}; password hunter2 rejected")
 
         monkeypatch.setattr(module, name, broken)
     return fault
@@ -1448,9 +1506,9 @@ def _raises_quoting_the_url(module, name: str):
 
 def _redactor_cannot_import_either(check_fault):
     """
-    A check fault that is not an import, with the redactor's module gone too.
-    ``check_fault`` fails the check before it reaches ``src.db.engine``, so only the
-    handler's own import of the redactor meets the ``None``.
+    A check fault, with the redactor's module gone too. ``check_fault`` fails the
+    check before it reaches ``src.db.engine``, so only the handler's own import
+    of the redactor meets the ``None``.
     """
     def fault(monkeypatch):
         check_fault(monkeypatch)
@@ -1465,11 +1523,11 @@ class UnprintableError(RuntimeError):
         raise ValueError("str broke")
 
 
-def _redactor_raises_too(check_fault):
-    """A check fault, with a redactor that loads and whose call raises."""
+def _with_redactor(check_fault, redactor_fault):
+    """A check fault, with the redactor broken by ``redactor_fault`` as well."""
     def fault(monkeypatch):
         check_fault(monkeypatch)
-        _redactor_raises(monkeypatch)
+        redactor_fault(monkeypatch)
     return fault
 
 
@@ -1487,11 +1545,10 @@ def _raises_unprintable(monkeypatch):
 
 
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log, then three rows for the handler's edges: a
-# message `redact` cannot render, a redactor whose call raises, and a `.name` on
-# an exception that is not an import. The URL rows are redacted. The settings and
-# unprintable rows are withheld in `redact`'s own words, and the four rows whose
-# redactor cannot load or raises are withheld in `_failed`'s (#451, #493). The
+# with the one warning two builds log, then rows for the handler's edges, each
+# named for what it drives. The URL rows are redacted. The settings and
+# unprintable rows are withheld in `redact`'s own words, and a row whose
+# redactor cannot load or raises is withheld in `_failed`'s (#451, #493). The
 # `_entry_point` row fails after the main path has lowered the flag, so it does
 # not reach the handler's.
 SEAM_CHECK_FAULTS = {
@@ -1542,9 +1599,30 @@ SEAM_CHECK_FAULTS = {
         "<message withheld: it could not be rendered as text>).",
     ),
     "the redactor's call": (
-        _redactor_raises_too(_raises_quoting_the_url(seam, "entered")),
+        _with_redactor(_raises_quoting_the_url(seam, "entered"), _redactor_raises),
         "Could not check for the call log seam (RuntimeError: "
         "<message withheld: the redactor raised>).",
+    ),
+    "the redactor's import, no ImportError": (
+        _with_redactor(_raises_quoting_the_url(seam, "entered"), _redactor_import_raises),
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a check failure of no built-in kind": (
+        _raises_quoting_the_url(seam, "entered", UnforeseenError),
+        "Could not check for the call log seam (UnforeseenError: "
+        "could not connect to <DB_URL>; password *** rejected).",
+    ),
+    "a plain ImportError": (
+        _redactor_cannot_import_either(_raises_import_error(seam, "entered", "src.db.models")),
+        "Could not check for the call log seam (ImportError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.db.models).",
+    ),
+    "an ImportError naming no module": (
+        _redactor_cannot_import_either(_raises_import_error(seam, "entered", None)),
+        "Could not check for the call log seam (ImportError: "
+        "<message withheld: the redactor could not be loaded>).",
     ),
     "a .name that is not an import's": (
         _redactor_cannot_import_either(_raises_attribute_error_naming(seam, "entered")),
@@ -1573,7 +1651,8 @@ def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
     one line per process and no build (#452). The line names the exception's
     class and carries its message through ``redact``, as every other call-log
     failure line does; when the redactor cannot load or raises, the message is
-    withheld in ``_failed``'s words, and an ``ImportError`` names its module.
+    withheld in ``_failed``'s words. A redactor that cannot load has an
+    ``ImportError``'s module named, where it carries one.
 
     Two builds and one warning: before #452 the handler never lowered the flag,
     so a check failing for good warned on every build of a panel run.
