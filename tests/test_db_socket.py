@@ -2227,6 +2227,39 @@ def test_an_install_under_a_wrapper_that_hides_ours_wraps_again(rows):
     assert RUN.seam_matched == 2
 
 
+def test_a_replacement_that_names_ours_and_never_calls_it_reads_as_installed(rows):
+    """
+    The other residual ``_carries_mark`` states, under *The walk reads presence
+    in the chain, not presence on the call path* (#489), pinned so that it is a
+    decision and not a gap: a replacement that names our wrapper through
+    ``__wrapped__`` and never calls it reads as installed, the next install is
+    skipped, and a matched request writes no row, with nothing counted to say
+    so. If this goes green-to-red, the walk learned to tell the two apart, and
+    the docstring's acceptance should be revisited with it.
+    """
+    import functools
+
+    ours = httpx.Client.send
+    post_sync(Transport(ok))
+    assert len(rows) == 1  # the control: ours is on the call path until replaced
+    rows.clear()
+
+    @functools.wraps(ours, updated=())
+    def replacement(self, request, **kwargs):
+        return httpx.Response(202, request=request)
+
+    httpx.Client.send = replacement  # restored by `rows`' monkeypatch
+    assert socket_patch.installed() is True
+
+    socket_patch.install()
+    assert httpx.Client.send is replacement
+
+    assert post_sync(Transport(ok)).status_code == 202
+    assert rows == []
+    assert RUN.seam_matched == 1  # the control's; the lost request is not counted
+    assert LEDGER.failed == 0
+
+
 def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeypatch, caplog):
     """No row lost, so no ``LEDGER`` count — but not silent: one warning per process."""
     monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
@@ -2244,6 +2277,69 @@ def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeyp
         "quote a secret); it passes through uncounted, and further ones are "
         "logged at debug.",
     ]
+    assert LEDGER.failed == 0
+
+
+def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypatch, caplog):
+    """
+    #489: the flag was read and then set with no lock, so two sync clients on
+    two threads could both read it unset and both warn. The race is forced,
+    not hoped for: the first thread is held inside its read of the flag until
+    the second has *arrived*, which means one of two things. Either the second
+    found the lock held, or, where no lock excludes it, it has read the flag
+    unset too. No sleep decides which; the timeouts only end a hung run.
+    """
+    import threading
+
+    reading = threading.Event()
+    arrived = threading.Event()
+    real_lock = socket_patch._unmatched_gate_lock
+
+    class HeldUnset:
+        """The flag, unset, whose first reader waits for the second thread."""
+
+        def __bool__(self):
+            if reading.is_set():
+                arrived.set()
+            else:
+                reading.set()
+                arrived.wait(10)
+            return False
+
+    class ReportsContention:
+        """The module's own lock, saying when a thread finds it held."""
+
+        def __enter__(self):
+            if not real_lock.acquire(blocking=False):
+                arrived.set()
+                real_lock.acquire()
+
+        def __exit__(self, *exc_info):
+            real_lock.release()
+
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", HeldUnset())
+    monkeypatch.setattr(socket_patch, "_unmatched_gate_lock", ReportsContention())
+    _raise_from_the_settings(monkeypatch)
+    transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
+
+    first, second = (
+        threading.Thread(target=post_sync, args=(transport,), kwargs={"url": GROQ},
+                         name=name, daemon=True)
+        for name in ("first", "second")
+    )
+    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+        first.start()
+        assert reading.wait(10)
+        second.start()
+        first.join(20)
+        second.join(20)
+
+    assert arrived.is_set()
+    said = [r for r in caplog.records if r.name == "src.db.capture.socket_patch"]
+    assert sorted((r.threadName, r.levelname) for r in said) == [
+        ("first", "WARNING"), ("second", "DEBUG"),
+    ]
+    assert len(transport.seen) == 2
     assert LEDGER.failed == 0
 
 

@@ -186,6 +186,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -478,8 +479,10 @@ def _inject(request: httpx.Request) -> bool:
     )
 
 
-# Whether an unmatched request's raising gate has been warned about yet.
+# Whether an unmatched request's raising gate has been warned about yet, and the
+# lock its check-and-set runs under.
 _unmatched_gate_warned = False
+_unmatched_gate_lock = threading.Lock()
 
 
 def _say_unmatched_gate_failed(exc: Exception) -> None:
@@ -490,7 +493,9 @@ def _say_unmatched_gate_failed(exc: Exception) -> None:
     as lost writes. Never silent all the same, because this patch is a
     backstop that must not depend on its installer having asked the gate
     first. Once per process, since every unmatched request — Qdrant's — would
-    otherwise repeat it.
+    otherwise repeat it. The check-and-set is locked, because two sync clients
+    on two threads could otherwise both read the flag unset and both warn
+    (#489). Both lines are logged outside the lock, so no handler runs under it.
 
     **The exception's type is logged, never its message** (#488's review
     round 2, G4). The gate reads nothing but settings, and a settings error
@@ -500,10 +505,12 @@ def _say_unmatched_gate_failed(exc: Exception) -> None:
     only the DSN, and on this path it cannot read the DSN either.
     """
     global _unmatched_gate_warned
-    if _unmatched_gate_warned:
+    with _unmatched_gate_lock:
+        first = not _unmatched_gate_warned
+        _unmatched_gate_warned = True
+    if not first:
         logger.debug("Call log gate raised on an unmatched request: %s", type(exc).__name__)
         return
-    _unmatched_gate_warned = True
     logger.warning(
         "Call log gate raised on a request the socket does not capture (%s; its "
         "message is not logged, since a settings error can quote a secret); it "
@@ -865,6 +872,8 @@ def _carries_mark(send) -> bool:
     under-capture, the direction the class marker was rejected for. Accepted
     because nothing here builds one, and the chain is all a reader of the
     method can see without calling it.
+    ``test_a_replacement_that_names_ours_and_never_calls_it_reads_as_installed``
+    pins that residual.
     """
     for _ in range(_MAX_WRAPPED_DEPTH):
         if hasattr(send, _MARK):
