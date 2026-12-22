@@ -39,8 +39,8 @@ that calls a wrapper without entering the seam, which is a test or a bypass.
 
 **When that import fails, or the gate raises, the call runs unlogged** (#491).
 Each wrapper logs one warning naming the exception's class and then behaves as
-with the log off: no row, no call context, and the model's answer or exception
-goes to the caller unchanged. Until #491 the failure was raised in place of
+with the log off: no call row, no call context, and the model's answer or
+exception goes to the caller unchanged. Until #491 the failure was raised in place of
 calling the model; since #451 the entry-point seam survives the same failure, so
 it landed at the first model call, after whatever ``main()`` had done.
 
@@ -50,10 +50,17 @@ it landed at the first model call, after whatever ``main()`` had done.
   costs nothing and a broken storage layer cannot take it down.
   :mod:`src.llm.structured` restates the wording instead, because there the
   seam's own import is one of the steps being guarded.
-- **One warning per call, not per process.** The trade is a line per call on a
-  run whose storage layer is broken throughout. Nothing else counts these calls
-  — the ledger may be the module that did not import — so a warning that fell
-  silent after the first would leave the size of the loss unstated.
+- **One warning per call, not per process**, which is an exception to design
+  §*Failure policy*'s Departure 5: the first failure of a kind is logged and
+  the rest are counted. Nothing counts these calls — the ledger may be the
+  module that did not import — so a warning that fell silent after the first
+  would leave the size of the loss unstated. The trade is a line per call on a
+  run whose storage layer is broken throughout.
+- **An attempt row can still be written, and it reads as a bypass.** When only
+  :mod:`src.db.capture.recorder` fails to import, which the seam does not
+  import on entry, the socket patch goes on and writes the call's requests with
+  a null ``call_id``, there being no call context to read. The warning is what
+  tells such a row from a wrapper that was never entered.
 - **Only the set-up is guarded.** Once the gate has answered ``True``, building
   the context and writing the row belong to the recorder and the repositories.
 """
@@ -102,9 +109,9 @@ _EXCERPT_CHARS = 300
 _SET_UP_STEP = "setting up a model call's row"
 
 # The members of `CallStatus`, by name. The wrappers' handlers say how a call
-# ended before anything has asked whether the log is on, and when the storage
-# layer did not import there is no `CallStatus` to say it with (#491). `record`
-# looks the member up once it knows the log is on.
+# ended without asking whether the log is on, and when the storage layer did
+# not import there is no `CallStatus` to say it with (#491). `record` asks, and
+# only then looks the member up.
 _Status = Literal["OK", "STRUCTURE_PROBLEM", "TRANSPORT_PROBLEM"]
 
 
@@ -605,9 +612,9 @@ def llm_call_sync(
     built or written, though the storage layer's import is still tried; when it
     fails, or the gate raises, the call warns once and runs unlogged (#491,
     module docstring). The row is built by the same
-    :func:`~src.db.capture.recorder.build_call_row`, so a fresh tally is a real ``seam_matched = 0`` before the socket counts into
-    it, and the deadline and timeout columns are written as that function
-    writes them for the async path.
+    :func:`~src.db.capture.recorder.build_call_row`, so a fresh tally is a real
+    ``seam_matched = 0`` before the socket counts into it, and the deadline and
+    timeout columns are written as that function writes them for the async path.
 
     **That claim is held by one set of tests, not two.** Every wrapper test in
     ``tests/test_db_capture.py`` is parametrised over both functions, so a

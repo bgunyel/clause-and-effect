@@ -1542,6 +1542,15 @@ defect is also what makes the gate raise, and its count asked for both
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
 is never suppressed. Bertan's call, 2026-08-26.
 
+**One failure is logged every time: a model call whose own set-up failed**
+([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the
+storage layer does not import, or the gate raises, `llm_call` and
+`llm_call_sync` warn once per call and make the call unlogged. The ledger may be
+the module that did not import, so nothing counts these calls, and the lines are
+the total. No call row is written. If only the recorder failed to import, the
+socket patch is on and still writes the call's attempt rows, with a null
+`call_id`, so the bypass count includes them.
+
 **An interrupt that lands in a statement is counted once, and propagates**
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
 cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the

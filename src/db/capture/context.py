@@ -176,7 +176,9 @@ def current_call() -> CallContext | None:
 
     **``None`` is a real answer and the socket must record it as one**: a
     request made outside any wrapper writes an attempt row with a null
-    ``call_id``, which is how a bypassed wrapper reports itself.
+    ``call_id``, which is how a bypassed wrapper reports itself. A wrapper whose
+    own set-up failed publishes no call either, so its requests read the same;
+    it logs a warning per call (#491, :mod:`src.llm.call`).
     """
     return _current_call.get()
 
