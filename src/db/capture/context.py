@@ -304,11 +304,13 @@ class ForgottenContext:
     adapter, so it is never counted.
 
     **A sibling of the contextvars, not a widened** ``WriteLedger``. The ledger
-    answers *are these all the rows?* — ``attempted == written + failed`` — and
+    answers *are these all the rows?* — ``attempted == written + failed``, for
+    every row a wrapper got as far as attempting (#491) — and
     a misattributed row that landed has no place in that sum. This answers *do
     the rows say what they claim?*, a different fact with a different reader,
     and it sits here because what it counts is that this module's contextvar
-    was never set.
+    was never set. It counts calls and not rows, so its line says *written* of
+    a call whose row was lost, too.
 
     **Every forgotten call is counted, and the first of each stage is also
     logged.** :meth:`observe` says when a call is its stage's first forgotten

@@ -1550,7 +1550,13 @@ storage layer does not import, or the gate raises, `llm_call` and
 the module that did not import, so nothing counts these calls, and the lines are
 the total. No call row is written. If only the recorder failed to import, the
 socket patch is on and still writes the call's attempt rows, with a null
-`call_id`, so the bypass count includes them.
+`call_id`, so the bypass count includes them. **The exit report then reads as
+complete.** Its ledger line counts the writes that were attempted, and these
+call rows never were: three model calls that lost all three rows reported *5 of
+5 writes landed* (measured over a faked engine, on both seams). The
+forgotten-context registers count judge calls and not rows, so their lines say
+*written* of these calls too. The warnings are the only thing in the run's
+output that says otherwise.
 
 **An interrupt that lands in a statement is counted once, and propagates**
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
