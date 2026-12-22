@@ -61,15 +61,16 @@ logger = logging.getLogger(__name__)
 # Lowered once per process by `_warn_outside_the_seam`; see it.
 _warned_outside_the_seam = False
 
-# What the seam check's failure line says in place of a message it cannot
-# redact. `src.call_log_run._failed`'s words, restated rather than imported:
-# that module's import is the check's first step, so it can be what failed
-# (#452). `test_the_seam_checks_withheld_wording_matches_faileds` holds the two
-# to one literal.
+# What the seam check's failure line says in place of a message it has no
+# redacted text for. `src.call_log_run._failed`'s words, restated rather than
+# imported: that module's import is the check's first step, so it can be what
+# failed (#452). `test_the_seam_checks_withheld_wording_matches_faileds` holds
+# the two sides to the same literals.
 WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 WITHHELD_NO_REDACTOR_MODULE = (
     "<message withheld: the redactor could not be loaded>; the import named {name}"
 )
+WITHHELD_REDACTOR_RAISED = "<message withheld: the redactor raised>"
 
 
 def _warn_outside_the_seam() -> None:
@@ -119,12 +120,14 @@ def _warn_outside_the_seam() -> None:
     was not checked; ``test_a_seam_check_that_failed_once_silences_the_warning_for_good``
     pins it. Its message goes through
     :func:`~src.db.engine.redact`, as every other call-log failure line's does,
-    because a driver's error can quote ``DB_URL``. The redactor is imported
-    inside a guard, as :func:`src.call_log_run._failed` imports it (#451): the
-    failure being handled can be :mod:`src.db.engine` failing to import, and an
-    unguarded import would raise out of the handler. Then the message is
-    withheld in ``_failed``'s words, naming ``exc.name`` for an ``ImportError``
-    that carries one, and the exception's class is still named.
+    because a driver's error can quote ``DB_URL``. The redactor is imported and
+    called inside guards, as :func:`src.call_log_run._failed` does it (#451,
+    #493): the failure being handled can be :mod:`src.db.engine` failing to
+    import, and an unguarded import would raise out of the handler. Where there
+    is no redacted text the message is withheld in ``_failed``'s words, which
+    say whether the redactor could not be loaded or loaded and raised, naming
+    ``exc.name`` in the first case for an ``ImportError`` that carries one. The
+    exception's class is still named.
     """
     global _warned_outside_the_seam
     if _warned_outside_the_seam:
@@ -151,13 +154,16 @@ def _warn_outside_the_seam() -> None:
         _warned_outside_the_seam = True
         try:
             from src.db.engine import redact
-
-            detail = redact(exc)
         except Exception:  # noqa: BLE001 — a failure path's helper; see above
             name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
             detail = (
                 WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
             )
+        else:
+            try:
+                detail = redact(exc)
+            except Exception:  # noqa: BLE001 — a failure path's helper; see above
+                detail = WITHHELD_REDACTOR_RAISED
         logger.warning(
             "Could not check for the call log seam (%s: %s).", type(exc).__name__, detail
         )

@@ -39,6 +39,7 @@ from src.db import engine as engine_module
 from src.db.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
 from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
 from src.db.repos import call_log as call_log_module
+from src.db.repos import ledger as ledger_module
 from src.db.repos import statements
 
 # Same sentinel password as test_db_engine, for the same reason: it appears in
@@ -1221,6 +1222,30 @@ def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
         "counted, not logged."
     ]
     assert ledger.failures == {"ValueError": 1}
+
+
+def test_a_failure_whose_message_cannot_be_rendered_is_still_said_and_never_raises(caplog):
+    """
+    #493: the warning redacts the message itself, unguarded, so an exception
+    whose ``__str__`` raises came out of the repository's failure path, against
+    "Nothing in the call log raises". The guard is ``redact``'s, not this one's.
+    """
+
+    class Unprintable(RuntimeError):
+        def __str__(self):
+            raise ValueError("str broke")
+
+    with caplog.at_level(logging.WARNING):
+        ledger_module._say_failed(
+            "write", Unprintable(), "Unprintable", True, "llm_call", "host:5432/db",
+            withhold_message=False,
+        )
+
+    assert caplog.messages == [
+        "Call log write failed (llm_call) at host:5432/db — Unprintable: "
+        "<message withheld: it could not be rendered as text>. Further failures "
+        "of this kind are counted, not logged."
+    ]
 
 
 @pytest.mark.parametrize("fail_at", [{1, 2}, {1, 2, 3}], ids=["set-aside", "pass-lost"])
