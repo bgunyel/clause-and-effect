@@ -1014,10 +1014,43 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
     ]
 
 
+# A DSN with a password, as a driver's connection error quotes one. No current
+# path is known to put it in the seam's or the check's exception (#452); the
+# faults that carry it are stand-ins for the shape, not for a known failure.
+SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
+
+
 def _cannot_import(module: str):
     """A set-up fault: ``None`` in ``sys.modules`` makes ``module``'s import raise, as a broken module would."""
     def fault(monkeypatch):
         monkeypatch.setitem(sys.modules, module, None)
+    return fault
+
+
+def _redactor_raises(monkeypatch):
+    """
+    A redactor that imports and whose call raises. A fake, because the real
+    ``redact`` withholds an unprintable message itself since #493, so only a
+    defect in it reaches the guard on the call. Its message quotes the URL, as
+    the defect's own could: it must not reach the line either.
+    """
+    def broken(message):
+        raise RuntimeError(f"redactor defect at {SECRET_URL}")
+
+    monkeypatch.setattr(engine_module, "redact", broken)
+
+
+def _raises_attribute_error_naming(module, name: str):
+    """
+    A fault that carries ``.name`` and is not an ``ImportError``: since Python
+    3.10 an ``AttributeError`` does. Both guards name ``exc.name`` only for an
+    import, so this one is withheld plain (#492's review round 1, M5; #493).
+    """
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise AttributeError(f"{SECRET_URL} has no attribute", name="not_a_module")
+
+        monkeypatch.setattr(module, name, broken)
     return fault
 
 
@@ -1184,6 +1217,13 @@ WITHHELD_FAULTS = {
         "Call log: setting up the run failed (RuntimeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
+    # Since Python 3.10 an `AttributeError` carries `.name`, and it names no
+    # module (#493).
+    "a .name that is not an import's": (
+        _raises_attribute_error_naming(context_module, "reset_run"),
+        "Call log: setting up the run failed (AttributeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
 }
 
 
@@ -1218,6 +1258,36 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     assert events == ["setup_logging", "body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", warning),
+    ]
+    assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_redactor_that_raises_withholds_the_message_and_never_raises(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    #493: only the redactor's import was driven, so moving its call out of the
+    guard stayed green. The line says the redactor raised, and not that it
+    could not be loaded, because it did load.
+    """
+    _raises(context_module, "reset_run")(monkeypatch)
+    _redactor_raises(monkeypatch)
+
+    def body():
+        events.append("body")
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+        verdict = run_seam(flavour, body)
+
+    assert verdict is False
+    assert events == ["setup_logging", "body"]
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        (
+            "WARNING",
+            "Call log: setting up the run failed (RuntimeError: "
+            "<message withheld: the redactor raised>).",
+        ),
     ]
     assert not seam.entered()
 
@@ -1365,12 +1435,6 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
 # The runtime net's own failure: redacted, and once per process (#452)
 # --------------------------------------------------------------------------
 
-# A DSN with a password, as a driver's connection error quotes one. No current
-# path is known to put it in the check's exception (#452); the faults below that
-# carry it are stand-ins for the shape, not for a known failure.
-SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
-
-
 def _raises_quoting_the_url(module, name: str):
     """A check fault: ``module.name`` raises with the URL and its password in the message."""
     def fault(monkeypatch):
@@ -1394,19 +1458,26 @@ def _redactor_cannot_import_either(check_fault):
 
 
 class UnprintableError(RuntimeError):
-    """An exception whose message cannot be rendered: ``redact`` raises on it."""
+    """An exception whose message cannot be rendered."""
 
     def __str__(self):
         raise ValueError("str broke")
 
 
+def _redactor_raises_too(check_fault):
+    """A check fault, with a redactor that loads and whose call raises."""
+    def fault(monkeypatch):
+        check_fault(monkeypatch)
+        _redactor_raises(monkeypatch)
+    return fault
+
+
 def _raises_unprintable(monkeypatch):
     """
-    A check fault the redactor loads for and still cannot redact: ``redact``
-    calls ``str()`` outside its own guard, so the handler's guard must cover the
-    call and not only the import (#492's review round 1, R1-2). It carries the
-    URL in its args, so the row's leak checks can fail on a line that renders
-    the exception some other way, ``repr`` among them (round 2, R2-1).
+    A check fault whose message cannot be rendered: ``redact`` loads and
+    withholds it in its own words (#493). It carries the URL in its args, so the
+    row's leak checks can fail on a line that renders the exception some other
+    way, ``repr`` among them (#492's review round 2, R2-1).
     """
     def broken(*args, **kwargs):
         raise UnprintableError(SECRET_URL)
@@ -1414,25 +1485,14 @@ def _raises_unprintable(monkeypatch):
     monkeypatch.setattr(seam, "entered", broken)
 
 
-def _raises_attribute_error_naming(monkeypatch):
-    """
-    A check fault that carries ``.name`` and is not an ``ImportError``: since
-    Python 3.10 an ``AttributeError`` does. The handler names ``exc.name`` only
-    for an import, so this one is withheld plain (#492's review round 1, M5).
-    """
-    def broken(*args, **kwargs):
-        raise AttributeError(f"{SECRET_URL} has no attribute", name="not_a_module")
-
-    monkeypatch.setattr(seam, "entered", broken)
-
-
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log, then the handler's own guard: the
-# redactor's call failing, and a `.name` on an exception that is not an import.
-# The URL rows are redacted. The settings row is withheld in `redact`'s own
-# words, and the four rows whose redactor cannot load or cannot be called are
-# withheld in `_failed`'s (#451). The `_entry_point` row fails after the main
-# path has lowered the flag, so it does not reach the handler's.
+# with the one warning two builds log, then the handler's own guards: a message
+# `redact` cannot render, the redactor's call failing, and a `.name` on an
+# exception that is not an import. The URL rows are redacted. The settings and
+# unprintable rows are withheld in `redact`'s own words, and the four rows whose
+# redactor cannot load or raises are withheld in `_failed`'s (#451, #493). The
+# `_entry_point` row fails after the main path has lowered the flag, so it does
+# not reach the handler's.
 SEAM_CHECK_FAULTS = {
     "the seam's import": (
         _cannot_import("src.call_log_run"),
@@ -1475,15 +1535,18 @@ SEAM_CHECK_FAULTS = {
         "Could not check for the call log seam (RuntimeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
-    # The redactor loads and its call raises. The words are `_failed`'s and are
-    # wrong here, since the redactor did load: #493 owns them on both sides.
-    "the redactor's call": (
+    "an unprintable message": (
         _raises_unprintable,
         "Could not check for the call log seam (UnprintableError: "
-        "<message withheld: the redactor could not be loaded>).",
+        "<message withheld: it could not be rendered as text>).",
+    ),
+    "the redactor's call": (
+        _redactor_raises_too(_raises_quoting_the_url(seam, "entered")),
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor raised>).",
     ),
     "a .name that is not an import's": (
-        _redactor_cannot_import_either(_raises_attribute_error_naming),
+        _redactor_cannot_import_either(_raises_attribute_error_naming(seam, "entered")),
         "Could not check for the call log seam (AttributeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
@@ -1508,8 +1571,8 @@ def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
     The check sits on every model build's path, so its own failure must cost
     one line per process and no build (#452). The line names the exception's
     class and carries its message through ``redact``, as every other call-log
-    failure line does; when the redactor cannot load, the message is withheld
-    in ``_failed``'s words, and an ``ImportError`` names its module.
+    failure line does; when the redactor cannot load or raises, the message is
+    withheld in ``_failed``'s words, and an ``ImportError`` names its module.
 
     Two builds and one warning: before #452 the handler never lowered the flag,
     so a check failing for good warned on every build of a panel run.
@@ -1530,17 +1593,24 @@ def test_the_seam_checks_withheld_wording_matches_faileds():
     """
     The check restates ``_failed``'s withheld strings rather than importing
     them from the module whose import may be what failed (#452). Literals on
-    both sides: a drift in either turns this red.
+    both sides: a drift in either turns this red. Each side's constants are
+    collected by name, so one added to a side and not here is red too (#493).
     """
     from src.llm import structured
 
-    expected = (
-        "<message withheld: the redactor could not be loaded>",
-        "<message withheld: the redactor could not be loaded>; the import named {name}",
-    )
+    expected = {
+        "WITHHELD_NO_REDACTOR": "<message withheld: the redactor could not be loaded>",
+        "WITHHELD_NO_REDACTOR_MODULE": (
+            "<message withheld: the redactor could not be loaded>; the import named {name}"
+        ),
+        "WITHHELD_REDACTOR_RAISED": "<message withheld: the redactor raised>",
+    }
 
-    assert (structured.WITHHELD_NO_REDACTOR, structured.WITHHELD_NO_REDACTOR_MODULE) == expected
-    assert (seam.WITHHELD_NO_REDACTOR, seam.WITHHELD_NO_REDACTOR_MODULE) == expected
+    for module in (structured, seam):
+        assert {
+            name: value for name, value in vars(module).items()
+            if name.startswith("WITHHELD_")
+        } == expected, module.__name__
 
 
 def test_a_seam_check_that_failed_once_silences_the_warning_for_good(

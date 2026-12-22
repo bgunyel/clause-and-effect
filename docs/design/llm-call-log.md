@@ -1542,8 +1542,13 @@ lines, and a field whose label a non-English libpq translated. Which row
 failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
-([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
-is never suppressed. Bertan's call, 2026-08-26.
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). So is a
+message that cannot be rendered, an exception whose `__str__` raises: `redact`
+withholds it and does not raise, on the repository's failure path as in the
+warm-up
+([#493](https://github.com/bgunyel/clause-and-effect/issues/493)). The total is
+the number that matters, and it is never suppressed. Bertan's call,
+2026-08-26.
 
 **One failure is logged every time: a model call whose own set-up failed**
 ([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the

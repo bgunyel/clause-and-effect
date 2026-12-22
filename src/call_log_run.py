@@ -225,6 +225,7 @@ WITHHELD_NO_REDACTOR = "<message withheld: the redactor could not be loaded>"
 WITHHELD_NO_REDACTOR_MODULE = (
     "<message withheld: the redactor could not be loaded>; the import named {name}"
 )
+WITHHELD_REDACTOR_RAISED = "<message withheld: the redactor raised>"
 
 _DEPTH = 0
 _VERDICT = False
@@ -434,28 +435,39 @@ def _failed(what: str, exc: Exception) -> None:
     (#491), so the one redaction path that survives a broken storage layer is
     written once for both.
 
-    **Never raises, and so imports the redactor inside a guard** (#451). The
-    redactor is ``src.db.engine``'s, and the failure being reported can be that
-    module failing to import; unguarded, the warning would raise out of the
-    ``except`` that called it. Then the message is withheld, for
-    :func:`~src.db.engine.redact`'s own reason when it cannot read settings:
-    a message that may quote ``DB_URL`` cannot be let through unredacted. The
-    step and the exception's class are still named, and for an ``ImportError``
-    so is ``exc.name`` (#451's review round 1, N4), worded as the module the
-    failing import named, because that is all it is: the module that could
-    not load for a ``ModuleNotFoundError``, but for ``from m import x`` with no
-    ``x`` it is ``m``, which loaded (review round 3, N12). That is #451's own
-    case, it is a module's name and cannot quote the URL, and without it the
-    warning says an import failed
-    and not which.
+    **Never raises, and so imports and calls the redactor inside guards**
+    (#451). The redactor is ``src.db.engine``'s, and the failure being reported
+    can be that module failing to import; unguarded, the warning would raise out
+    of the ``except`` that called it. Where there is no redacted text the message
+    is withheld, for :func:`~src.db.engine.redact`'s own reason when it cannot
+    read settings: a message that may quote ``DB_URL`` cannot be let through
+    unredacted. The step and the exception's class are still named.
+
+    **Two guards, so the line says which failed** (#493): a redactor that could
+    not be imported, and one that was imported and raised. ``redact`` withholds
+    what it cannot render rather than raising, so only a defect in it reaches
+    the second guard. With one guard over both, the line said the redactor could
+    not be loaded when it had loaded.
+
+    For an ``ImportError`` the first also names ``exc.name`` (#451's review
+    round 1, N4), worded as the module the failing import named, because that
+    is all it is: the module that could not load for a ``ModuleNotFoundError``,
+    but for ``from m import x`` with no ``x`` it is ``m``, which loaded (review
+    round 3, N12). That is #451's own case, it is a module's name and cannot
+    quote the URL, and without it the warning says an import failed and not
+    which. An ``AttributeError`` carries a ``.name`` too, and it names no
+    module.
     """
     try:
         from src.db.engine import redact
-
-        detail = redact(exc)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
         detail = WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+    else:
+        try:
+            detail = redact(exc)
+        except Exception:  # noqa: BLE001 — a failure path's helper; see above
+            detail = WITHHELD_REDACTOR_RAISED
     logger.warning("Call log: %s failed (%s: %s).", what, type(exc).__name__, detail)
 
 

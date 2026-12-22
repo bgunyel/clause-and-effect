@@ -201,6 +201,25 @@ def test_redact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
     )
 
 
+class UnprintableError(RuntimeError):
+    """An exception whose message cannot be rendered."""
+
+    def __str__(self):
+        raise ValueError("str broke")
+
+
+def test_redact_withholds_a_message_that_cannot_be_rendered(db_url):
+    """
+    #493: ``str()`` ran outside every guard, so ``redact`` raised out of the
+    handlers that call it. The URL is in the exception's args, where a
+    placeholder that rendered the args some other way would leak it.
+    """
+    db_url()
+    assert engine_module.redact(UnprintableError(FAKE_URL)) == (
+        "<message withheld: it could not be rendered as text>"
+    )
+
+
 def testredact_removes_the_password_from_a_driver_error(db_url):
     db_url()
     message = f'connection to server failed: password "{FAKE_PASSWORD}" rejected'

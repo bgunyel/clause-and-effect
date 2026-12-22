@@ -348,10 +348,21 @@ def redact(message: object) -> str:
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
-    let through on the hope that it does not. Never raises, for
-    :func:`safe_target`'s reason — it runs inside exception handlers.
+    let through on the hope that it does not.
+
+    **Never raises, for** :func:`safe_target`'s reason — it runs inside
+    exception handlers. That takes a guard on each step that runs code this
+    module does not own: rendering the message, reading the settings, parsing
+    the URL. **The first was missing until #493**: an exception whose
+    ``__str__`` raises came out of here, and out of the callers that do not
+    guard the call. Such a message is withheld, because there is no text of it
+    to redact.
     """
-    text_out = _withhold_bound_values(str(message))
+    try:
+        rendered = str(message)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        return "<message withheld: it could not be rendered as text>"
+    text_out = _withhold_bound_values(rendered)
     try:
         raw = raw_url()
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
