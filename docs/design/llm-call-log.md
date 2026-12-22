@@ -1536,9 +1536,11 @@ is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
 statement's parameters and Postgres's detail fields
 ([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
-error line is kept, and any value it quotes with it. Three things still pass,
-each under *Known gaps*: that value, a value that spells SQLAlchemy's own
-lines, and a field whose label a non-English libpq translated. Which row
+error line is kept, and any value it quotes with it. Two things still pass,
+each under *Known gaps*: that value, and a field whose label a non-English
+libpq translated. A third, a value that spells SQLAlchemy's own lines, passes
+only where `redact` is given a string, which no caller in `src` does
+([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Which row
 failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
@@ -3144,7 +3146,7 @@ match, and no number was spent.
   value's forged `[SQL:` line or background link is kept, and what it carries
   with it: a wrapped error with no statement (one at connect, COMMIT or
   rollback, such as a deferred constraint, of which the schema has none), and
-  two driver errors SQLAlchemy did not wrap. `_withhold_bound_values` names
+  two driver errors SQLAlchemy did not wrap. `_withhold_from_text` names
   them and a test pins each. Every caller in `src` passes the exception.
 - **A translated field label is not cut.** `redact` matches libpq's English
   labels. libpq translates them on the client, through gettext, so a libpq
