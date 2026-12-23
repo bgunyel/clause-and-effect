@@ -572,42 +572,44 @@ def test_the_newest_pending_row_is_one_generation_id_by_age_with_no_floor():
 
     Since #467 its rule and its id are the working set's, so the control can
     be drawn from any row the working set can hold: a header-only row with
-    no response is pending, and it is asked by its header id.
+    no response, or with a 200 (#520), is pending, and it is asked by its
+    header id.
     """
     assert sql(statements.newest_pending("openrouter")) == (
         "SELECT coalesce(llm_attempt.generation_id, llm_attempt.generation_id_header) "
         "AS generation_id \nFROM llm_attempt \n"
         "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
         "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
-        "AND llm_attempt.http_status IS NULL) "
+        "AND (llm_attempt.http_status IS NULL OR llm_attempt.http_status = 200)) "
         "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR "
         "ORDER BY llm_attempt.started_at DESC \n LIMIT %(param_1)s::INTEGER"
     )
 
 
-def test_the_pending_set_takes_a_header_only_row_that_got_no_response():
+def test_the_pending_set_takes_a_header_only_row_with_no_response_or_a_200():
     """
-    #467. *Body first, header as fallback* is the read-side rule the model
-    states for the two id columns, and the sweep is the read side it exists
-    for. A row whose status line and headers arrived and whose body read then
-    raised carries ``generation_id_header`` alone and ``http_status IS NULL``;
-    it is now pending. The whole ``WHERE`` up to the floor, as a literal.
+    #467 and #520. *Body first, header as fallback* is the read-side rule the
+    model states for the two id columns, and the sweep is the read side it
+    exists for. A header-only row is pending when it got no response
+    (``http_status IS NULL``, a raised body read) or a 200 whose body carried
+    no usable id. The whole ``WHERE`` up to the floor, as a literal.
 
-    The ``http_status IS NULL`` term decides it: every header-only row that
-    kept a status stays out, whatever the status. Two have a reason recorded:
-    **a 400**, whose generation #23's paired control measured the endpoint to
-    hold nothing for, so taking it would re-fetch a measured negative every
-    sweep for 24 h; and **a future ``stream=True`` caller's 200**, which the
-    socket writes with a status and the header id and no body id — no caller
-    under ``src/`` streams, and widening the set for one is a new issue's
-    decision. A 400 whose body read raised has a null status and is taken in.
+    **The 200 is inline, not a bind parameter**: a partial index is used only
+    where the planner can prove the query's ``WHERE`` implies the index's
+    predicate, and ``literal`` pins here that it is spelled so it can.
+
+    The status term is 200 exactly. Every other status stays out: **a 400**
+    for the reason on record, that #23's paired control measured the endpoint
+    to hold nothing for its generation. A streamed 200 cannot be told from a
+    body with no id (#449), so it is taken with it. A 400 whose body read
+    raised has a null status and is taken in.
     """
     compiled = sql(statements.pending_enrichment("openrouter", limit=10))
 
     assert (
         "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
         "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
-        "AND llm_attempt.http_status IS NULL) "
+        "AND (llm_attempt.http_status IS NULL OR llm_attempt.http_status = 200)) "
         "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR AND "
         "(llm_attempt.last_enrich_attempt_at IS NULL OR "
     ) in compiled

@@ -2483,7 +2483,9 @@ per the priority order above.
     **Built** (#436), and both revisions it had were live (#431), per the
     **Applied** row. A later change has since left an apply owed:
     `9e4a467c0d21` (#467, through PR #514, merged 2026-12-07) is not live, per
-    the same row, and #525 tracks applying it.
+    the same row, and #525 tracks applying it. `b7d3e1a5c942` (#520, the same
+    index's predicate again) is owed with it: one `alembic upgrade head`
+    applies both.
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product

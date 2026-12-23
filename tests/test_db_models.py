@@ -744,9 +744,9 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
     """
     The sweep reads `WHERE enriched_at IS NULL AND (generation_id IS NOT NULL
     OR generation_id IS NULL AND generation_id_header IS NOT NULL AND
-    http_status IS NULL) AND llm_server = 'openrouter' AND
-    (last_enrich_attempt_at IS NULL OR last_enrich_attempt_at < now() -
-    interval '60 seconds')`; the header arm is #467's. A partial index
+    (http_status IS NULL OR http_status = 200)) AND llm_server = 'openrouter'
+    AND (last_enrich_attempt_at IS NULL OR last_enrich_attempt_at < now() -
+    interval '60 seconds')`; the header arm is #467's and the 200 is #520's. A partial index
     stays proportional to the rows still awaiting enrichment; a full one would
     grow with a table that only ever grows, since nothing is ever deleted.
 
@@ -771,7 +771,7 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
         "CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt "
         "(llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL "
         "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
-        "AND http_status IS NULL))"
+        "AND (http_status IS NULL OR http_status = 200)))"
     )
 
 

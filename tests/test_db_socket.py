@@ -383,10 +383,9 @@ def test_an_empty_body_id_is_stored_as_absent(rows):
     would enter the sweep's working set as `generation_id IS NOT NULL` for an
     id that names no generation. The header id is untouched and still written.
 
-    **The trade:** the row is now a header-only row that kept its status, the
-    shape `test_db_sweep.py`'s `HEADER_STREAMED_200` pins out of the working
-    set — never fetched or stamped, where before #469 it took `NO_ID` and was
-    stamped `UNREACHABLE` past the bound.
+    The row is then a header-only 200, the shape `test_db_sweep.py`'s
+    `HEADER_200` pins **into** the working set (#520): the sweep asks for it by
+    its header id.
     """
     wire = observed("hdr-1")
     body = {**wire["response_body"], "id": ""}

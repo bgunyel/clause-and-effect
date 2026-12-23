@@ -100,12 +100,13 @@ How the patch behaves, in the order #385 fixes for one matched send:
    headers, not to the last byte. That bends *null means the provider did
    not report it*, and nothing on the row says it was streamed — a reader
    cannot tell it from a body that reported nothing. **Stated rather than
-   fixed (#449)**: no caller streams today. The generation endpoint holds
-   most of what the body carried, under ``generation_id_header`` — though
-   the enrichment sweep does not fetch such a row: since #467 it falls back
-   to the header id only where ``http_status`` is null, and a streamed row
-   keeps its status. A streaming caller is the trigger for a marker column,
-   and for deciding whether the sweep takes its rows.
+   fixed (#449)**: no caller streams today. The generation record holds most
+   of what the body carried, and the enrichment sweep asks for it by
+   ``generation_id_header``: since #520 it falls back to the header id on a
+   row with a 200, as on one with no status, and it cannot tell a streamed
+   200 from a body that carried no id (``statements._awaiting_enrichment``).
+   Whether the endpoint answers a header-only id is unobserved. A streaming
+   caller is the trigger for a marker column.
 6. **Parse, write the row inline, then return — or re-raise with a bare
    ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
    outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is
@@ -599,8 +600,8 @@ def _finish(
     (#385, item 4). ``generation_id_header`` is the exception: it is written
     whenever headers arrived, so the generation can still be looked up, and
     the enrichment sweep does look it up by this column when the body gave no
-    id and ``http_status`` is null, the shape this branch writes (#467,
-    ``statements._awaiting_enrichment``).
+    id and ``http_status`` is null, the shape this branch writes (#467), or
+    200 (#520, ``statements._awaiting_enrichment``).
     """
     try:
         request_seconds = time.perf_counter() - pending.started

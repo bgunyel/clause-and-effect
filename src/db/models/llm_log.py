@@ -458,10 +458,11 @@ class LlmAttempt(Base):
     # enrichment query filters on it (`WHERE enriched_at IS NULL AND
     # generation_id IS NOT NULL AND llm_server = 'openrouter'` as #436 wrote
     # it; since #467 the id term is a disjunction, a body id or a header id
-    # with `http_status` null, `statements._awaiting_enrichment`; plus a 60 s
-    # floor on `last_enrich_attempt_at`) and it cannot come from a join: the
-    # rows that most need filtering are exactly the ones with a null `call_id`.
-    # The socket will know it from the request URL.
+    # with `http_status` null or, since #520, 200,
+    # `statements._awaiting_enrichment`; plus a 60 s floor on
+    # `last_enrich_attempt_at`) and it cannot come from a join: the rows that
+    # most need filtering are exactly the ones with a null `call_id`. The
+    # socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
     # DEPARTURE 2, again. Attempts within one call are ordered by `seq`; this is
     # what places them against the clock, which is how the retry timeline that
@@ -490,13 +491,14 @@ class LlmAttempt(Base):
     # Blank reads as null here as in the body column (#469).
     # The sweep applies the rule since #467: it fetches
     # `COALESCE(generation_id, generation_id_header)`, and takes a header-only
-    # row exactly when `http_status` is null — a raised body read. Every
-    # header-only row that kept a status stays out; a 400 (the endpoint holds
-    # nothing for it) and a future `stream=True` caller's 200 are the two with
-    # a reason recorded. A 400 whose body read raised has a null status, so it
-    # is taken in (`statements._awaiting_enrichment`). Whether a header-only id
-    # resolves at the endpoint is unobserved; one that does not is stamped
-    # `ABSENT` past the give-up bound.
+    # row when `http_status` is null — a raised body read — or 200 (#520),
+    # streamed or not, because nothing on the row marks a stream (#449). A
+    # header-only row with any other status stays out; a 400 is the one with a
+    # reason recorded (the endpoint holds nothing for it). A 400 whose body
+    # read raised has a null status, so it is taken in
+    # (`statements._awaiting_enrichment`). Whether a header-only id resolves at
+    # the endpoint is unobserved; one that does not is stamped `ABSENT` past
+    # the give-up bound.
     generation_id_header: Mapped[str | None] = mapped_column(String)
     # Who ran the machine, resolved by a documented precedence (#14):
     # `endpoints.available[].selected: true`, then the top-level `provider`.
@@ -552,10 +554,10 @@ class LlmAttempt(Base):
     # before the body read raised: such an attempt got no response the caller
     # could use, and R-g counts it as *no response* (#385 item 4, #432). The
     # headers that did arrive still give `generation_id_header`, and the sweep
-    # looks a generation up by it when the body gave none (#467). A null here
-    # is what admits a header-only row to the working set, so a header-only
-    # row with any status — a 400 or a streamed 200 among them — is never
-    # fetched, and a 400 whose body read raised is.
+    # looks a generation up by it when the body gave none (#467). A null or a
+    # 200 here is what admits a header-only row to the working set (#520), so
+    # one with any other status — a 400 among them — is never fetched, and a
+    # 400 whose body read raised is.
     http_status: Mapped[int | None] = mapped_column(Integer)
     # The raised exception's qualified class name, verbatim — `httpx.ReadTimeout`
     # — and null on an attempt that got a response. Never classified at write
@@ -636,22 +638,25 @@ class LlmAttempt(Base):
         # which is all a partial index needs.
         #
         # **The id disjunction is the query's, equivalent and not spelled
-        # alike** (#467): a body id, or a header id on a row with no response.
-        # The compiled query renders the `OR` with no inner parentheses
-        # (`test_db_repos.py`'s literal); this text wraps the `AND` arm in
-        # them. `AND` binds tighter than `OR`, so the two parse to the same
+        # alike** (#467, #520): a body id, or a header id on a row with no
+        # response or a 200.
+        # The compiled query renders the outer `OR` with no parentheses round
+        # the `AND` arm (`test_db_repos.py`'s literal); this text wraps the
+        # arm in them. `AND` binds tighter than `OR`, so the two parse to the same
         # expression, and `pg_indexes` reads it back in Postgres's own form.
         # Comparing the strings for drift finds a mismatch that is none.
         # `EXPLAIN` on a throwaway Postgres 17.4 read this index chosen, the
-        # disjunction gone from `Filter` (design doc footer, 2026-12-07). Changed by revision
-        # `9e4a467c0d21`, whose downgrade restores the body-id-only predicate.
+        # disjunction gone from `Filter` (design doc footer, 2026-12-23).
+        # Changed by revision `9e4a467c0d21` (the header arm) and then
+        # `b7d3e1a5c942` (its 200); each downgrade restores the predicate
+        # before it.
         Index(
             "ix_llm_attempt_pending_enrichment",
             "llm_server",
             postgresql_where=text(
                 "enriched_at IS NULL AND (generation_id IS NOT NULL "
                 "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
-                "AND http_status IS NULL))"
+                "AND (http_status IS NULL OR http_status = 200)))"
             ),
         ),
     )

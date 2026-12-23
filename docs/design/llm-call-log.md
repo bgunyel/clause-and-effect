@@ -7,8 +7,8 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and three revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
-> | **Applied** | two revisions of three, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance; the third, `9e4a467c0d21` (#467, the pending index's header arm), is **not applied**. Until it is, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 14 (rev-agent-467) and 17.4 (both statements), empty table, `enable_seqscan` off, the widened query read a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`; with `enable_seqscan` on, 17.4 read a `Seq Scan` (footer, 2026-12-07). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging #467 and applying the revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
+> | **Applied** | two revisions of four, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance. The other two are **not applied**: `9e4a467c0d21` (#467, the pending index's header arm) and `b7d3e1a5c942` (#520, its 200), written 2026-12-23. Until both are, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 17.4, empty table, the query as of #520 read `pending_enrichment` as a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`, with `enable_seqscan` on and off; `newest_pending` read a `Seq Scan` with it on and the same `BitmapOr` with it off. `9e4a467c0d21`'s predicate alone gave the same plans (footer, 2026-12-23). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging a predicate change and applying its revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -944,13 +944,13 @@ the same way, with `read()` and `close()`. A caller that asked for
 headers say (`http_status`, `generation_id_header`) and no body column. Those
 nulls are *not read*, not *not reported*, and nothing on the row marks it as
 streamed; its `request_seconds` is the time to the headers. The generation
-endpoint holds most of what the body carried, under `generation_id_header`.
-The sweep does **not** fetch such a row: since
-[#467](https://github.com/bgunyel/clause-and-effect/issues/467) it falls back
-to the header id only on a row with `http_status` null, which is the raised
-body read this section is about, and a streamed row keeps its status. Widening
-the working set for a streaming caller is a new issue's decision. No caller
-streams today, and a streaming caller is the trigger for a marker column
+record holds most of what the body carried, and the sweep asks for it by
+`generation_id_header`: since
+[#520](https://github.com/bgunyel/clause-and-effect/issues/520) it falls back
+to the header id on a row with a 200, as on one with `http_status` null, and it
+cannot tell a streamed 200 from a body that carried no `id` (§*The enrichment
+sweep*). Whether the endpoint answers a header-only id is **unobserved**. No
+caller streams today, and a streaming caller is the trigger for a marker column
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 
 Whether OpenRouter sends the headers before the body on a non-streamed
@@ -1445,9 +1445,10 @@ retrofitting Alembic onto a table with rows in it is worse than starting with it
 `f5c1763874f3`, applied to the live instance. A second, `6c0e1d2a9b47`, brings
 the tables to the map's column set (#428), and was applied on 2026-11-30 (#431).
 A third, `9e4a467c0d21`, gives `ix_llm_attempt_pending_enrichment` the header
-arm of the sweep's working set (#467). It is written by hand, because
-autogenerate does not compare a partial index's predicate, and it is not yet
-applied to the live instance.
+arm of the sweep's working set (#467). A fourth, `b7d3e1a5c942`, widens that
+arm to a 200 (#520). Both are written by hand, because autogenerate does not
+compare a partial index's predicate, and neither is yet applied to the live
+instance.
 Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
@@ -1484,9 +1485,11 @@ someone can forget; `tests/test_migrations.py` covers the part that is visible
 in the text — every table, column and index in `Base.metadata` appears in the
 migration chain and the reverse — without Alembic and without a connection. It
 folds the chain over the six operations a column revision uses and **refuses any
-other**, rather than skipping it. It compares every index's predicate between
-model and migration, not only the names. For the second revision it also pins
-literals: every added column as its whole `sa.Column(...)` call, so type
+other**, rather than skipping it. It compares every index between model and
+migration on table, key columns, uniqueness, predicate and any other option,
+not only the name, and pins the set standing at the head as literals, so the two
+cannot agree on a unique one. For the second revision it also pins literals:
+every added column as its whole `sa.Column(...)` call, so type
 arguments, server default and nullability are all read, plus `routing_chain`'s
 explicit `USING` cast in both directions and the partial index's predicate as
 unchanged. What it cannot see is whether any of it was ever applied, and types
@@ -2087,19 +2090,22 @@ SELECT attempt_id,
  WHERE enriched_at IS NULL
    AND (generation_id IS NOT NULL
         OR generation_id IS NULL AND generation_id_header IS NOT NULL
-           AND http_status IS NULL)
+           AND (http_status IS NULL OR http_status = 200))
    AND llm_server = 'openrouter'
    AND (last_enrich_attempt_at IS NULL
         OR last_enrich_attempt_at < now() - interval '60 seconds')
  ORDER BY last_enrich_attempt_at ASC NULLS FIRST, started_at LIMIT 100
 ```
 
-**Body first, header as fallback** (#467). A row is pending when it carries a
-body id, or when it carries only the `x-generation-id` header's and got no
-response: the status line and headers arrived and the body read raised, so the
-socket wrote `http_status` null (§*Headers on a raised body read*). Such an
-attempt may have been billed, and until #467 it was never fetched, stamped or
-counted. The id fetched is the body's when both are present. Writes are keyed
+**Body first, header as fallback** (#467, #520). A row is pending when it
+carries a body id, or when it carries only the `x-generation-id` header's and
+either got no response or got a 200. *No response*: the status line and headers
+arrived and the body read raised, so the socket wrote `http_status` null
+(§*Headers on a raised body read*). Such an attempt may have been billed, and
+until #467 it was never fetched, stamped or counted. *A 200 with no usable
+body id*: a non-streamed body with no `id`, or with an empty or blank one, which
+#469 reads as absent. Until #520 its header id was never asked. The id
+fetched is the body's when both are present. Writes are keyed
 by `attempt_id`, so stamping and deferring are unchanged, and so are the floor,
 the order and the give-up bound. The control (`newest_pending`) uses the same
 rule and the same id.
@@ -2112,47 +2118,62 @@ id's format, the two having agreed on all 7 attempts carrying both on #23 §7's
 evidence (`reads.IdAgreement`). The row is then deferred inside the give-up
 bound and stamped `ABSENT` past it, a true record where there was none. Were
 it answered in some other shape, a pass whose control of last resort
-(`newest_pending`) was a header-only row would stop as if at an outage,
-deferring and stamping nothing: a trade taken with #467's brief, on the loud
-side. Observing it needs a paid
-call made to raise mid-body, which is a probe of its own.
+(`newest_pending`) was a header-only row, a 200 among them since #520, would
+stop as if at an outage, deferring and stamping nothing: a trade taken with
+#467's brief, on the loud side. Observing it needs a paid call whose row carries
+the header id alone, which is a probe of its own.
 
-**A header-only row is taken exactly when it got no response**, and
-`http_status IS NULL` is the term that decides it, in both directions. Every
-header-only row that kept a status stays out — a 400, a 429, a 502, a
-non-streamed 200 whose body carried no `id` — and two of them have a reason
-recorded, the trades taken knowingly:
+**A header-only row is taken when it got no response or a 200**, and
+`http_status IS NULL OR http_status = 200` is the term that decides it. 200
+exactly, not the 2xx range. Two decisions are recorded, the trades taken
+knowingly:
 
-1. **A 400.** It carries a header id, but #23's paired control measured that
-   the endpoint holds nothing for a 400'd generation. Taking it in would
-   re-fetch a measured negative every sweep for 24 h.
-2. **A future `stream=True` caller's 200**, which the socket writes with a
-   status and the header id and no body id. No caller under `src/` streams
-   today.
+1. **A 400 stays out.** It carries a header id, but #23's paired control
+   measured that the endpoint holds nothing for a 400'd generation. Taking it
+   in would re-fetch a measured negative every sweep for 24 h.
+2. **A 200 is taken, streamed or not** (#520). A future `stream=True` caller's
+   200 has a status, the header id and no body id, the shape a non-streamed
+   body with no `id` leaves, and nothing on the row marks it as streamed
+   ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). So a
+   rule keyed on 200 takes both. A streamed 200 has the header id as its only
+   id too. No caller under `src/` streams today.
 
-The rest stay out by the same term, with no reason recorded for any of them.
-**A 200 whose body `id` was empty or blank joins them since #469**, which reads
-such an id as null at capture. Before, the row was pending by `''`, took
-`NO_ID` and was stamped `UNREACHABLE` past the bound. Now it is never fetched
-or stamped, and only `reads.generation_id_agreement`'s `n_header_only` counts it:
-the trade #469 took knowingly. Whether a 200 should be taken by its header id
-is #520's question.
-The other direction: **a 400 whose body read raised is taken in.** The socket
-writes `http_status` null whenever the body read raised, status line or not,
-so that row is the shape a raised 200 is, and taking the 200 takes it. It is
-fetched every sweep for 24 h and then stamped `ABSENT`: a true record, at the
-cost trade 1 avoids for a 400 that got its body. None has been seen live.
+Every other header-only row that kept a status stays out — a 429, a 502, any
+status that is not 200 — with no reason recorded for any of them; taking one in
+would be a decision of its own.
+
+**Why the 200 is taken** (#520, decided at triage, 2026-12-15). #467 took the
+raised-body row in because it may have been billed and was never fetched,
+stamped or counted, and a completion answered 200 has the stronger claim. The
+one exclusion with a recorded reason, the 400, rests on a measured negative,
+and nothing comparable has been measured for a 200. If the header id does not
+resolve, the row is stamped `ABSENT` past the give-up bound. **Before #520** a
+200 with no body `id` was never fetched or stamped, and only
+`reads.generation_id_agreement`'s `n_header_only` counted it. One whose body
+`id` was `''` was the same from #469; before that it was pending by the `''`,
+took `NO_ID` and was stamped `UNREACHABLE` past the bound. No 200 with a
+missing or blank body `id` has been seen on the wire.
+
+**A 400 whose body read raised is taken in.** The socket writes `http_status`
+null whenever the body read raised, status line or not, so that row is the
+shape a raised 200 is, and taking the 200 takes it. It is fetched every sweep
+for 24 h and then stamped `ABSENT`: a true record, at the cost trade 1 avoids
+for a 400 that got its body. None has been seen live.
 
 The query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather
 than equalling it: the floor is query-only, because `now() - interval` is not
 immutable and Postgres refuses it in an index predicate, so the index keeps the
 predicate it was created with. The id disjunction is in both since revision
-`9e4a467c0d21` (#467), equivalent rather than spelled alike: the compiled query
-renders the `OR` without inner parentheses, and the index text wraps the `AND`
-arm in them. That implication holds once the revision is applied; until then,
-the *Applied* row says what the live index does. Both constants are spelled inline, so a
-compiled-SQL test reads them and a 60 s → 60 h or 24 h → 24 s mutation goes
-red.
+`9e4a467c0d21` (#467), and its 200 since `b7d3e1a5c942` (#520), equivalent
+rather than spelled alike: the compiled query renders the outer `OR` without
+inner parentheses, and the index text wraps the `AND` arm in them. That
+implication holds once both revisions are applied; until then, the *Applied*
+row says what the live index does. The floor's and the bound's constants are
+spelled inline, so a compiled-SQL test reads them and a 60 s → 60 h or
+24 h → 24 s mutation goes red. The status 200 is inline for that reason and for
+a second one: a partial index is used only where the planner can prove the
+query implies its predicate, and in a generic plan it cannot from a bind
+parameter (footer, 2026-12-23).
 
 **Least recently looked at first** — never-looked rows ahead of every looked
 one, then by the last look, then oldest — so that every row a pass writes goes
@@ -3016,7 +3037,8 @@ argued in `src/db/models/llm_log.py`.
    attempt because the sweep's own filter needs it (`WHERE enriched_at IS NULL
    AND generation_id IS NOT NULL AND llm_server = 'openrouter'` as #436 wrote
    it; since #467 the id term is a disjunction, a body id or a header id with
-   `http_status` null — §*The enrichment sweep*; plus a 60 s floor on
+   `http_status` null or, since #520, 200 — §*The enrichment sweep*; plus a
+   60 s floor on
    `last_enrich_attempt_at`) and it cannot come from a join: the rows
    that most need filtering are exactly the ones with a null `call_id`.
 
@@ -3096,8 +3118,9 @@ match, and no number was spent.
 - **The sweep's index is proven eligible, not chosen at scale.** The live
   `EXPLAIN` of `pending_enrichment` (2026-11-30, #431) ran on an empty
   `llm_attempt`. It shows that the query's `WHERE` implies the partial index's
-  predicate — the body-id query of that date; the widened query of #467 does
-  not imply the live index until `9e4a467c0d21` is applied (*Applied* row).
+  predicate — the body-id query of that date; the widened query of #467 and
+  #520 does not imply the live index until `9e4a467c0d21` and `b7d3e1a5c942`
+  are applied (*Applied* row).
   That `EXPLAIN` does not show what the planner picks once the table holds
   rows and statistics. Nor does it bound the `Sort`: the index is keyed on
   `llm_server` alone, so every pending row for that server is read and sorted
@@ -3154,19 +3177,16 @@ match, and no number was spent.
   holding a `\u0000`, which JSONB refuses; none has been seen live. The
   set-aside path was run once on a throwaway Postgres 17 (footer), not on the
   live instance.
-- **A header-only id is swept only on a row that got no response** (#467).
-  The working set falls back to `generation_id_header` when `http_status` is
-  null, a raised body read, and nowhere else (§*The enrichment sweep*). Every
-  header-only row that kept a status stays out; two have a reason recorded: a
-  400, whose generation the endpoint was measured to hold nothing for (#23),
-  and a future streaming caller's 200, which is a new issue's decision. Since
-  #469 a 200 whose body `id` was blank is one of them, where before it was
-  stamped `UNREACHABLE` past the bound (#520 asks whether a 200 should be
-  taken by its header id). A 400
-  whose body read raised has a null status and is taken in, then stamped
-  `ABSENT` past the bound. Whether a header-only id resolves at the
-  endpoint is **unobserved**; one that does not is stamped `ABSENT` past the
-  give-up bound. No header-only row has been seen in a live table.
+- **A header-only id is swept only on a row with no response or a 200** (#467,
+  #520). The working set falls back to `generation_id_header` when
+  `http_status` is null, a raised body read, or 200, a body that gave no usable
+  `id` or a streamed one, which the row cannot tell apart (§*The enrichment
+  sweep*). Every header-only row with any other status stays out; a 400 has the
+  recorded reason, that the endpoint was measured to hold nothing for its
+  generation (#23). A 400 whose body read raised has a null status and is taken
+  in, then stamped `ABSENT` past the bound. Whether a header-only id resolves
+  at the endpoint is **unobserved**; one that does not is stamped `ABSENT` past
+  the give-up bound. No header-only row has been seen in a live table.
 - **Concurrent sweeps fetch the same rows.** The floor bounds sequential
   re-fetching only (§*The enrichment sweep*). Overlap needs two processes; one
   panel run is one process and cannot show it. Since #463, `FOUND` or `ABSENT`
@@ -3419,7 +3439,8 @@ index's predicate; `newest_pending` read `Index Scan using
 ix_llm_attempt_pending_enrichment` too. With five rows written — a body id, both
 ids, a header id with no status 30 h old, a header-only 400 and a header-only
 streamed 200 — the working set held three: `gen-raised` past the bound, then
-`gen-body` and `gen-both-body`. The 400 and the streamed 200 were left out, the
+`gen-body` and `gen-both-body`. The 400 and the streamed 200 were left out (the
+rule of that date; #520 has since taken the 200 in), the
 row carrying both ids was asked by its body id, and `newest_pending` named
 `gen-both-body`. `downgrade -1` restored the body-id predicate in `pg_indexes`,
 and `upgrade head` applied again. Seven single-edit mutations of the rule, the
@@ -3452,6 +3473,40 @@ the rest, which the earlier text here, reasoned and not observed, said the plann
 could not do. With `enable_seqscan` on, 17.4 read a `Seq Scan` with the whole rule
 in `Filter`, where at head it read the index scan above. Neither is a reading of a
 populated table, and Supabase's major version was not checked.
+
+**The header arm's 200 (#520) was checked on 2026-12-23** against a throwaway
+local Postgres 17.4 whose `data_directory` was read back as the session's own
+before anything was written. `upgrade 9e4a467c0d21:head --sql` printed, between
+its `BEGIN;` and `COMMIT;`:
+
+```
+DROP INDEX ix_llm_attempt_pending_enrichment;
+
+CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt (llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL OR (generation_id IS NULL AND generation_id_header IS NOT NULL AND (http_status IS NULL OR http_status = 200)));
+
+UPDATE alembic_version SET version_num='b7d3e1a5c942' WHERE alembic_version.version_num = '9e4a467c0d21';
+```
+
+At head, `alembic check` reported *No new upgrade operations detected*,
+`downgrade -1` restored the `9e4a467c0d21` predicate in `pg_indexes`, and
+`upgrade head` applied again. On an empty table, `EXPLAIN` of
+`pending_enrichment` and of `newest_pending`, as `statements.py` compiles them,
+read `Index Scan using ix_llm_attempt_pending_enrichment` under the planner's
+defaults and with `enable_seqscan` off, the id disjunction absent from
+`Filter`. With `plan_cache_mode = force_generic_plan`, the same predicate
+prepared with `200` as a literal read that index, and with `$1` read a
+`Seq Scan`. At `6c0e1d2a9b47` and at `9e4a467c0d21`, each on its own empty
+table, the two statements read the plans the *Applied* row gives. With ten rows
+written, the working set held four: the header id with no status 30 h old, past
+the bound, then the body id, both ids and the header-only 200. Header-only 201,
+400, 429 and 502 rows and two rows with no id were left out, and
+`newest_pending` named the header-only 200. None of this is a reading of a
+populated, analyzed table. Neither `9e4a467c0d21` nor `b7d3e1a5c942` is
+applied to the live instance. This document's statements of the header arm were
+checked against the code at `a093d9b`; eight single-edit mutations of the arm,
+its inline literal, the model's predicate and the revision were each caught by
+`tests/test_db_sweep.py`, `test_db_repos.py`, `test_db_models.py` or
+`test_migrations.py`.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL

@@ -1290,6 +1290,10 @@ def where_holds(clause, row: dict) -> bool:
             return left is not None
         if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
             return left == clause.right.value
+        if clause.operator is operators.eq and isinstance(clause.right, elements.TextClause):
+            # The header arm's inline status (#520). A null ``left`` is SQL's
+            # unknown, read as false; text that is not an integer raises.
+            return left == int(clause.right.text)
         if (
             clause.operator is operators.lt
             and clause.left.name == "last_enrich_attempt_at"
@@ -1860,9 +1864,10 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, be
 HEADER_ONLY = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000467")
 BOTH_IDS = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000468")
 HEADER_400 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000469")
-HEADER_STREAMED_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
+HEADER_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
 HEADER_429 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000471")
 HEADER_502 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000472")
+HEADER_201 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000476")
 NO_ID_NO_RESPONSE = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000473")
 OTHER_SERVER = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000474")
 ALREADY_STAMPED = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000475")
@@ -1993,34 +1998,67 @@ def test_a_row_carrying_both_ids_is_fetched_by_its_body_id():
     assert table.rows[BOTH_IDS]["enrichment_outcome"] is EnrichmentOutcome.FOUND
 
 
-def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
+def test_a_header_only_200_is_fetched_by_its_header_id():
     """
-    Every header-only row that kept a status stays out, whatever the status:
-    ``http_status IS NULL`` is the term, and a 429 and a 502 are here so that
-    a rule narrowed to the two named statuses goes red. A non-streamed 200
-    whose body carried no ``id`` is the streamed 200's tuple, and is covered
-    by it. The control comes **first**: ``newest_pending`` reads the last
-    pending row, so a rule that admitted any row after it would change the
-    newest row and fail the second assertion (review round 4 of #514, M19).
-    The two with a reason recorded are the trades #467 takes
-    knowingly. **A 400**: #23's paired control measured that the endpoint holds
-    nothing for a 400'd generation, so fetching it would re-fetch a measured
-    negative every sweep for 24 h. **A streamed 200**: a ``stream=True``
-    caller reads the body itself, so the socket writes a status and the header
-    id and no body id; no caller under ``src/`` streams, and widening the set
-    for one is a new issue's decision. The no-response row beside them is the
-    control, so an empty working set cannot pass this vacuously.
+    #520: a 200 whose body carried no usable ``id`` keeps its status and has
+    the header's id alone. A 200 did produce a generation, and the header id
+    is the only id that can look it up, so the row is pending, the endpoint is
+    asked for it and the record stamps the row. A streamed 200 is this same
+    tuple — nothing on the row marks it as streamed (#449) — so it is taken
+    too, which is the trade ``statements._awaiting_enrichment`` records.
+    """
+    table = AttemptTable([(HEADER_200, None, "gen-header", 200, False)])
+    endpoint = Endpoint({"gen-header": (200, RECORD)})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(table, passes=1, client=client, api_key=KEY)
+
+    assert endpoint.asked == ["gen-header"]
+    assert table.rows[HEADER_200]["enrichment_outcome"] is EnrichmentOutcome.FOUND
+
+
+def test_a_header_only_200_can_be_the_control_of_last_resort():
+    """
+    ``newest_pending`` shares the working set's rule, so the newest pending
+    row being a header-only 200 (#520) makes its header id the control. The
+    no-response row first is what a rule without the 200 would return instead.
     """
     table = AttemptTable([
-        (HEADER_ONLY, None, "gen-header", None, False),
+        (HEADER_ONLY, None, "gen-raised", None, False),
+        (HEADER_200, None, "gen-header", 200, False),
+    ])
+
+    assert table.pending_enrichment("openrouter", limit=100) == [
+        (HEADER_ONLY, "gen-raised", False),
+        (HEADER_200, "gen-header", False),
+    ]
+    assert table.newest_pending("openrouter") == "gen-header"
+
+
+def test_a_header_only_row_with_any_other_status_stays_out_of_the_working_set():
+    """
+    A header-only row that kept a status other than 200 stays out. **A 400**
+    has a recorded reason: #23's paired control measured that the endpoint
+    holds nothing for a 400'd generation, so fetching it would re-fetch a
+    measured negative every sweep for 24 h. A 429, a 502 and every other
+    status stay out by the same term. The 201 is here because the rule is 200
+    exactly and not the 2xx range. The two controls come **first**, one by
+    each status the arm admits: ``newest_pending`` reads the last pending row,
+    so a rule that admitted any row after them would change the newest row and
+    fail the second assertion (review round 4 of #514, M19).
+    """
+    table = AttemptTable([
+        (HEADER_ONLY, None, "gen-raised", None, False),
+        (HEADER_200, None, "gen-header", 200, False),
+        (HEADER_201, None, "gen-201", 201, False),
         (HEADER_400, None, "gen-400", 400, False),
-        (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
         (HEADER_429, None, "gen-429", 429, False),
         (HEADER_502, None, "gen-502", 502, False),
     ])
 
     assert table.pending_enrichment("openrouter", limit=100) == [
-        (HEADER_ONLY, "gen-header", False),
+        (HEADER_ONLY, "gen-raised", False),
+        (HEADER_200, "gen-header", False),
     ]
     assert table.newest_pending("openrouter") == "gen-header"
 
