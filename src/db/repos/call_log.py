@@ -78,7 +78,8 @@ which its caller counts.
 
 **What that does not do.** The deadline's error arrives late rather than never.
 The wait inside the log's own database operation is not shortened, and a cancel
-request the server never answers still blocks. It is measured against fake
+request the server never answers still blocks. The two places were found
+2026-12-23 (SQLAlchemy 2.1.10, asyncpg 0.32.0, Python 3.13), with fake
 connections and a toy server on loopback, not against Postgres or the Supabase
 pooler, and there is no figure for how often it happens.
 
@@ -190,7 +191,9 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 @contextmanager
-def _raising_a_swallowed_cancel() -> Iterator[Callable[[], None]]:
+def _raising_a_swallowed_cancel(
+    since: int | None = None,
+) -> Iterator[Callable[[], None]]:
     """
     Raise ``CancelledError`` out of the block if the running task was cancelled
     while it ran and the cancel did not come out of it (#550).
@@ -212,8 +215,11 @@ def _raising_a_swallowed_cancel() -> Iterator[Callable[[], None]]:
     ``asyncio.timeout`` and ``wait_for`` cancel **once**, so a swallowed cancel
     spent the deadline and the judged call ran on without one.
 
-    **Compared with the count on entry, not with zero.** A cancel requested
-    before the block does not count: the recorder writes a cancelled call's row
+    **Compared with the count on entry, not with zero.** ``since`` is that count
+    where the method read it before this block, as a sweep pass does for its
+    two tries: a cancel asked for between them arrived during the method. Left
+    ``None``, it is read here. A cancel requested before the method does not
+    count: the recorder writes a cancelled call's row
     from inside its handler, and that row must be written. ``uncancel()`` is
     never called, so an outer timeout still turns the raise into its
     ``TimeoutError``.
@@ -226,7 +232,7 @@ def _raising_a_swallowed_cancel() -> Iterator[Callable[[], None]]:
     not replace the two made here.
     """
     task = asyncio.current_task()
-    on_entry = task.cancelling()
+    on_entry = task.cancelling() if since is None else since
 
     def raise_if_swallowed() -> None:
         if task.cancelling() > on_entry:
@@ -569,9 +575,11 @@ class AsyncCallLog:
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
+        # Read once for both tries (:func:`_raising_a_swallowed_cancel`).
+        on_entry = asyncio.current_task().cancelling()
         all_executed = False
         try:
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
                 async with engine_module.get_async_engine().begin() as conn:
                     raise_if_swallowed()
                     for write in writes:
@@ -591,7 +599,7 @@ class AsyncCallLog:
         refused: dict[uuid.UUID, Exception] = {}
         try:
             _first_try_failed(first_failure)
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
                 async with engine_module.get_async_engine().begin() as conn:
                     raise_if_swallowed()
                     for write in writes:

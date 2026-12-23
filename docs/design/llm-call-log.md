@@ -1387,9 +1387,10 @@ and no rows — which is the only way to see the two properties below at all.
 
 `AsyncCallLog` serves the judge path and `SyncCallLog` the product path, written
 out separately rather than sharing a base. The duplication is deliberate: the
-bodies differ only by `await`, save the async `_read`'s `off_loop`, which shapes
-the pin read in a worker thread where the sync side has no loop to keep it off
-(#443). Both alternatives — a base class with a hook per statement, or one
+bodies differ only by `await`, save two stated differences. The async `_read`'s
+`off_loop` shapes the pin read in a worker thread where the sync side has no
+loop to keep it off (#443), and only the async class raises a cancellation that
+was lost on its way out (#550, §*Failure policy*). Both alternatives — a base class with a hook per statement, or one
 class branching on a flag — hide which path a reader is on, in the layer whose
 whole purpose is that a failure on one path must not reach the other.
 
@@ -1693,7 +1694,8 @@ return success with nothing raised; and the `ROLLBACK` that closes a read, whose
 failure replaces the cancel. `asyncio.timeout` and `wait_for` cancel once, so
 the deadline was then spent and the judged call ran on without one. Every method
 of `AsyncCallLog` reads the task's `cancelling()` on entry and raises
-`CancelledError` if it has grown, however the block ended. A cancel requested
+`CancelledError` if it has grown, whether the database work ended normally or
+with an `Exception`. A cancel requested
 before the method does not count, so the recorder still writes the row of a
 cancelled call, and `uncancel()` is never called, so an outer deadline still
 raises `TimeoutError`. The counts are those of the table of #526 above: one
@@ -1704,10 +1706,10 @@ counts it.
 
 The deadline's error then arrives late rather than never. Nothing here shortens
 the wait inside the log's own database operation, and a cancel request the
-server never answers still blocks. The two places were found with fake
-connections and a toy wire-protocol server on loopback, neither of them
-Postgres or the Supabase pooler and with no TLS, so **there is no figure for how
-often this happens**.
+server never answers still blocks. The two places were found on 2026-12-23
+(SQLAlchemy 2.1.10, asyncpg 0.32.0, Python 3.13), with fake connections and a
+toy wire-protocol server on loopback, neither of them Postgres or the Supabase
+pooler and with no TLS, so **there is no figure for how often this happens**.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is

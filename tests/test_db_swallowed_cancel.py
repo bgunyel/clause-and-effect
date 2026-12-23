@@ -19,7 +19,6 @@ Expected values are literals.
 import asyncio
 import logging
 import uuid
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -66,14 +65,15 @@ def a_dead_connection() -> Exception:
 
 def a_script(
     *, cancel_at=None, cancel_nth=1, swallow_at=None, swallow_nth=1,
-    fail=None, fail_nth=None, survives=(), once=(),
+    fail=None, fail_nth=None, survives=(), once=(), eats_at=None, eats_nth=1,
 ):
     """
     What the fake driver does, by the word that reaches the wire.
 
     ``cancel_at`` cancels the repository's task while that word is waited for,
     on its ``cancel_nth`` occurrence; ``swallow_at`` does the same and then eats
-    the cancel. ``fail`` maps a word to what it raises, from its ``fail_nth``
+    the cancel. ``eats_at`` eats, on its ``eats_nth`` occurrence, a cancel that
+    somebody else asked for. ``fail`` maps a word to what it raises, from its ``fail_nth``
     occurrence on, and the connection is dead afterwards unless the word is in
     ``survives``. A word in ``once`` fails one time only.
     """
@@ -82,7 +82,7 @@ def a_script(
         cancel_at=cancel_at, cancel_nth=cancel_nth,
         swallow_at=swallow_at, swallow_nth=swallow_nth,
         fail=dict(fail or {}), fail_nth=dict(fail_nth or {}), survives=set(survives),
-        once=set(once),
+        once=set(once), eats_at=eats_at, eats_nth=eats_nth,
     )
 
 
@@ -110,8 +110,10 @@ class FakeAsyncpgConnection:
         nth = script.wire.count(word)
         if word == script.cancel_at and nth == script.cancel_nth:
             script.task.cancel()
-        if word == script.swallow_at and nth == script.swallow_nth:
+        swallows = word == script.swallow_at and nth == script.swallow_nth
+        if swallows:
             script.task.cancel()
+        if swallows or (word == script.eats_at and nth == script.eats_nth):
             try:
                 await asyncio.sleep(0)
             except asyncio.CancelledError:
@@ -373,8 +375,7 @@ def test_a_timeout_inside_the_driver_is_not_a_cancel_of_ours(monkeypatch, enable
 
     assert (before, after) == (0, 0)
     assert result == {
-        "write": False, "read": None, "pending": [], "newest": None,
-        "pass": statements.EnrichmentLanded(0),
+        **READ_FAILED, "write": False, "pass": statements.EnrichmentLanded(0),
     }[name]
     assert (LEDGER.failures, LEDGER.read_failures) == (
         ({"TimeoutError": 1}, {}) if name in ("write", "pass") else ({}, {"TimeoutError": 1})
@@ -385,8 +386,8 @@ def test_a_timeout_inside_the_driver_is_not_a_cancel_of_ours(monkeypatch, enable
 # The defect: a cancel replaced on its way out
 # --------------------------------------------------------------------------
 
-# The words that are the log's own statements; `INSERT` and the savepoints'
-# would be too. None may be sent once a cancel has arrived.
+# The first word of each of the log's own statements. None may be sent once a
+# cancel has arrived.
 STATEMENT_WORDS = {"INSERT", "UPDATE", "SELECT", "SAVEPOINT"}
 
 
@@ -530,6 +531,37 @@ def test_a_failed_commit_after_the_cancel_was_eaten_is_the_cancel(run_over, capl
     booked_as_cancelled("pass")
 
 
+def test_a_cancel_asked_for_between_the_two_tries_counts(run_over):
+    """
+    It arrived during the method, so the retry compares with the count the
+    method was entered with and not with its own. Asked for from the line that
+    announces the retry, as ``asyncio.run``'s SIGINT handler would between two
+    bytecodes, and eaten by the retry's first ``BEGIN``.
+    """
+    script = a_script(
+        eats_at="BEGIN", eats_nth=3,
+        fail={"UPDATE": a_refused_value()}, survives={"UPDATE"}, once={"UPDATE"},
+    )
+
+    class CancelsOnTheRetryLine(logging.Handler):
+        def emit(self, record):
+            if TRYING_AGAIN in record.getMessage():
+                script.task.cancel()
+
+    logger = logging.getLogger("src.db.repos.call_log")
+    handler = CancelsOnTheRetryLine()
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            run_over(script, sweep_pass)
+    finally:
+        logger.removeHandler(handler)
+
+    assert script.wire.count("BEGIN") >= 3
+    assert STATEMENT_WORDS & set(script.wire[script.wire.index("ROLLBACK") + 1:]) == set()
+    booked_as_cancelled("pass")
+
+
 def test_a_retry_that_ends_normally_still_raises_the_cancel(run_over, caplog):
     """
     A lost pass like any other, as #526 has it for the retry: no *may have
@@ -562,10 +594,12 @@ class StallsInThePing(FakeAsyncpgConnection):
         await asyncio.sleep(30)
 
 
-def test_a_deadline_that_fires_in_the_pre_ping_still_stops_the_work_after_it(
-    monkeypatch, enabled,
-):
-    script = a_script(fail={"PING ROLLBACK": a_dead_connection()})
+def write_under_a_deadline_that_fires_in_the_pre_ping(monkeypatch, script):
+    """
+    ``with_deadline`` around a write and more work, over an engine whose ping
+    never answers. Gives back what was reached after the write, and raises what
+    came out of the deadline.
+    """
     reached = []
 
     async def judged():
@@ -581,6 +615,7 @@ def test_a_deadline_that_fires_in_the_pre_ping_still_stops_the_work_after_it(
         engine = bare_engine(creator)
         async with engine.connect():
             pass
+        script.wire.clear()
         script.fail = fail
         monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
         script.task = asyncio.current_task()
@@ -588,22 +623,28 @@ def test_a_deadline_that_fires_in_the_pre_ping_still_stops_the_work_after_it(
 
     with pytest.raises(TimeoutError):
         asyncio.run(scenario())
+    return reached
 
-    assert reached == []
+
+def test_a_deadline_that_fires_in_the_pre_ping_still_stops_the_work_after_it(
+    monkeypatch, enabled,
+):
+    script = a_script(fail={"PING ROLLBACK": a_dead_connection()})
+
+    assert write_under_a_deadline_that_fires_in_the_pre_ping(monkeypatch, script) == []
+
+    assert "PING ROLLBACK" in script.wire
     nothing_booked()
 
 
-def test_a_deadline_over_a_healthy_database_raises_timeout_error(run_over):
-    """A control: the same deadline with nothing lost."""
-    async def slow(log):
-        async def judged():
-            await write(log)
-            await asyncio.sleep(30)
+def test_a_deadline_over_a_healthy_database_raises_timeout_error(monkeypatch, enabled):
+    """A control: the same deadline in the same ping, with nothing lost."""
+    script = a_script()
 
-        await with_deadline(0.05, judged())
+    assert write_under_a_deadline_that_fires_in_the_pre_ping(monkeypatch, script) == []
 
-    with pytest.raises(TimeoutError):
-        run_over(a_script(), slow)
+    assert "PING ROLLBACK" in script.wire
+    nothing_booked()
 
 
 def a_call_row() -> LlmCall:
