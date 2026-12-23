@@ -1562,6 +1562,17 @@ path or the warm-up
 the number that matters, and it is never suppressed. Bertan's call,
 2026-08-26.
 
+**What `redact` strips as a password**
+([#565](https://github.com/bgunyel/clause-and-effect/issues/565)) is the
+userinfo one and every value of a `password` query parameter, in every
+spelling: each character as itself or as its percent-encoded UTF-8 bytes, hex
+in either case, in any mixture, and a space also as `+`. No driver error has
+been captured quoting the password in any spelling but the decoded one
+`[NEEDS OBSERVATION]`. It over-matches, by a few characters of a line: a
+password with a space also strips the same text with `+`, one that itself looks
+encoded is stripped as it reads and as it encodes, and a userinfo password the
+drivers are not handed is stripped too. Letter case is not relaxed.
+
 The model call's own failure path withholds an unrenderable message the same
 way; its `error_message` is otherwise unredacted. See §*Schema*
 ([#563](https://github.com/bgunyel/clause-and-effect/issues/563)).
@@ -1586,11 +1597,8 @@ Bertan's call, 2026-12-23. **What it gives up:**
   seven descriptive reads and the sweep's two, a statement refused over a fake
   engine logged 5 to 8 lines each; the identity floor's refused connection, on a
   closed port, logged 3 (2026-12-23).
-- Both open gaps in withholding the password are reached by every failed read,
-  not only the first of a type. A percent-encoded password quoted other than in
-  the URL exactly as configured is not matched
-  ([#565](https://github.com/bgunyel/clause-and-effect/issues/565)); no driver
-  error has been captured quoting it so. A `DB_URL` with no host, or with an
+- The open gap in withholding the password is reached by every failed read,
+  not only the first of a type. A `DB_URL` with no host, or with an
   unescaped `@` in its password, can put password text in the line
   ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)): in the
   message where `make_url` cannot parse it, and in the `at <target>` where it
