@@ -1,0 +1,178 @@
+{
+  "started_utc": "2026-12-23T09:42:23+00:00",
+  "resolver": "stub",
+  "stall": null,
+  "rows": 3,
+  "sigint": [],
+  "python": "3.13.15",
+  "resolv_conf": [
+    "nameserver 127.0.0.1",
+    "search lan"
+  ],
+  "proxy_variables": [],
+  "results": [
+    {
+      "path": "async",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 30.332,
+      "asyncio_run_returned": 40.341,
+      "process_exited": 40.497,
+      "fetched": 3,
+      "stopped": "the generation endpoint failed a control fetch of the newest pending row (ConnectTimeout; ConnectTimeout; then ConnectTimeout)",
+      "writes": [
+        null,
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 0.306,
+          "ended": 20.326,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_1",
+          "started": 10.31,
+          "ended": 30.33,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_2",
+          "started": 20.321,
+          "ended": 40.341,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "sigints": [],
+      "returncode": 0,
+      "keyboard_interrupt": false,
+      "dns_queries": [
+        {
+          "at": 0.306,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.306,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 5.311,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 5.311,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 10.31,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 10.31,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 10.316,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 10.316,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        },
+        {
+          "at": 15.315,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 15.315,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 15.321,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 15.321,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        },
+        {
+          "at": 20.32,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 20.32,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        },
+        {
+          "at": 20.322,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 20.322,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 25.325,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 25.325,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        },
+        {
+          "at": 25.326,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 25.326,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 30.331,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 30.331,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        },
+        {
+          "at": 35.336,
+          "name": "openrouter.ai.lan",
+          "type": 1
+        },
+        {
+          "at": 35.336,
+          "name": "openrouter.ai.lan",
+          "type": 28
+        }
+      ]
+    }
+  ]
+}

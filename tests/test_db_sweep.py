@@ -14,6 +14,9 @@ plus two it must carry through untouched.
 """
 import asyncio
 import logging
+import socket
+import threading
+import time
 import uuid
 
 import httpx
@@ -2370,6 +2373,83 @@ def test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_taken():
         (OLD_FOUND, EnrichmentOutcome.FOUND), (ROW_4, EnrichmentOutcome.FOUND),
     ]]
     assert report.stopped == BUDGET_SPENT
+
+
+# What `stopped` says for a budget of 0.5 s: the tests below run in real time.
+SHORT_BUDGET_SPENT = (
+    "the sweep's budget of 0.5 s was spent; the rows it did not reach are left "
+    "for python -m src.scripts.enrichment_sweep"
+)
+
+
+def test_the_sync_trade_a_name_lookup_that_outruns_the_budget_holds_the_sweep(monkeypatch):
+    """
+    **The second trade** (#518). ``socket.create_connection`` calls
+    ``getaddrinfo`` with no timeout, so no phase timeout the budget shrinks
+    reaches a stalled lookup. Real time and the real connect path: only
+    ``getaddrinfo`` is replaced, by one that blocks for 1 s on a budget of
+    0.5 s and then fails, so nothing is sent. The sweep returns when the
+    lookup does. The row after it is not asked: the budget still bounds what
+    has not started.
+    """
+    lookups = []
+
+    def stalled(host, *args, **kwargs):
+        lookups.append(host)
+        time.sleep(1.0)
+        raise socket.gaierror(socket.EAI_AGAIN, "the resolver gave up")
+
+    monkeypatch.setattr(socket, "getaddrinfo", stalled)
+    log = RecordingLog([(OLD_FOUND, "gen-a", False), (ROW_4, "gen-b", False)])
+
+    with httpx.Client(trust_env=False) as client:
+        began = time.monotonic()
+        report = sweep.sweep_sync(log, passes=1, client=client, api_key=KEY, budget=0.5)
+        took = time.monotonic() - began
+
+    assert took >= 1.0
+    assert lookups == ["openrouter.ai"]
+    assert outcomes(log) == [[(OLD_FOUND, None)]]
+    assert report.stopped == SHORT_BUDGET_SPENT
+
+
+def test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_asyncio_run(
+    monkeypatch,
+):
+    """
+    **The second trade, async** (#518). The lookup runs on the loop's default
+    executor: the budget cancels the await and the sweep returns, but the
+    thread runs on, and ``asyncio.run`` joins it before returning. No duration
+    is measured: the lookup blocks until it is released, one second *after*
+    the sweep has returned, so ``asyncio.run`` returning with the lookup ended
+    is ``asyncio.run`` having waited for it.
+    """
+    release = threading.Event()
+    ended = threading.Event()
+
+    def stalled(host, *args, **kwargs):
+        try:
+            release.wait(10.0)
+            raise socket.gaierror(socket.EAI_AGAIN, "the resolver gave up")
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(socket, "getaddrinfo", stalled)
+    log = AsyncRecordingLog([(OLD_FOUND, "gen-a", False)])
+    at_return = []
+
+    async def go():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            report = await sweep.sweep_async(
+                log, passes=1, client=client, api_key=KEY, budget=0.5
+            )
+        at_return.append((report.stopped, ended.is_set()))
+        threading.Timer(1.0, release.set).start()
+
+    asyncio.run(go())
+
+    assert at_return == [(SHORT_BUDGET_SPENT, False)]
+    assert ended.is_set()
 
 
 def test_an_outer_cancellation_of_a_budgeted_async_sweep_still_propagates():

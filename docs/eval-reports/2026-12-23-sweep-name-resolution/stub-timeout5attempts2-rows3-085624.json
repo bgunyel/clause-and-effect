@@ -1,0 +1,335 @@
+{
+  "started_utc": "2026-12-23T08:56:24+00:00",
+  "resolver": "stub",
+  "stall": null,
+  "rows": 3,
+  "python": "3.13.15",
+  "resolv_conf": [
+    "nameserver 127.0.0.1",
+    "search .",
+    "options timeout:5 attempts:2"
+  ],
+  "proxy_variables": [],
+  "results": [
+    {
+      "path": "sync",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 60.109,
+      "asyncio_run_returned": null,
+      "process_exited": 60.309,
+      "fetched": 3,
+      "stopped": "the generation endpoint failed a control fetch of the newest pending row (ConnectError; ConnectError; then ConnectError)",
+      "writes": [
+        null,
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 0.042,
+          "ended": 20.064,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 20.064,
+          "ended": 40.084,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 40.084,
+          "ended": 60.106,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "dns_queries": [
+        {
+          "at": 0.044,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.044,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 5.049,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 5.049,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 10.054,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 10.054,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 15.059,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 15.059,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 20.064,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 20.064,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 25.069,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 25.069,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 30.074,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 30.074,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 35.079,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 35.079,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 40.084,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 40.084,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 45.091,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 45.091,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 50.096,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 50.096,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 55.101,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 55.101,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    },
+    {
+      "path": "async",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 30.105,
+      "asyncio_run_returned": 40.115,
+      "process_exited": 40.301,
+      "fetched": 3,
+      "stopped": "the generation endpoint failed a control fetch of the newest pending row (ConnectTimeout; ConnectTimeout; then ConnectTimeout)",
+      "writes": [
+        null,
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 0.073,
+          "ended": 20.093,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_1",
+          "started": 10.084,
+          "ended": 30.105,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        },
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 20.094,
+          "ended": 40.114,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "dns_queries": [
+        {
+          "at": 0.074,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.074,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 5.078,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 5.078,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 10.083,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 10.083,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 10.084,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 10.084,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 15.088,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 15.088,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 15.089,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 15.089,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 20.094,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 20.094,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 20.094,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 20.094,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 25.099,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 25.099,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 25.099,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 25.099,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 30.104,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 30.104,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 35.109,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 35.109,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    }
+  ]
+}

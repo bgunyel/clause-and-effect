@@ -1509,6 +1509,8 @@ logged; 2 writes failed"*.
 
 The statement and connect timeouts above are what make the first rule
 achievable: an unreachable database must cause skipped writes, not a stalled run.
+Neither timeout bounds the lookup of the database's host, so a stalled resolver
+can still stall one (#573: observed with a patched `getaddrinfo` only).
 
 **Built in `src/db/repos/ledger.py`**, as a process-wide `WriteLedger` counting
 attempted, written and failed, plus a count per exception type — and, apart
@@ -2216,6 +2218,32 @@ trade, taken knowingly:** the sync path caps each phase, not how many reads a
 fetch takes, because `httpx`'s sync client has no total deadline, so a server
 that trickles bytes holds a sync exit past the budget. The judge's entry points
 are async and do not have that gap.
+
+**The second trade, taken knowingly: a name lookup is bounded on neither path**
+(#518). The endpoint's host is resolved while connecting, and neither the phase
+timeout nor the budget reaches the `getaddrinfo` doing it, so what bounds it is
+the resolver. On the sync path it blocks the connect, and the sweep returns
+late. On the async path it runs on the loop's default executor: the await is
+abandoned, by the connect timeout or by the budget, and the sweep returns, but
+a lookup still running then runs on until the process joins it. `asyncio.run`
+waits up to 300 s for it, and `concurrent.futures` then joins it again as the
+interpreter shuts down, with **no timeout**, so the judge's exit is held for
+the lookup's whole duration and 300 s is no cap. A Ctrl-C does not free either
+path at once: the sync path acts on it when the lookup ends, however many are
+sent, and stops the sweep there; the async path takes three to leave during the
+sweep, and two once it has returned. Measured on 2026-12-23
+(`docs/eval-reports/2026-12-23-sweep-name-resolution`) against a real resolver
+asking one nameserver that never answered. All of `resolv.conf` sets how long a
+lookup takes, the search list too: at glibc's default `timeout:5 attempts:2`,
+10 s with no search domain and 20 s with one; at `timeout:30 attempts:2` with
+none, 60 s. A patched `getaddrinfo` held an async exit 330 s. It is narrow
+because the client is one per sweep with keep-alive, so a healthy sweep looks
+up once and once more per reconnect, and a resolver that caches should answer
+an exit that follows the run's own calls to the host — expected, not measured.
+No stall at a real exit has been observed. A lookup that *fails* is paid again
+by every fetch, three in an outage: a sync exit pays 30 s for three 10 s
+lookups, inside the budget, and 60 s for three 20 s ones, past it. Fixing it is
+not decided; #518's measurement is what a decision would start from.
 
 **Its fetches log no `httpx` line below WARNING** (#466). `httpx` logs one
 `HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
@@ -3113,7 +3141,8 @@ match, and no number was spent.
   the *Stopped:* reason on the exit line is how to notice it. A judged panel
   run leaves far more than one pass, which is the standalone command's to
   clear, and the command runs with no budget. A sync exit's fetch that
-  trickles bytes is still unbounded (§*The enrichment sweep*).
+  trickles bytes is still unbounded, and so is a stalled name lookup on either
+  path (§*The enrichment sweep*).
 - **A row whose write the database refuses is never enriched.** It no longer
   blocks the sweep — the write is set aside as a deferral (§*The enrichment
   sweep*) — but nothing about the row changes, so it is fetched once a sweep,
