@@ -6,7 +6,7 @@ one a later acquisition is judged against, and **failure rate against
 difficulty**. Beside them sit the two reads the pin read's registered outcomes
 lean on: the **positive control** of the pre-registration's §7 and §8, and the
 **acceptable-set read** of R-d. The descriptive reads are in
-:mod:`src.db.repos.reads` (#429), and this module follows their shape: a
+:mod:`src.log_analysis.reads` (#429), and this module follows their shape: a
 statement builder that is never executed here, and a pure shaping function over
 the row tuples it returns.
 
@@ -25,8 +25,7 @@ when the binomial CDF at t is below the level, because the CDF falls strictly
 as p rises. So rule-in, the share and k\\* compare two ``Fraction`` values and
 never a float. The share-level amendment records why that matters: at the
 reserve's levels ``beta.ppf(1 − level, …)`` gave 782 false exceptions, and
-``isf`` none. Exact arithmetic gives none either, and needs no scipy, which the
-judge path would otherwise import through :mod:`src.db.repos.call_log`. The
+``isf`` none. Exact arithmetic gives none either, and needs no scipy. The
 bound itself is printed, by bisection, and nothing decides on it.
 """
 from __future__ import annotations
@@ -48,7 +47,7 @@ from src.db.capture.response import HOISTED_PERMASLUG
 from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
-from src.db.repos.reads import HEADER_CARRIED, _group_key, _routing, _Routing, canonical_name
+from src.log_analysis.reads import HEADER_CARRIED, _group_key, _routing, _Routing, canonical_name
 
 # --------------------------------------------------------------------------
 # The statistics

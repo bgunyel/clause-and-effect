@@ -7,8 +7,8 @@ one of the two engines is ever built in a given process — save the socket
 patch's accepted exception, a process sending through both ``httpx`` clients
 (see :mod:`src.db.engine`). The two classes are deliberately parallel and the
 duplication is deliberate: the bodies differ only by ``await``, save two
-stated differences. ``AsyncCallLog._read``'s ``off_loop`` shapes the pin
-read in a worker thread and has no sync counterpart because there is no event
+stated differences. ``AsyncCallLog.read``'s ``off_loop`` shapes a read in a
+worker thread and has no sync counterpart because there is no event
 loop to keep it off (#443). And ``AsyncCallLog`` raises a cancellation that
 was lost on its way out, where ``SyncCallLog`` lets a lost Ctrl-C stay lost
 (below, #550). The alternatives — a shared base with a hook per
@@ -16,7 +16,7 @@ statement, or one class branching on a flag — both hide which path a reader is
 on, in a layer whose whole purpose is that a failure on one path must not reach
 the other.
 
-**Nothing here raises an ``Exception``**, with one stated exception, and an
+**Nothing here raises an ``Exception``**, and an
 interrupt is not swallowed (below). Design §Failure policy: a
 logging failure must never fail a judged call, and must never be silent. Every
 write method returns whether the write landed, counts itself in
@@ -25,8 +25,14 @@ caller that wants to know can read the return value; a caller that does not may
 ignore it, which is the common case and the reason the return type is a plain
 ``bool``.
 
-The acceptance reads (#429) return their shaped result, or ``None`` when the
-read did not run, and count themselves in the same ledger **as reads**: a read
+**What the log is read for is not here** (#587). :meth:`AsyncCallLog.read` and
+:meth:`SyncCallLog.read` run a caller's statements under this module's rules,
+and the caller brings the statements and the shaping. The analysis is such a
+caller (:mod:`src.log_analysis`), and nothing here imports it: the log is to
+serve other projects, and what one of them asks of its rows is its own.
+
+A read returns its shaped result, or ``None`` when it
+did not run, and counts itself in the same ledger **as a read**: a read
 that ran through :meth:`~src.db.repos.ledger.WriteLedger.record_read`, one that
 failed through :meth:`~src.db.repos.ledger.WriteLedger.record_read_failed`,
 which warns of every failed read and says *read* (#546). So do the sweep's two
@@ -34,14 +40,7 @@ working-set reads, :meth:`pending_enrichment` and :meth:`newest_pending`. Until
 #440 a failed read was booked as a failed write, and a process that only read
 reported a write lost that was never attempted; a read now never moves a write
 count, and the run's line reports the two apart. A read skipped because the
-log is disabled books nothing. The exception to *nothing raises* is every read
-that takes a parameter: ``attempts_per_call`` raises ``ValueError`` on an
-``llm_server`` that is not a name, ``joint_refusal`` on a malformed candidate
-set, and the reads of #430 (:mod:`src.db.repos.pin_read`) on a malformed
-declaration, regime, scope or name, all before any query. That is the caller's
-bug, raised where it was made, and reads are not on a judged call's path. The
-pin read's ``regime`` has no default, so omitting it is a ``TypeError`` at the
-call site.
+log is disabled books nothing.
 
 **A ``BaseException`` that lands in a statement is counted, once, and
 propagates** (#526; where that stops holding is below). A cancellation
@@ -159,7 +158,7 @@ import uuid
 from datetime import datetime
 from functools import partial
 from collections.abc import (
-    AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence,
+    AsyncIterator, Awaitable, Callable, Mapping, Sequence,
 )
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
@@ -169,8 +168,7 @@ from sqlalchemy import Executable
 from src.db import engine as engine_module
 from src.db.counting import count_guarded
 from src.db.models import LlmAttempt, LlmCall, LlmRun
-from src.db.repos import pin_read as pins
-from src.db.repos import reads, statements
+from src.db.repos import statements
 from src.db.repos.ledger import LEDGER
 
 logger = logging.getLogger(__name__)
@@ -179,21 +177,13 @@ logger = logging.getLogger(__name__)
 # call sites, so the two flavours cannot drift apart on the one option that
 # decides how many round trips a row costs.
 AUTOCOMMIT = {"isolation_level": "AUTOCOMMIT"}
-# For the acceptance reads. True cost runs two statements, and under the
-# default READ COMMITTED each takes its own snapshot, so rows landing between
-# them would make the attempt and call levels disagree by construction. One
-# snapshot for every statement of a read.
+# For :meth:`AsyncCallLog.read`. A read may run several statements, as the
+# analysis's true cost does. Under the default READ COMMITTED each takes its
+# own snapshot, so rows landing between them would make its two levels disagree
+# by construction. One snapshot for every statement of a read.
 ONE_SNAPSHOT = {"isolation_level": "REPEATABLE READ"}
 
 T = TypeVar("T")
-
-
-def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
-    """Deferred, so importing the repository runs no git and loads nothing more."""
-    from src.eval.pinned import git_is_ancestor
-
-    return git_is_ancestor(ancestor, descendant)
-
 
 
 @asynccontextmanager
@@ -407,8 +397,7 @@ def _landed(
 class AsyncCallLog:
     """
     The judge path's repository. Every method is a coroutine, and none raise an
-    ``Exception`` except the parameterised reads on a malformed parameter. A
-    ``BaseException`` propagates from all of them (module docstring, #526), and
+    ``Exception``. A ``BaseException`` propagates from all of them (module docstring, #526), and
     a task cancelled while one runs gets ``CancelledError`` from it even where
     SQLAlchemy's cleanup had replaced the cancel (#550).
     """
@@ -637,180 +626,7 @@ class AsyncCallLog:
             raise
         return _landed(writes, refused)
 
-    # --- the descriptive acceptance reads (#429) ---------------------------
-    # Each is a statement builder and a shaping function from `reads`, joined
-    # here. **A failed read returns ``None``**, unlike `pending_enrichment`'s
-    # empty list. An empty working set is harmless when it is wrong, but an
-    # empty bypass count is a clean bill of health, and a read that did not run
-    # must not be able to issue one (#7 §7).
-
-    async def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
-        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
-        server = reads.canonical_name(llm_server, what="llm_server")
-        return await self._read(
-            lambda: [reads.attempts_per_call()],
-            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
-            what="attempts per call",
-        )
-
-    async def bypass_by_entry_point(self) -> reads.Bypass | None:
-        return await self._read(
-            lambda: [reads.bypass_by_entry_point()], reads.shape_bypass, what="bypass count"
-        )
-
-    async def true_cost_per_run(self) -> dict[uuid.UUID, reads.RunCost] | None:
-        return await self._read(
-            reads.true_cost_per_run, reads.shape_true_cost, what="true cost per run"
-        )
-
-    async def joint_refusal(
-        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
-    ) -> reads.JointRefusal | None:
-        """Raises ``ValueError`` on a malformed candidate set, before any query."""
-        named = reads.validate_candidate_sets(candidate_sets)
-        return await self._read(
-            lambda: [reads.joint_refusal()],
-            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
-            what="joint refusal",
-        )
-
-    async def provider_variance(self) -> reads.ProviderVariance | None:
-        return await self._read(
-            lambda: [reads.provider_variance()],
-            reads.shape_provider_variance,
-            what="provider variance",
-        )
-
-    async def generation_id_agreement(self) -> reads.IdAgreement | None:
-        return await self._read(
-            lambda: [reads.generation_id_agreement()],
-            reads.shape_generation_id_agreement,
-            what="generation-id agreement",
-        )
-
-    async def identity_floor(self) -> reads.IdentityFloor | None:
-        return await self._read(
-            lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
-        )
-
-    # --- the pin read and the reads that share its case resolution (#430) ---
-    # Each validates its parameters before any query, so a caller's bug raises
-    # to the caller, and a failed read is `None` and counted, as above.
-
-    async def pin_read(
-        self,
-        *,
-        declaration: pins.PinDeclaration,
-        regime: pins.Regime,
-        run_ids: Collection[uuid.UUID],
-        ancestry: Callable[[str, str], bool] | None = None,
-    ) -> pins.PinRead | None:
-        """
-        One acceptance cell under one regime. ``regime`` has **no default**:
-        forced and organic never pool, so omitting it is a ``TypeError`` at
-        the call site. ``ancestry`` defaults to git's, read in the shaping, so
-        a git that cannot answer costs the read and not the caller.
-
-        **The shaping runs in a worker thread**, through ``asyncio.to_thread``,
-        and not on the event loop (#443). Its ``ancestry`` calls block: git's
-        is a subprocess, measured at triage at 2.1 ms a call (300 calls in
-        0.64 s, load average 1.42, 2026-12-01). The shaping asks once per
-        distinct ``(cause, commit_sha)``, which keeps that to a few calls, but
-        this process runs concurrent panelists on its loop, and a blocking
-        call there makes them take turns with no error to say so
-        (``docs/design/llm-call-log.md``, trap 1). A caller's ``ancestry``
-        therefore runs off the calling thread. A shaping that raises in the
-        thread still costs the read, counted, as on the loop. Only this read
-        is shaped off the loop, because only its blocking is measured. The
-        difficulty read also runs a callable the caller injects,
-        ``count_tokens``, and still shapes on the loop: whether that blocks
-        has not been measured, and #443 did not change it.
-        :class:`SyncCallLog` has no loop to block and shapes in place.
-
-        A caller that cancels this read while it shapes, on a deadline say,
-        ends the await and not the thread: git's subprocesses run on to an
-        answer, or a raise, that nobody reads or logs. Before #443 the shaping could not be
-        interrupted halfway. That is accepted, as this read has no production
-        caller yet. The read itself is counted as failed, once, when the cancel
-        ends the await, and the cancel propagates (#526); until then it was
-        counted neither ran nor failed.
-
-        A git that hangs holds its worker, cancelled or not, for
-        ``src.eval.pinned.GIT_TIMEOUT_SECONDS`` (#482). It is then killed and
-        raises, which ends the shaping, so one hang costs one bound and, with
-        nobody having cancelled, the read, counted as failed. The bound matters
-        past this read. The worker is one of the loop's shared executor, which
-        ``getaddrinfo`` also uses. ``asyncio.run``'s shutdown waits for it up
-        to 300 s (``THREAD_JOIN_TIMEOUT``, Python 3.13), then warns and
-        returns, and the interpreter's exit joins it with no bound. All of that
-        still holds for what the timeout does not reach: a caller's own
-        ``ancestry``, and the two hangs ``src.eval.pinned._git`` names.
-        """
-        regime = pins.require_regime(regime)
-        declared = pins.validate_declaration(declaration)
-        scope = pins.require_run_ids(run_ids)
-        is_ancestor = (
-            _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
-        )
-        return await self._read(
-            lambda: [
-                pins.pin_read_attempts(declared.model, scope),
-                pins.scope_bypass(scope),
-                pins.scope_orphans(scope),
-            ],
-            lambda attempts, bypass, orphans: pins.shape_pin_read(
-                attempts, bypass, orphans, declaration=declared, regime=regime, ancestry=is_ancestor
-            ),
-            what="pin read",
-            off_loop=True,
-        )
-
-    async def positive_control(
-        self,
-        *,
-        model: Any,
-        channel: Any,
-        reference: Any,
-        comparisons: Collection[Any],
-        run_ids: Collection[uuid.UUID],
-    ) -> pins.PositiveControl | None:
-        """§7's control on organic rows; *not run* is its own outcome (§8)."""
-        name = reads.canonical_name(model, what="model")
-        channel, reference, others = pins.validate_control(channel, reference, comparisons)
-        scope = pins.require_run_ids(run_ids)
-        return await self._read(
-            lambda: [pins.pin_read_attempts(name, scope)],
-            lambda rows: pins.shape_positive_control(
-                rows, channel=channel, reference=reference, comparisons=others
-            ),
-            what="positive control",
-        )
-
-    async def failure_rate_against_difficulty(
-        self,
-        *,
-        regime: pins.Regime,
-        run_ids: Collection[uuid.UUID],
-        cases: Any,
-        count_tokens: Callable[[str], int],
-    ) -> pins.FailureByDifficulty | None:
-        """
-        #7's read 7, pooled across cells of one regime, cases resolved only in
-        ``cases``' pinned tree. ``regime`` has no default, as for the pin read.
-        """
-        regime = pins.require_regime(regime)
-        scope = pins.require_run_ids(run_ids)
-        pins.require_pinned_cases(cases)
-        pins.require_callable(count_tokens, what="count_tokens")
-        return await self._read(
-            lambda: [pins.difficulty_attempts(scope)],
-            lambda rows: pins.shape_failure_by_difficulty(
-                rows, regime=regime, cases=cases, count_tokens=count_tokens
-            ),
-            what="failure rate against difficulty",
-        )
-
-    async def _read(
+    async def read(
         self,
         build: Callable[[], Sequence[Executable]],
         shape: Callable[..., T],
@@ -821,8 +637,16 @@ class AsyncCallLog:
         """
         Run each statement in order on one connection, then shape the row sets.
 
-        ``off_loop`` shapes in a worker thread, for a shaping that blocks: only
-        :meth:`pin_read`'s, whose docstring says why.
+        For a caller that reads the log, which is why it is public (#587).
+        **A failed read returns ``None``**, unlike :meth:`pending_enrichment`'s
+        empty list. An empty working set is harmless when it is wrong, but an
+        empty result can be read as a clean bill of health, and a read that did
+        not run must not be able to issue one (#7 §7). ``what`` names the read
+        in the warning of its failure.
+
+        ``off_loop`` shapes in a worker thread, for a shaping that blocks
+        (#443). The pin read's is the one that does
+        (:meth:`src.log_analysis.queries.AsyncLogAnalysis.pin_read`).
 
         Built inside the ``try`` for :meth:`_write`'s reason. The shaping is
         inside it too: a row the shaping cannot read costs the read, counted,
@@ -890,7 +714,7 @@ class SyncCallLog:
     The product path's repository, on psycopg.
 
     Parallel to :class:`AsyncCallLog` line for line, with two differences. Only
-    the async ``_read`` has ``off_loop`` and the ``asyncio.to_thread`` it
+    the async ``read`` has ``off_loop`` and the ``asyncio.to_thread`` it
     selects (#443). And nothing here looks for an interrupt that SQLAlchemy's
     cleanup replaced, as the async class does for a cancel (#550): nothing
     cancels a sync call, and the Ctrl-C this loses is accepted. See this
@@ -1024,140 +848,7 @@ class SyncCallLog:
             raise
         return _landed(writes, refused)
 
-    # --- the descriptive acceptance reads (#429); see AsyncCallLog --------
-
-    def attempts_per_call(self, *, llm_server: Any) -> reads.AttemptsPerCall | None:
-        """Raises ``ValueError`` on an ``llm_server`` that is not a name, before any query."""
-        server = reads.canonical_name(llm_server, what="llm_server")
-        return self._read(
-            lambda: [reads.attempts_per_call()],
-            lambda rows: reads.shape_attempts_per_call(rows, llm_server=server),
-            what="attempts per call",
-        )
-
-    def bypass_by_entry_point(self) -> reads.Bypass | None:
-        return self._read(
-            lambda: [reads.bypass_by_entry_point()], reads.shape_bypass, what="bypass count"
-        )
-
-    def true_cost_per_run(self) -> dict[uuid.UUID, reads.RunCost] | None:
-        return self._read(
-            reads.true_cost_per_run, reads.shape_true_cost, what="true cost per run"
-        )
-
-    def joint_refusal(
-        self, *, candidate_sets: Mapping[Any, Iterable[Collection[str]]]
-    ) -> reads.JointRefusal | None:
-        """Raises ``ValueError`` on a malformed candidate set, before any query."""
-        named = reads.validate_candidate_sets(candidate_sets)
-        return self._read(
-            lambda: [reads.joint_refusal()],
-            lambda rows: reads.shape_joint_refusal(rows, candidate_sets=named),
-            what="joint refusal",
-        )
-
-    def provider_variance(self) -> reads.ProviderVariance | None:
-        return self._read(
-            lambda: [reads.provider_variance()],
-            reads.shape_provider_variance,
-            what="provider variance",
-        )
-
-    def generation_id_agreement(self) -> reads.IdAgreement | None:
-        return self._read(
-            lambda: [reads.generation_id_agreement()],
-            reads.shape_generation_id_agreement,
-            what="generation-id agreement",
-        )
-
-    def identity_floor(self) -> reads.IdentityFloor | None:
-        return self._read(
-            lambda: [reads.identity_floor()], reads.shape_identity_floor, what="identity floor"
-        )
-
-
-    # --- the pin read and the reads that share its case resolution (#430) ---
-    # See AsyncCallLog. Each validates its parameters before any query, so a caller's bug raises
-    # to the caller, and a failed read is `None` and counted, as above.
-
-    def pin_read(
-        self,
-        *,
-        declaration: pins.PinDeclaration,
-        regime: pins.Regime,
-        run_ids: Collection[uuid.UUID],
-        ancestry: Callable[[str, str], bool] | None = None,
-    ) -> pins.PinRead | None:
-        """
-        One acceptance cell under one regime. ``regime`` has **no default**:
-        forced and organic never pool, so omitting it is a ``TypeError`` at
-        the call site. ``ancestry`` defaults to git's, read in the shaping, so
-        a git that cannot answer costs the read and not the caller.
-        """
-        regime = pins.require_regime(regime)
-        declared = pins.validate_declaration(declaration)
-        scope = pins.require_run_ids(run_ids)
-        is_ancestor = (
-            _git_is_ancestor if ancestry is None else pins.require_callable(ancestry, what="ancestry")
-        )
-        return self._read(
-            lambda: [
-                pins.pin_read_attempts(declared.model, scope),
-                pins.scope_bypass(scope),
-                pins.scope_orphans(scope),
-            ],
-            lambda attempts, bypass, orphans: pins.shape_pin_read(
-                attempts, bypass, orphans, declaration=declared, regime=regime, ancestry=is_ancestor
-            ),
-            what="pin read",
-        )
-
-    def positive_control(
-        self,
-        *,
-        model: Any,
-        channel: Any,
-        reference: Any,
-        comparisons: Collection[Any],
-        run_ids: Collection[uuid.UUID],
-    ) -> pins.PositiveControl | None:
-        """§7's control on organic rows; *not run* is its own outcome (§8)."""
-        name = reads.canonical_name(model, what="model")
-        channel, reference, others = pins.validate_control(channel, reference, comparisons)
-        scope = pins.require_run_ids(run_ids)
-        return self._read(
-            lambda: [pins.pin_read_attempts(name, scope)],
-            lambda rows: pins.shape_positive_control(
-                rows, channel=channel, reference=reference, comparisons=others
-            ),
-            what="positive control",
-        )
-
-    def failure_rate_against_difficulty(
-        self,
-        *,
-        regime: pins.Regime,
-        run_ids: Collection[uuid.UUID],
-        cases: Any,
-        count_tokens: Callable[[str], int],
-    ) -> pins.FailureByDifficulty | None:
-        """
-        #7's read 7, pooled across cells of one regime, cases resolved only in
-        ``cases``' pinned tree. ``regime`` has no default, as for the pin read.
-        """
-        regime = pins.require_regime(regime)
-        scope = pins.require_run_ids(run_ids)
-        pins.require_pinned_cases(cases)
-        pins.require_callable(count_tokens, what="count_tokens")
-        return self._read(
-            lambda: [pins.difficulty_attempts(scope)],
-            lambda rows: pins.shape_failure_by_difficulty(
-                rows, regime=regime, cases=cases, count_tokens=count_tokens
-            ),
-            what="failure rate against difficulty",
-        )
-
-    def _read(
+    def read(
         self,
         build: Callable[[], Sequence[Executable]],
         shape: Callable[..., T],
@@ -1165,7 +856,7 @@ class SyncCallLog:
         what: str,
     ) -> T | None:
         """
-        See :meth:`AsyncCallLog._read`, less its ``off_loop``: there is no
+        See :meth:`AsyncCallLog.read`, less its ``off_loop``: there is no
         event loop here to keep a blocking shaping off, so every read shapes
         in place (#443).
         """

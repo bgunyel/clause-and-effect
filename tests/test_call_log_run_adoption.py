@@ -27,7 +27,7 @@ same reason. Every other computation over the trees at import is held to the
 same "never": ``_read_the_tree`` is the one function that computes anything
 over the trees at import, and ``_send_patchers`` reports a file it cannot read
 as an error too (#494 review round 4, N11). The other import-time computation,
-``_ASYNCIO_MODULES``, reads the installed asyncio and not the tree. ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
+``_ASYNCIO_MODULES``, reads the installed asyncio and not the tree. ``tests/test_log_analysis_pin_read.py`` still runs ``git`` at import, a
 recorded trade of #444's, so a git-less ``pytest tests/`` still stops there.
 
 **Which seam is derived too**: a file that calls ``asyncio.run`` runs a loop and

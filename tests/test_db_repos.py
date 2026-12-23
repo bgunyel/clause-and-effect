@@ -26,6 +26,7 @@ strings and never against a string built the way the code builds it.
 import asyncio
 import inspect
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -33,6 +34,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import literal, select
 from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
@@ -1690,11 +1692,16 @@ def executing_raises(enabled_log, monkeypatch, exc) -> None:
     monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
 
 
+def two_statements() -> list:
+    """What a caller's ``build`` returns, told apart by their literals."""
+    return [select(literal(1)), select(literal(2))]
+
+
 READS = {
     "pending enrichment": lambda log: log.pending_enrichment("openrouter", limit=10),
     "newest pending": lambda log: log.newest_pending("openrouter"),
-    # Every acceptance read runs through `_read`; this is the one with no parameter to build.
-    "bypass count": lambda log: log.bypass_by_entry_point(),
+    # What a caller brings, the analysis among them (#587).
+    "a caller's read": lambda log: log.read(two_statements, lambda *rows: rows, what="a caller's read"),
 }
 READ_REPORTS = {
     "CancelledError": "Call log: no writes were attempted; 0 of 1 reads ran; 1 failed (1× CancelledError).",
@@ -1755,19 +1762,117 @@ def test_two_interrupted_reads_of_one_type_are_each_warned_of_and_counted_once(
 
 
 def test_an_interrupt_during_the_shaping_costs_the_read_too(
-    enabled_log, recorded_connection, monkeypatch
+    enabled_log, recorded_connection
 ):
     """The queries ran; the read did not, because it returned nothing."""
     interrupt = an_interrupt(enabled_log)
 
-    def shape(rows):
+    def shape(*rows):
         raise interrupt
 
-    monkeypatch.setattr(call_log_module.reads, "shape_bypass", shape)
-
-    assert raised_by(enabled_log.bypass_by_entry_point) is interrupt
+    assert raised_by(lambda: enabled_log.read(two_statements, shape, what="a read")) is interrupt
     assert "execute" in recorded_connection
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+
+
+# --- `read`, the one method the log offers for reading it (#587) ----------
+# Its promises are the log's, so they are held here and not only through the
+# analysis that calls it: the analysis stays when the log moves.
+
+
+class _Answering(_FakeConnection):
+    """Answers the nth ``execute`` with n rows, and records the statements."""
+
+    def __init__(self, calls: list):
+        super().__init__(calls)
+        self.asked: list = []
+
+    def execute(self, statement):
+        self.calls.append("execute")
+        self.asked.append(statement)
+        n = len(self.asked)
+        return SimpleNamespace(all=lambda: [[n, row] for row in range(n)])
+
+
+class _AsyncAnswering(_Answering, _FakeAsyncConnection):
+    async def execute(self, statement):
+        return _Answering.execute(self, statement)
+
+
+@pytest.fixture
+def answering_connection(enabled_log, monkeypatch):
+    is_async = isinstance(enabled_log, AsyncCallLog)
+    connection = (_AsyncAnswering if is_async else _Answering)([])
+    monkeypatch.setattr(
+        engine_module,
+        "get_async_engine" if is_async else "get_sync_engine",
+        lambda: SimpleNamespace(connect=lambda: connection),
+    )
+    return connection
+
+
+def test_a_read_runs_its_statements_in_order_in_one_snapshot_and_shapes_their_rows(
+    enabled_log, answering_connection
+):
+    """Tuples, whatever row type the driver answers with, one row set per statement."""
+    first, second = two_statements()
+
+    shaped = resolve(enabled_log.read(
+        lambda: [first, second], lambda one, two: {"one": one, "two": two}, what="a read"
+    ))
+
+    assert shaped == {"one": [(1, 0)], "two": [(2, 0), (2, 1)]}
+    assert [id(s) for s in answering_connection.asked] == [id(first), id(second)]
+    assert answering_connection.calls == [
+        {"isolation_level": "REPEATABLE READ"}, "execute", "execute"
+    ]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+    assert (LEDGER.attempted, LEDGER.failures) == (0, {})
+
+
+@pytest.mark.parametrize("broken", ["build", "shape"])
+def test_a_read_whose_caller_brings_a_bug_costs_the_read_and_is_named(
+    enabled_log, answering_connection, caplog, broken
+):
+    def bug(*_):
+        raise ValueError("the caller's bug")
+
+    build, shape = (bug, tuple) if broken == "build" else (two_statements, bug)
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve(enabled_log.read(build, shape, what="the named read")) is None
+
+    assert [r.getMessage() for r in caplog.records] == [
+        "Call log read failed (the named read) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — ValueError: the caller's bug."
+    ]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("flavour", [SyncCallLog, AsyncCallLog], ids=["sync", "async"])
+def test_a_read_on_a_disabled_log_is_none_builds_nothing_and_books_nothing(flavour):
+    """The unforced gate. ``None``, so that it cannot pass for an empty answer."""
+    built = []
+
+    assert resolve(flavour().read(lambda: built.append(1), tuple, what="a read")) is None
+
+    assert built == []
+    assert (LEDGER.reads_attempted, LEDGER.attempted) == (0, 0)
+
+
+@pytest.mark.parametrize(("options", "on_the_loop"), [({}, True), ({"off_loop": True}, False)])
+@pytest.mark.parametrize("enabled_log", [AsyncCallLog], ids=["async"], indirect=True)
+def test_the_async_read_shapes_off_the_event_loop_only_when_asked(
+    enabled_log, answering_connection, options, on_the_loop
+):
+    """#443: a shaping that blocks would make concurrent model calls take turns."""
+    async def main():
+        shaped_in = await enabled_log.read(
+            two_statements, lambda *_: threading.get_ident(), what="a read", **options
+        )
+        return shaped_in == threading.get_ident()
+
+    assert asyncio.run(main()) is on_the_loop
 
 
 def test_a_deadline_over_a_read_is_still_a_timeout_error_above_it(monkeypatch):
@@ -1963,7 +2068,7 @@ def test_a_ctrl_c_while_a_refused_row_is_said_leaves_the_landed_writes_counted(
 
 def test_the_same_failures_that_are_not_interrupts_still_return(enabled_log, monkeypatch):
     """``OSError`` where the interrupts above were: absorbed, and counted once, as before #526."""
-    for read, answer in [("pending enrichment", []), ("newest pending", None), ("bypass count", None)]:
+    for read, answer in [("pending enrichment", []), ("newest pending", None), ("a caller's read", None)]:
         reset_ledger()
         executing_raises(enabled_log, monkeypatch, OSError("connection reset"))
         assert resolve(READS[read](enabled_log)) == answer

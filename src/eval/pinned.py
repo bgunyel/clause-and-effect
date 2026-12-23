@@ -99,7 +99,7 @@ class PinnedCases:
     from any tree and any text and still be an instance of this class. It is
     the test double a later suite would reach for, and the pin-read suite
     needed one in this change. Refusing it here keeps the whole guard in the
-    class, so :func:`src.db.repos.pin_read.require_pinned_cases` stays an
+    class, so :func:`src.log_analysis.pin_read.require_pinned_cases` stays an
     ``isinstance`` check, and every read that takes ``cases`` goes through
     it. An exact-type check at the read was the other way to close it, and it
     was rejected because the subclass would still build and be passed around,

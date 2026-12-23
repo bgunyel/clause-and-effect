@@ -7,7 +7,7 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`), the analysis over it (`src/log_analysis/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
 > | **Applied** | two revisions of four, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance. The other two are **not applied**: `9e4a467c0d21` (#467, the pending index's header arm) and `b7d3e1a5c942` (#520, its 200), written 2026-12-23. Until both are, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 17.4, empty table, the query as of #520 read `pending_enrichment` as a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`, with `enable_seqscan` on and off; `newest_pending` read a `Seq Scan` with it on and the same `BitmapOr` with it off. `9e4a467c0d21`'s predicate alone gave the same plans (footer, 2026-12-23). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging a predicate change and applying its revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 >
 > So the document is part description and part specification, and the two are
@@ -1365,7 +1365,20 @@ src/db/
   repos/             # the repository layer the rest of the code talks to
   capture/           # the write side: contexts, recorder, response readers, socket patch
   sweep.py           # the enrichment sweep (#436)
+
+src/log_analysis/    # what the log is read for; imports src/db/, never the reverse
+  reads.py           # the descriptive acceptance reads (#429)
+  pin_read.py        # the pin read and the reads beside it (#430)
+  queries.py         # one method per read, through the log's public `read`
 ```
+
+**The analysis is outside the log** (#587, 2026-12-23). The log is to move to
+`ai-common`, where other projects use it, and what this repository asks of its
+rows stays here (Bertan, 2026-12-22). So nothing in `src/db/`,
+`src/call_log_run.py` or `src/llm/call.py` imports `src/log_analysis/` or
+`src/eval/`, which `tests/test_log_boundary.py` holds. Until #587 the ten reads
+were methods of the two repositories, and the log imported the git check of the
+pinned cases for one of them.
 
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
 nothing about `src/db/`; `src/db/` reads config. That module's docstring carries
@@ -1375,8 +1388,7 @@ of them.
 
 ### The repository layer — `src/db/repos/`
 
-**Built 2026-08-26**, as three modules; `reads.py` (#429) and `pin_read.py`
-(#430) came later and have sections of their own. One split is what makes the
+**Built 2026-08-26**, as three modules. One split is what makes the
 layer checkable: `statements.py` builds SQLAlchemy Core constructs and never
 executes them, `call_log.py` executes them and carries the failure policy,
 `ledger.py` counts the writes that landed and did not, and the reads that ran
@@ -1387,12 +1399,18 @@ and no rows — which is the only way to see the two properties below at all.
 
 `AsyncCallLog` serves the judge path and `SyncCallLog` the product path, written
 out separately rather than sharing a base. The duplication is deliberate: the
-bodies differ only by `await`, save two stated differences. The async `_read`'s
+bodies differ only by `await`, save two stated differences. The async `read`'s
 `off_loop` shapes the pin read in a worker thread where the sync side has no
 loop to keep it off (#443), and only the async class raises a cancellation that
 was lost on its way out (#550, §*Failure policy*). Both alternatives — a base class with a hook per statement, or one
 class branching on a flag — hide which path a reader is on, in the layer whose
 whole purpose is that a failure on one path must not reach the other.
+
+**Each class has one public `read`** (#587), for any caller that brings
+statements and a shaping function. It runs them in one `REPEATABLE READ`
+snapshot, counts the read in the ledger, and returns `None` for a read that
+failed or did not run, so that neither can pass for an empty answer. The
+analysis is its caller today.
 
 **Three rules live here rather than in the callers.** A rule a caller has to
 remember is a rule that holds until the next call site is written, and all three
@@ -2786,8 +2804,8 @@ for years. It is recorded as a decision rather than left as an oversight.
 
 ### The descriptive acceptance reads
 
-Built in `src/db/repos/reads.py` (#429), with one method each on both
-repositories. There are seven: attempts per logical call, the bypass count by
+Built in `src/log_analysis/reads.py` (#429), with one method each on
+`AsyncLogAnalysis` and `SyncLogAnalysis` (`queries.py`). There are seven: attempts per logical call, the bypass count by
 `(entry_point, model)`, true cost per run on both levels, joint refusal per
 candidate set, provider variance within a run, generation-id agreement and the
 identity floor. They were written against revision `6c0e1d2a9b47` before any row
@@ -2849,9 +2867,9 @@ Reported on #429. Whether `only` accepts display names is **not observed**.
 
 ### The pin read
 
-Built in `src/db/repos/pin_read.py` (#430), beside the descriptive reads and in
+Built in `src/log_analysis/pin_read.py` (#430), beside the descriptive reads and in
 their shape: a statement builder, a pure shaping function, and one method on
-each repository. Four reads live there. The **pin read** judges one acceptance
+each of the two analysis classes. Four reads live there. The **pin read** judges one acceptance
 cell. The **positive control** is the pre-registration's §7 reproduction. The
 **acceptable set** is R-d's read over a family's pin reads, one read per
 cell: two reads of one cell are refused, since which is current is the

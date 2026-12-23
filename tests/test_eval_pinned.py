@@ -309,7 +309,7 @@ def test_a_shallow_copy_is_not_refused_and_pairs_nothing_new(repo):
 
 def test_a_loaded_set_is_accepted_by_the_reads(repo):
     """The control for the refusals above: what the loader returns still passes."""
-    from src.db.repos.pin_read import require_pinned_cases
+    from src.log_analysis.pin_read import require_pinned_cases
 
     _, tree = commit_tier1(repo, {"article_05_test_cases.json": article(5, ["as committed"])})
     loaded = pinned.load_pinned_cases(tree, repo=repo)
