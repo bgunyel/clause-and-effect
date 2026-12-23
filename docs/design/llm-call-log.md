@@ -1485,9 +1485,11 @@ someone can forget; `tests/test_migrations.py` covers the part that is visible
 in the text — every table, column and index in `Base.metadata` appears in the
 migration chain and the reverse — without Alembic and without a connection. It
 folds the chain over the six operations a column revision uses and **refuses any
-other**, rather than skipping it. It compares every index's predicate between
-model and migration, not only the names. For the second revision it also pins
-literals: every added column as its whole `sa.Column(...)` call, so type
+other**, rather than skipping it. It compares every index between model and
+migration on table, key columns, uniqueness, predicate and any other option,
+not only the name, and pins the set standing at the head as literals, so the two
+cannot agree on a unique one. For the second revision it also pins literals:
+every added column as its whole `sa.Column(...)` call, so type
 arguments, server default and nullability are all read, plus `routing_chain`'s
 explicit `USING` cast in both directions and the partial index's predicate as
 unchanged. What it cannot see is whether any of it was ever applied, and types

@@ -33,8 +33,10 @@ arguments, server default and nullability are all read. So are
 ``routing_chain``'s ``USING`` cast in both directions and the pending-enrichment
 index's predicate, which must be unchanged. Those literals come from the
 tickets, not from the models, so a column dropped from the revision and the
-models together still goes red. Every index's predicate is also compared
-between model and migration, which the name comparison alone never did.
+models together still goes red. Every index is also compared between model and
+migration on table, key columns, uniqueness, predicate and any other option,
+which the name comparison alone never did, and pinned against literals, so the
+two cannot agree on a wrong one.
 
 Three things this cannot see, all of which are the live check's job:
 
@@ -162,20 +164,47 @@ _FOLDED = {"create_table", "add_column", "drop_column", "alter_column",
            "create_index", "drop_index"}
 
 
-def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[str, str | None]]:
+def _value(node: ast.expr):
+    """A keyword's value: a literal as itself, and ``sa.text('…')`` as its SQL."""
+    if isinstance(node, ast.Call) and ast.unparse(node.func) == "sa.text":
+        (node,) = node.args
+    return ast.literal_eval(node)
+
+
+def _keywords(call: ast.Call) -> dict[str, object]:
+    return {keyword.arg: _value(keyword.value) for keyword in call.keywords}
+
+
+def _index_declaration(call: ast.Call) -> tuple[str, list[str], bool, dict]:
     """
-    ``({table: {columns}}, {index: predicate})`` after applying each revision's
+    ``(table, key columns, unique, {every other keyword})`` of a
+    ``create_index``: all it says but the name.
+
+    **Every keyword, not a list of the ones that matter.** ``_index_ops`` and the
+    fold kept the predicate alone, so ``unique=True`` or another key column in a
+    hand-written revision left every test green (#520, review round 1, G1). A
+    keyword this returns and no literal expects fails the comparison.
+    """
+    _, table, columns = call.args
+    options = _keywords(call)
+    unique = options.pop("unique", False)
+    return _value(table), _value(columns), unique, options
+
+
+def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[str, tuple]]:
+    """
+    ``({table: {columns}}, {index: declaration})`` after applying each revision's
     ``upgrade()`` calls in order.
 
     **A fold over six operations, not a reimplementation of Alembic.** It
-    tracks names, and the one index predicate this schema has, because those
-    are what an edit that skipped autogenerate gets wrong. Types, defaults and
-    nullability are asserted against literals for the map's revision only,
-    below, and the live empty-autogenerate check is still the only thing that
-    sees the database.
+    tracks table and column names and each index's declaration, because those
+    are what an edit that skipped autogenerate gets wrong. Column types,
+    defaults and nullability are asserted against literals for the map's
+    revision only, below, and the live empty-autogenerate check is still the
+    only thing that sees the database.
     """
     tables: dict[str, set[str]] = {}
-    indexes: dict[str, str | None] = {}
+    indexes: dict[str, tuple] = {}
     for calls in revisions:
         for call in calls:
             op = call.func.attr
@@ -200,16 +229,13 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
                     columns.remove(call.args[1].value)
                     columns.add(renamed.value)
             elif op == "create_index":
-                where = _keyword(call, "postgresql_where")
-                indexes[_name_argument(call.args[0])] = (
-                    where.args[0].value if where is not None else None
-                )
+                indexes[_name_argument(call.args[0])] = _index_declaration(call)
             elif op == "drop_index":
                 indexes.pop(_name_argument(call.args[0]))
     return tables, indexes
 
 
-def _schema() -> tuple[dict[str, set[str]], dict[str, str | None]]:
+def _schema() -> tuple[dict[str, set[str]], dict[str, tuple]]:
     return _fold([_op_calls(_module(path), "upgrade") for path in _chain()])
 
 
@@ -362,28 +388,29 @@ def test_every_model_index_is_created_by_a_migration():
     assert _created_indexes() == expected
 
 
-def test_every_model_index_has_the_predicate_its_migration_created():
+def test_every_model_index_is_declared_as_its_migration_created_it():
     """
     The pair, compared. Before #428's review, the index comparison above read
     names only. The model's predicate was pinned by a substring and the
     migration's by a literal, so the two could disagree with every test green
-    (round 1, G3). An index with no predicate must have none on either side.
+    (round 1, G3). Before #520's review only the predicate was compared, so a
+    column index made ``unique`` in the model passed too.
 
-    Both sides are text: the migration's is `sa.text('…')` read out of the AST,
-    the model's is the `postgresql_where` it was declared with.
+    Both sides are text: the migration's is read out of the AST, the model's is
+    what each ``Index`` was declared with. ``column.index is True`` does not see
+    uniqueness, which is why this reads the ``Index`` itself.
     """
-    standing = _schema()[1]
-    partial = set()
-    for table in Base.metadata.tables.values():
-        for index in table.indexes:
-            where = index.dialect_options["postgresql"]["where"]
-            model = None if where is None else str(where)
-            assert standing[index.name] == model, index.name
-            if model is not None:
-                partial.add(index.name)
-    # Written out, so the comparison cannot pass vacuously by having no partial
-    # index left to compare.
-    assert partial == {"ix_llm_attempt_pending_enrichment"}
+    declared = {
+        index.name: (
+            table.name,
+            [column.name for column in index.columns],
+            bool(index.unique),
+            {name: str(value) for name, value in index.dialect_kwargs.items()},
+        )
+        for table in Base.metadata.tables.values()
+        for index in table.indexes
+    }
+    assert declared == _schema()[1]
 
 
 def test_the_naming_convention_reached_the_migration():
@@ -604,7 +631,7 @@ HEADER_REVISION = "9e4a467c0d21"
 
 # Both predicates written out, from #467's brief and from the first revision,
 # never read off the model: the model's is compared with the chain's by
-# `test_every_model_index_has_the_predicate_its_migration_created`, and these
+# `test_every_model_index_is_declared_as_its_migration_created_it`, and these
 # literals are what keep the two from agreeing on a wrong one.
 BODY_ID_PREDICATE = "enriched_at IS NULL AND generation_id IS NOT NULL"
 HEADER_PREDICATE = (
@@ -614,19 +641,37 @@ HEADER_PREDICATE = (
 )
 
 
-def _index_ops(revision: str, function: str) -> list[tuple[str, str, str | None]]:
-    """``(op, index name, predicate)`` for each index op, in order."""
+def _index_ops(revision: str, function: str) -> list[tuple]:
+    """
+    Each index op, in order, with everything it says: ``(op, name, table, key
+    columns, unique, {options})`` for a create, ``(op, name, {keywords})`` for
+    a drop.
+    """
     ops = []
     for call in _op_calls(_module(_revision_file(revision)), function):
-        if call.func.attr not in ("create_index", "drop_index"):
+        if call.func.attr == "create_index":
+            said = _index_declaration(call)
+        elif call.func.attr == "drop_index":
+            (_,) = call.args
+            said = (_keywords(call),)
+        else:
             continue
-        where = _keyword(call, "postgresql_where")
-        ops.append((
-            call.func.attr,
-            _name_argument(call.args[0]),
-            where.args[0].value if where is not None else None,
-        ))
+        ops.append((call.func.attr, _name_argument(call.args[0]), *said))
     return ops
+
+
+def _creates_the_pending_index(predicate: str) -> tuple:
+    return (
+        "create_index", "ix_llm_attempt_pending_enrichment",
+        "llm_attempt", ["llm_server"], False, {"postgresql_where": predicate},
+    )
+
+
+def _drops_the_pending_index(predicate: str) -> tuple:
+    return (
+        "drop_index", "ix_llm_attempt_pending_enrichment",
+        {"table_name": "llm_attempt", "postgresql_where": predicate},
+    )
 
 
 def test_the_header_revision_follows_the_map_revision():
@@ -643,21 +688,21 @@ def test_the_header_revision_recreates_the_index_with_the_header_arm():
     the revision does nothing else.
     """
     assert _index_ops(HEADER_REVISION, "upgrade") == [
-        ("drop_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
-        ("create_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+        _drops_the_pending_index(BODY_ID_PREDICATE),
+        _creates_the_pending_index(HEADER_PREDICATE),
     ]
     assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "upgrade")) == 2
 
 
 def test_the_header_revision_downgrade_restores_the_body_id_predicate():
     assert _index_ops(HEADER_REVISION, "downgrade") == [
-        ("drop_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
-        ("create_index", "ix_llm_attempt_pending_enrichment", BODY_ID_PREDICATE),
+        _drops_the_pending_index(HEADER_PREDICATE),
+        _creates_the_pending_index(BODY_ID_PREDICATE),
     ]
     assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "downgrade")) == 2
 
 
-def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
+def test_the_index_standing_before_the_header_revision_is_the_body_id_one():
     """
     What the chain up to the map revision builds, which is what the live
     instance holds and what the header revision's downgrade must restore.
@@ -672,7 +717,9 @@ def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
     chain = _chain()
     upto_map = chain[: chain.index(_revision_file(MAP_REVISION)) + 1]
     standing = _fold([_op_calls(_module(path), "upgrade") for path in upto_map])[1]
-    assert standing["ix_llm_attempt_pending_enrichment"] == BODY_ID_PREDICATE
+    assert standing["ix_llm_attempt_pending_enrichment"] == (
+        "llm_attempt", ["llm_server"], False, {"postgresql_where": BODY_ID_PREDICATE},
+    )
 
 
 # --------------------------------------------------------------------------
@@ -702,22 +749,40 @@ def test_the_status_200_revision_recreates_the_index_with_the_200():
     index is dropped and created, and the revision does nothing else.
     """
     assert _index_ops(STATUS_200_REVISION, "upgrade") == [
-        ("drop_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
-        ("create_index", "ix_llm_attempt_pending_enrichment", STATUS_200_PREDICATE),
+        _drops_the_pending_index(HEADER_PREDICATE),
+        _creates_the_pending_index(STATUS_200_PREDICATE),
     ]
     assert len(_op_calls(_module(_revision_file(STATUS_200_REVISION)), "upgrade")) == 2
 
 
 def test_the_status_200_revision_downgrade_restores_the_header_predicate():
     assert _index_ops(STATUS_200_REVISION, "downgrade") == [
-        ("drop_index", "ix_llm_attempt_pending_enrichment", STATUS_200_PREDICATE),
-        ("create_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+        _drops_the_pending_index(STATUS_200_PREDICATE),
+        _creates_the_pending_index(HEADER_PREDICATE),
     ]
     assert len(_op_calls(_module(_revision_file(STATUS_200_REVISION)), "downgrade")) == 2
 
 
-def test_the_predicate_standing_after_the_chain_carries_the_200():
-    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == STATUS_200_PREDICATE
+def test_the_indexes_standing_after_the_chain_are_these():
+    """
+    Every index at the head, written out: table, key columns, uniqueness and
+    options. The pending index's predicate carries #520's 200.
+
+    **None is unique.** Many calls share a run, and many attempts a run, a call
+    and a server. A unique index on one of those keys refuses the second row,
+    and the log catches that error and loses the row. These literals are what
+    keep the model and the chain from agreeing on one that is.
+    """
+    assert _schema()[1] == {
+        "ix_llm_call_run_id": ("llm_call", ["run_id"], False, {}),
+        "ix_llm_attempt_call_id": ("llm_attempt", ["call_id"], False, {}),
+        "ix_llm_attempt_run_id": ("llm_attempt", ["run_id"], False, {}),
+        "ix_llm_attempt_generation_id": ("llm_attempt", ["generation_id"], False, {}),
+        "ix_llm_attempt_pending_enrichment": (
+            "llm_attempt", ["llm_server"], False,
+            {"postgresql_where": STATUS_200_PREDICATE},
+        ),
+    }
 
 
 def test_the_attempt_run_id_index_is_named_by_the_convention():
