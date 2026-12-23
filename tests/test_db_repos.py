@@ -1013,6 +1013,16 @@ def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
     call log may read clean on an outcome it does not know; had the commit
     truly failed, nothing was stamped, and its rows are left pending for a
     later sweep, unless an overlapping one stamped them first (#463).
+
+    **The other half of the trade** (#511). A ``COMMIT`` the server itself
+    refused gets the same answer: *may have landed*, one failure, no retry,
+    the pass stopped and its rows pending, though nothing applied and a retry
+    would have been safe. No test drives it apart, because nothing tells it
+    apart: routing on SQLSTATE was not taken. The case is practically
+    unreachable here (default isolation level, no deferred constraints),
+    nothing under ``src/`` classifies an exception by SQLSTATE, and an error
+    that carries one can still leave the outcome unknown (class 08, or
+    ``57P01`` in answer to the ``COMMIT``; reasoned, **not measured**).
     """
     calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
 
@@ -1054,6 +1064,60 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
         " — OSError: message withheld: it may quote a bound value. "
         "Further failures of this kind are counted, not logged."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failing", "unconfirmed"),
+    [({"commit_fails_at": {1}}, True), ({"fail_at": {1, 2, 3}}, False)],
+    ids=["a-failed-commit", "a-refused-deferral"],
+)
+def test_only_a_failed_commit_marks_the_lost_pass_unconfirmed(
+    enabled_log, monkeypatch, failing, unconfirmed
+):
+    """
+    #511: both passes report nothing written, and until then nothing in the
+    answer told them apart, so the sweep's ``Stopped:`` line could not either.
+    The mark is left out of ``EnrichmentLanded``'s equality, so it is read by
+    name here: ``== EnrichmentLanded(0)`` passes with it either way.
+    """
+    transaction(enabled_log, monkeypatch, **failing)
+
+    landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert (landed.written, landed.unconfirmed) == (0, unconfirmed)
+
+
+def test_a_retry_whose_commit_fails_is_one_failure_and_is_not_said_to_be_unconfirmed(
+    enabled_log, monkeypatch, caplog
+):
+    """
+    #511: the retry's own commit loses its acknowledgement, which
+    ``_commit_failed`` and ``enrich_attempts`` both made claims about and no
+    test drove. It is counted once, as a lost pass, with no third try, and
+    neither the line nor the mark that say *it may have landed* (rev-agent-465
+    measured a retry that said it, at PR #510's ``636d9d1``, surviving the
+    suite). It may have landed all the same: ``_commit_failed`` records that.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={2}, commit_fails_at={2})
+
+    with caplog.at_level(logging.WARNING):
+        landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert calls == [
+        "begin", STAMP, "execute raised", "rollback",
+        "begin",
+        "savepoint", STAMP, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit", "commit raised",
+    ]
+    assert landed == statements.EnrichmentLanded(0)
+    assert landed.unconfirmed is False
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert sweep_lines(caplog) == [
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
     ]
 
 

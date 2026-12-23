@@ -36,7 +36,7 @@ means *the provider did not report it*, which is exactly what omitting produces.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -252,10 +252,18 @@ class EnrichmentLanded:
     What one pass's writes became: how many were committed — all of them, or
     0 — and the rows **set aside**, whose own write the database refused and
     which were committed as a deferral instead (``enrich_attempts``).
+
+    ``unconfirmed`` says which kind of 0 it is (#511): the pass's first commit
+    failed after every write had executed, so **it may have landed** (#465).
+    It is not set for any other lost pass, the retry's own failed commit
+    among them (``_commit_failed`` says why). It is left **out of equality**,
+    so that the counts compare as they did before it existed; a caller that
+    means to check it reads it by name.
     """
 
     written: int
     set_aside: frozenset[uuid.UUID] = frozenset()
+    unconfirmed: bool = field(default=False, compare=False)
 
 
 def enrichment_write(write: EnrichmentWrite) -> Update:
