@@ -51,11 +51,11 @@ it landed at the first model call, after whatever ``main()`` had done.
   :mod:`src.llm.structured` restates the wording instead, because there the
   seam's own import is one of the steps being guarded.
 - **One warning per call, not per process**, which is an exception to design
-  §*Failure policy*'s Departure 5: the first failure of a kind is logged and
-  the rest are counted. Nothing counts these calls — the ledger may be the
-  module that did not import — so a warning that fell silent after the first
-  would leave the size of the loss unstated. The trade is a line per call on a
-  run whose storage layer is broken throughout.
+  §*Failure policy*'s Departure 5 as it stands for writes: the first failure of
+  a kind is logged and the rest are counted. Nothing counts these calls — the
+  ledger may be the module that did not import — so a warning that fell silent
+  after the first would leave the size of the loss unstated. The trade is a
+  line per call on a run whose storage layer is broken throughout.
 - **An attempt row can still be written, and it reads as a bypass.** When only
   :mod:`src.db.capture.recorder` fails to import, which the seam does not
   import on entry, the socket patch goes on, unless the entry point opted out

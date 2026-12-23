@@ -54,11 +54,11 @@ marked ``DEPARTURE`` at its column so it is easy to reverse:
     all**, and those are exactly the rows written when no wrapper published a
     call.
 
-**Five is not missing.** Departure 5 is the failure policy — the first failure
-of each kind is logged, not every failure — which is behaviour rather than a
-column. It lives in ``src/db/repos/ledger.py`` and is argued in the design's
-§Failure policy. The numbering is design-wide; closing the gap here would
-re-collide with it.
+**Five is not missing.** Departure 5 is the failure policy — the first write
+failure of each kind is logged, not every one, while every failed read is
+logged (#546) — which is behaviour rather than a column. It lives in
+``src/db/repos/ledger.py`` and is argued in the design's §Failure policy. The
+numbering is design-wide; closing the gap here would re-collide with it.
 
 Every other column added by the second revision (``6c0e1d2a9b47``) is an
 **amendment**, not a departure: an observation falsified the design, the design
