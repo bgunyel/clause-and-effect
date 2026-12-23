@@ -34,7 +34,6 @@ import asyncpg
 import psycopg
 import pytest
 from asyncpg.exceptions import PostgresError
-from pydantic import SecretStr
 from sqlalchemy.exc import (
     DataError,
     DBAPIError,
@@ -87,8 +86,8 @@ def db_url(monkeypatch):
     def _set(raw: str = FAKE_URL):
         monkeypatch.setattr(
             engine_module,
-            "get_settings",
-            lambda: SimpleNamespace(DB_URL=SecretStr(raw)),
+            "registered",
+            lambda: SimpleNamespace(db_url=lambda: raw),
         )
 
     return _set
@@ -209,13 +208,17 @@ def test_safe_target_survives_settings_that_cannot_be_read(monkeypatch):
     read, and the count of that failure asked this for its target, which read
     the same settings and raised, so the count was lost.
     """
-    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    monkeypatch.setattr(
+        engine_module, "registered", lambda: SimpleNamespace(db_url=_unreadable_settings)
+    )
     assert safe_target() == "<DB_URL unreadable>"
 
 
 def test_redact_withholds_the_message_when_settings_cannot_be_read(monkeypatch):
     """Nothing to strip it against, so nothing of it is let through."""
-    monkeypatch.setattr(engine_module, "get_settings", _unreadable_settings)
+    monkeypatch.setattr(
+        engine_module, "registered", lambda: SimpleNamespace(db_url=_unreadable_settings)
+    )
     assert engine_module.redact(f"auth failed for {FAKE_URL}") == (
         "<message withheld: DB_URL unreadable, so it cannot be redacted>"
     )
@@ -2202,7 +2205,7 @@ def test_the_session_settings_are_the_two_the_design_decided():
     interval or a bare integer meaning **milliseconds** — `SET statement_timeout
     = 10` would mean ten milliseconds and time out every query rather than none.
     """
-    assert engine_module.SESSION_SETTINGS == (
+    assert engine_module.session_settings("clause-and-effect") == (
         "SET statement_timeout = '10s'",
         "SET application_name = 'clause-and-effect'",
     )

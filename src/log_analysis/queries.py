@@ -29,6 +29,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from src.call_log.repos import AsyncCallLog, SyncCallLog
+import src.call_log_run  # noqa: F401 — registers the settings the log's gate reads (#588)
 from src.log_analysis import pin_read as pins
 from src.log_analysis import reads
 

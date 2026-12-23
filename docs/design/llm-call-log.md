@@ -460,6 +460,11 @@ judge: `build_structured_llm` (renamed — nothing about it judges),
 `src/eval/sufficiency/llm.py` is now an adapter holding the judge's vocabulary:
 `JudgeResponseError`, `StageResponse`, and the `stage=` labels.
 
+On 2026-12-23 the wrapper moved once more, into the log itself (#588): what
+invokes, times, logs and unwraps a call is `src/call_log/call.py`, with
+`StructuredPayload`, the shape it unwraps. What builds a model stayed in
+`src/llm/`.
+
 **Sequencing, and it is not the obvious one** — Bertan, 2026-08-26. Promoting
 code after it works is usually cheaper than promoting it during, but the socket
 patch reads the contextvar and imports from wherever the wrapper lands, so
@@ -690,11 +695,15 @@ first row was built, not when the seam was entered, and
 `finished_at - started_at` runs from the first model write to the normal exit;
 whatever `main()` did before it — loading data, the warm-up — is outside it.
 Stamping it at entry instead was considered and not done (#450 review round
-2): it would give the column two meanings, one on each side of the change. It sits beside `logging_setup.py` because logging is its only output
-channel, and every heavy import in it is deferred, so importing it costs the
+2): it would give the column two meanings, one on each side of the change.
+Every heavy import in it is deferred, so importing it costs the
 standard library.
 
-- **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
+**Entry points import it through `src/call_log_run.py`** (#588), which calls
+`setup_logging()` and then enters the log's seam. Logging is the exit report's
+only channel, and configuring it is the application's to do, not the log's.
+
+- **Enter.** When the depth goes from 0 to 1,
   `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
   starts fresh, and the gate `is_enabled()` is read. That set-up is guarded
   (#451): if an import, a reset or the gate raises, the seam logs one warning,
@@ -718,8 +727,8 @@ standard library.
   process start cannot leave a whole run uncaptured. With the log disabled the
   seam installs nothing and logs exactly one INFO line of its own, *Call log
   disabled (no DB_URL, or a test run) — capture not installed.*, and HTTP is
-  left as the caller made it. The logging it configured on entry is the
-  process's, though: root at INFO on stdout, so on an entry point that
+  left as the caller made it. The logging that `src/call_log_run.py` configured
+  on entry is the process's, though: root at INFO on stdout, so on an entry point that
   configured none of its own and `print`s its report, library INFO records —
   `httpx`'s line per request — land beside that report, enabled or not
   (`src/logging_setup.py`; open question 1 of #450). The exit sweep's own
@@ -1357,6 +1366,9 @@ plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 
 ```
 src/call_log/
+  settings.py        # what the application registers (#588); stdlib only
+  run.py             # the entry-point seam (#433); stdlib only
+  call.py            # llm_call() and llm_call_sync(), the wrapper
   engine.py          # async engine, session factory, the DB_URL gate
   counting.py        # the guard around counting a loss (#526); stdlib only
   error_types.py     # the name an exception is stored under, and what a stored
@@ -1365,6 +1377,10 @@ src/call_log/
   repos/             # the repository layer the rest of the code talks to
   capture/           # the write side: contexts, recorder, response readers, socket patch
   sweep.py           # the enrichment sweep (#436)
+  quiet.py           # keeps httpx's line per fetch out of a sweep's output (#466)
+
+src/call_log_run.py  # registers this repository's settings, and wraps the seam
+                     # in its logging setup; what every entry point imports
 
 src/log_analysis/    # what the log is read for; imports src/call_log/, never the reverse
   reads.py           # the descriptive acceptance reads (#429)
@@ -1374,14 +1390,33 @@ src/log_analysis/    # what the log is read for; imports src/call_log/, never th
 
 **The analysis is outside the log** (#587, 2026-12-23). The log is to move to
 `ai-common`, where other projects use it, and what this repository asks of its
-rows stays here (Bertan, 2026-12-22). So nothing in `src/call_log/`,
-`src/call_log/run.py` or `src/call_log/call.py` imports `src/log_analysis/` or
-`src/eval/`, which `tests/test_log_boundary.py` holds. Until #587 the ten reads
+rows stays here (Bertan, 2026-12-22). Until #587 the ten reads
 were methods of the two repositories, and the log imported the git check of the
 pinned cases for one of them.
 
+**The log knows nothing of the repository around it** (#588, 2026-12-23). It
+imports nothing under `src/` but itself and counts no path from its own files,
+which `tests/test_log_boundary.py` holds. What it needs, the application
+registers once per process as a `CallLogSettings`:
+
+| setting | here | used for |
+|---|---|---|
+| `project` | `clause-and-effect` | `application_name` on every connection |
+| `db_url` | `Settings.DB_URL` | the gate, the engines, the redactor, the migrations |
+| `openrouter_api_key` | `Settings.OPENROUTER_API_KEY` | the enrichment sweep |
+| `code_version` | `chunk_store.git_state` on the repository's root | `llm_run`'s commit and dirty paths |
+
+All but the name are functions, asked where the log is already guarded, so a
+setting that cannot be read costs a warning and the rows and never the call, and
+registering costs nothing. With nothing registered the log is off, and the seam
+warns. **Registered rather than passed** (Bertan, 2026-12-23): `llm_call` and the
+socket patch need them too, so passing them would have been an argument at every
+model call. The commit is the case that made the last row necessary: `context.py`
+found the repository by counting three folders up from itself, and from an
+installed package that is the environment's folder, with no error raised.
+
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
-nothing about `src/call_log/`; `src/call_log/` reads config. That module's docstring carries
+nothing about `src/call_log/`; `src/call_log_run.py` stands between the two. That module's docstring carries
 an explicit contract — no LLM dependency, 0.21s import, paid by all eight modules
 that import it — and inverting the dependency would put SQLAlchemy on every one
 of them.
@@ -1866,8 +1901,8 @@ a long-lived server is not a script invocation.
 |---|---|
 | `run_id` | generated uuid; the join key |
 | `entry_point` | caller, e.g. `probe_a2_stability.py` |
-| `commit_sha` | `chunk_store.git_state` |
-| `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
+| `commit_sha` | the registered `code_version`: here `chunk_store.git_state` |
+| `git_dirty_paths` | the registered `code_version`; JSONB, **departure 1** — the paths, not a boolean |
 | `started_at` | the first row's build: the first call or attempt row of the run, not the seam's entry (§*The entry-point seam*) |
 | `finished_at` | the entry-point seam, at a normal exit |
 | `hostname` | for when runs come from more than one machine |
@@ -2508,7 +2543,7 @@ not decided; #518's measurement is what a decision would start from.
 over 100 pending rows printed 101 lines — measured at #466's triage, with a
 fake log and `httpx.MockTransport` — between the entry point's output and the
 exit report. Both the exit pass and the standalone command run the sweep
-inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
+inside `quiet_httpx()` (`src/call_log/quiet.py`), which holds the module-global
 `httpx` logger at WARNING or above and puts its level back afterwards, raised
 or not; `httpx` has no logger per client to configure instead. `httpcore` is
 left alone: it is its own logger, not a child of `httpx`, and it logs at DEBUG

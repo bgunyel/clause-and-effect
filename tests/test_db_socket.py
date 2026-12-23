@@ -155,8 +155,8 @@ def rows(monkeypatch):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
     monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
@@ -1354,7 +1354,7 @@ def test_importing_the_patch_installs_nothing():
     probe = (
         "import httpx\n"
         "import src.call_log.capture.socket_patch as p\n"
-        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__clause_and_effect_socket_patch__'))\n"
+        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__call_log_socket_patch__'))\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", probe],
@@ -1506,8 +1506,8 @@ def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatc
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(recorder, "record_call", record_call)
     transport = Transport(ok)
@@ -2031,7 +2031,7 @@ def test_a_pool_with_no_entries_is_stored_as_sent_without_a_warning(rows, caplog
 
 def _raise_from_the_settings(monkeypatch):
     """
-    Make the gate raise the way it really can: ``get_settings`` itself fails.
+    Make the gate raise the way it really can: reading the registered ``DB_URL`` fails.
 
     Not ``is_enabled`` replaced (review round 1, G1). Every failure path that
     counts or describes the loss reads the same settings, so a fault injected
@@ -2041,7 +2041,7 @@ def _raise_from_the_settings(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])
@@ -2149,14 +2149,14 @@ def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
     # on it to hold against a second copy of the module. Asserted present
     # here, because the absence below holds for any spelling once `_MARK` is
     # renamed, and the rename survived the literal alone.
-    assert hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
-    assert hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+    assert hasattr(httpx.Client.send, "__call_log_socket_patch__")
+    assert hasattr(httpx.AsyncClient.send, "__call_log_socket_patch__")
 
     # Both restored by `rows`' monkeypatch.
     httpx.Client.send = foreign_sync(httpx.Client.send)
     httpx.AsyncClient.send = foreign_async(httpx.AsyncClient.send)
-    assert not hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
-    assert not hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+    assert not hasattr(httpx.Client.send, "__call_log_socket_patch__")
+    assert not hasattr(httpx.AsyncClient.send, "__call_log_socket_patch__")
     assert socket_patch.installed() is True
 
     socket_patch.install()
@@ -2400,7 +2400,7 @@ def settings_quoting_a_secret(rows, monkeypatch, tmp_path):
     # would hold for any logging at all.
     with pytest.raises(Exception, match=QUOTED_SECRET):
         settings()
-    monkeypatch.setattr(engine_module, "get_settings", settings)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=settings))
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])

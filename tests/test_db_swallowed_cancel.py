@@ -30,7 +30,6 @@ from types import SimpleNamespace
 import asyncpg
 import pytest
 from asyncpg.transaction import Transaction
-from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
@@ -191,7 +190,7 @@ def _clean_ledger():
 def enabled(monkeypatch):
     """The gate forced open, as ``test_db_repos``' ``enabled_log`` does it."""
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
 

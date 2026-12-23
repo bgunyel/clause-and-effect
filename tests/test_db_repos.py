@@ -33,7 +33,6 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from pydantic import SecretStr
 from sqlalchemy import literal, select
 from sqlalchemy.dialects import postgresql
 
@@ -124,7 +123,7 @@ def enabled_log(request, monkeypatch):
     process. Trap 5 is tested separately, on the unforced gate.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     return request.param()
@@ -1492,7 +1491,7 @@ def test_a_later_read_failures_message_is_redacted(monkeypatch, caplog):
     message quotes, with a detail line after its main one.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     ledger = WriteLedger()
     leak = ValueError(
@@ -1882,7 +1881,7 @@ def test_a_deadline_over_a_read_is_still_a_timeout_error_above_it(monkeypatch):
     arrived. The read it cost is counted under what reached it.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
 

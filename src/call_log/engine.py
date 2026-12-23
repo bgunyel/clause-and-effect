@@ -34,7 +34,7 @@ numbers have their reasons attached rather than looking arbitrary:
 - **Statement 10s**, set as a server-side GUC rather than a client-side
   cancel, so the server stops working on it too — but applied **after** the
   connection is open rather than as a startup parameter, because the pooler
-  swallows startup parameters. See :data:`SESSION_SETTINGS`.
+  swallows startup parameters. See :func:`session_settings`.
 - **Pool 5 + 5 overflow, not ``NullPool``.** In the *session* pooler on 5432 a
   pooler connection is held for the session's duration, so opening and closing
   one per write is the expensive option — the opposite of the advice that
@@ -120,7 +120,7 @@ from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-from src.config import get_settings
+from src.call_log.settings import registered
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine, URL
@@ -146,10 +146,6 @@ POOL_TIMEOUT_SECONDS = 10
 CONNECT_TIMEOUT_SECONDS = 10
 STATEMENT_TIMEOUT_SECONDS = 10
 
-# Stamped on every connection so a session on the Supabase dashboard can be
-# traced back to this repository rather than showing up as an anonymous client.
-APPLICATION_NAME = "clause-and-effect"
-
 _lock = threading.Lock()
 _async_engine: AsyncEngine | None = None
 _sync_engine: Engine | None = None
@@ -162,10 +158,17 @@ _sync_engine: Engine | None = None
 # back `2min` (the project default) and `application_name` read back
 # `Supavisor`, and `SELECT pg_sleep(30)` ran to completion. Decision 20 was
 # quietly not in force.
-SESSION_SETTINGS = (
-    f"SET statement_timeout = '{STATEMENT_TIMEOUT_SECONDS}s'",
-    f"SET application_name = '{APPLICATION_NAME}'",
-)
+def session_settings(project: str) -> tuple[str, ...]:
+    """
+    ``project`` is stamped on every connection, so that a session on the
+    Supabase dashboard can be traced back to the application that opened it
+    rather than showing up as an anonymous client. It stands between quotes
+    here, which ``CallLogSettings`` has made safe by refusing any but plain names.
+    """
+    return (
+        f"SET statement_timeout = '{STATEMENT_TIMEOUT_SECONDS}s'",
+        f"SET application_name = '{project}'",
+    )
 
 
 def _apply_session_settings(dbapi_connection, _connection_record) -> None:
@@ -185,7 +188,7 @@ def _apply_session_settings(dbapi_connection, _connection_record) -> None:
     """
     cursor = dbapi_connection.cursor()
     try:
-        for statement in SESSION_SETTINGS:
+        for statement in session_settings(registered().project):
             cursor.execute(statement)
     finally:
         cursor.close()
@@ -196,7 +199,7 @@ def engine_url(raw: str, driver: str) -> URL:
     """
     Rewrite ``raw`` onto ``driver``, keeping everything else untouched.
 
-    Pure, and separated from :func:`get_settings` on purpose: it is the one
+    Pure, and separated from the settings on purpose: it is the one
     piece of this module a hermetic test can exercise directly, without an
     environment and without a connection.
     """
@@ -234,16 +237,17 @@ def is_enabled() -> bool:
 
     Absent ``DB_URL`` is the default and means *do not write*: a fresh clone
     runs the whole pipeline with no infrastructure, and no entry point has to
-    opt out of logging.
+    opt out of logging. So do settings that were never registered (#588).
     """
     if _under_pytest():
         return False
-    return bool(get_settings().DB_URL.get_secret_value().strip())
+    return bool(raw_url())
 
 
 def raw_url() -> str:
     """
-    The configured ``DB_URL``, stripped. Empty string when there is none.
+    The registered ``DB_URL``, stripped. Empty string when there is none, or
+    when the application registered no settings at all.
 
     Public because the migration environment reads it too, and one function
     means one answer to "is a URL configured?" — the stripping in particular,
@@ -252,7 +256,8 @@ def raw_url() -> str:
     being empty: :func:`_require_url` says the call log's writes were not gated,
     which is not what a migration run needs to hear.
     """
-    return get_settings().DB_URL.get_secret_value().strip()
+    settings = registered()
+    return "" if settings is None else settings.db_url().strip()
 
 
 # The start of a URL that reads as a netloc, a host and perhaps a port in
@@ -886,7 +891,7 @@ def get_async_engine() -> AsyncEngine:
                     # asyncpg spells the connect timeout `timeout`. It is
                     # client-side, so unlike the GUCs it survives the pooler.
                     # `server_settings` deliberately absent — see
-                    # SESSION_SETTINGS.
+                    # session_settings().
                     "timeout": float(CONNECT_TIMEOUT_SECONDS),
                 },
             )
@@ -913,7 +918,7 @@ def get_sync_engine() -> Engine:
                 connect_args={
                     # A libpq keyword, handled client-side. The GUCs that would
                     # travel here as `options="-c ..."` are set after connect
-                    # instead — see SESSION_SETTINGS.
+                    # instead — see session_settings().
                     "connect_timeout": CONNECT_TIMEOUT_SECONDS,
                 },
             )

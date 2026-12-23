@@ -293,6 +293,7 @@ import httpx
 from src.call_log.capture.response import as_generation_id
 from src.call_log.models import EnrichmentOutcome
 from src.call_log.repos.statements import EnrichmentLanded, EnrichmentWrite
+from src.call_log.settings import registered
 
 logger = logging.getLogger(__name__)
 
@@ -688,9 +689,8 @@ def _refused(answer: _Answer) -> str:
 
 
 def _api_key() -> str:
-    from src.config import get_settings
-
-    return get_settings().OPENROUTER_API_KEY.get_secret_value()
+    settings = registered()
+    return "" if settings is None else settings.openrouter_api_key()
 
 
 def _headers(api_key: str) -> dict[str, str]:

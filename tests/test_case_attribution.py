@@ -57,8 +57,8 @@ def rows(monkeypatch):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(recorder, "record_call", record_call)
     monkeypatch.setattr(recorder, "record_call_sync", record_call_sync)

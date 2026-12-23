@@ -9,10 +9,9 @@ the log is enabled through the gate's own inputs, as ``test_db_socket``'s
 ``rows`` fixture does, and every function that would open a connection —
 warm-up, ``finish_run``, dispose — is a recorder.
 
-**``setup_logging`` is a recorder too.** The real one clears the root logger's
-handlers, which would remove pytest's capture handler and leave a stdout
-handler behind for every later test. That the seam calls it is asserted, not
-what it installs; ``tests/test_logging_setup.py`` owns the latter.
+**The seam under test is the log's own**, :mod:`src.call_log.run`, which leaves
+the root logger alone (#588). What this repository's entry points import wraps
+it in ``setup_logging``, and ``tests/test_call_log_run_entry.py`` owns that.
 
 Expected values are literals: the log lines, the order of events, the values
 handed to ``finish_run``.
@@ -29,6 +28,8 @@ import httpx
 import pytest
 
 from src.call_log import run as seam
+from src.call_log import settings as settings_module
+from src.call_log.settings import CallLogSettings
 from src import logging_setup
 import src.call_log as db_package
 from src.call_log import engine as engine_module
@@ -49,7 +50,6 @@ WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 ORIGINAL_ASYNC_SEND = httpx.AsyncClient.send
 ORIGINAL_SYNC_SEND = httpx.Client.send
 # Taken before any fixture replaces them, for the tests that run the real ones.
-REAL_SETUP_LOGGING = logging_setup.setup_logging
 REAL_SWEEP_ASYNC = seam._sweep_async
 REAL_SWEEP_SYNC = seam._sweep_sync
 REAL_FINISH_ASYNC = call_log.AsyncCallLog.finish_run
@@ -59,8 +59,9 @@ REAL_FINISH_SYNC = call_log.SyncCallLog.finish_run
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
     """
-    Pin both ``send`` methods so an install is undone, and stand in for
-    ``setup_logging``. ``events`` is the order the seam did things in.
+    Pin both ``send`` methods so an install is undone, and register settings
+    with no ``DB_URL``, so that no test depends on what an earlier module's
+    import registered. ``events`` is the order the seam did things in.
     """
     reset_run()
     reset_ledger()
@@ -68,9 +69,10 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", ORIGINAL_ASYNC_SEND)
     monkeypatch.setattr(httpx.Client, "send", ORIGINAL_SYNC_SEND)
     events: list = []
-    monkeypatch.setattr(
-        logging_setup, "setup_logging", lambda *a, **k: events.append("setup_logging")
-    )
+    monkeypatch.setattr(settings_module, "_registered", CallLogSettings(
+        project="a-project", db_url=lambda: "", openrouter_api_key=lambda: "",
+        code_version=lambda: ("c6cf492", []),
+    ))
     yield events
     reset_run()
     reset_ledger()
@@ -117,7 +119,32 @@ def test_a_disabled_log_installs_nothing_and_says_so_once(caplog, events):
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_seam_with_no_settings_registered_warns_and_runs_the_body(
+    monkeypatch, events, caplog, flavour
+):
+    """
+    #588: an application that enters the seam meant to log, so the forgotten
+    ``register`` is a warning and not the disabled log's INFO line. The gate is
+    forced past pytest's own guard, so that it answers from the settings.
+    """
+    monkeypatch.setattr(settings_module, "_registered", None)
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
+        verdict = run_seam(flavour, lambda: events.append("body"))
+
+    assert verdict is False
+    assert events == ["body"]
+    assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [(
+        "WARNING",
+        "Call log disabled: the application registered no settings "
+        "(src.call_log.settings.register) — capture not installed.",
+    )]
 
 
 def test_the_sync_seam_leaves_http_alone_too(caplog, events):
@@ -131,7 +158,7 @@ def test_the_sync_seam_leaves_http_alone_too(caplog, events):
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
 
 
 # --------------------------------------------------------------------------
@@ -178,8 +205,8 @@ def enabled(events, monkeypatch):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(engine_module, "warm_up_async", warm_up_async)
     monkeypatch.setattr(engine_module, "warm_up_sync", warm_up_sync)
@@ -233,7 +260,7 @@ DISPOSE = {"async": ["dispose_sync", "dispose_async"], "sync": ["dispose_sync"]}
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog, flavour):
     """
-    Enter: logging, warm-up, install. Normal exit: ``finish_run`` with the
+    Enter: warm-up, install. Normal exit: ``finish_run`` with the
     socket's counters, then the sweep. ``finally``: the report, then dispose.
     """
     def body():
@@ -249,7 +276,7 @@ def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog
     assert socket_patch.installed()
     assert not seam.entered()
     assert events == [
-        "setup_logging", "warm_up", "body",
+        "warm_up", "body",
         ("finish_run", RUN_ID, 3, 2), "sweep", *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
@@ -359,7 +386,7 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
     assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
     assert httpx.Client.send is ORIGINAL_SYNC_SEND
     assert events == [
-        "setup_logging", "warm_up", "body",
+        "warm_up", "body",
         ("finish_run", RUN_ID, None, None), "sweep", *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
@@ -520,7 +547,7 @@ def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
     with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour)
 
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: nothing was written (no writes were attempted).",
         "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
@@ -708,7 +735,7 @@ def test_an_exceptional_exit_is_not_finished_and_still_reports_and_disposes(
         with pytest.raises(raised):
             run_seam(flavour, body)
 
-    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert events == ["warm_up", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: 1 of 1 writes landed.",
         "Call log seam: 1 requests matched, 0 passed through, 1 attempt rows written.",
@@ -749,7 +776,7 @@ def test_a_nested_seam_warns_and_leaves_the_outer_in_charge(enabled, events, cap
 
     assert inner_verdicts == [True]
     assert events == [
-        "setup_logging", "warm_up", "setup_logging", "inner body",
+        "warm_up", "inner body",
         ("finish_run", RUN_ID, 1, 0), "sweep", *DISPOSE[flavour],
     ]
     inner_records = [
@@ -784,7 +811,7 @@ def test_a_second_seam_in_one_process_starts_a_fresh_run(enabled, events, flavou
 
     assert first[-len(DISPOSE[flavour]) - 2] == ("finish_run", RUN_ID, 2, 1)
     assert seen == {"written": False, "matched": 0, "ledger": 0}
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -947,8 +974,8 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
     """
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "  ")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "  "),
     )
 
     with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
@@ -960,7 +987,7 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -979,7 +1006,7 @@ def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
     with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: finishing the run failed (RuntimeError: finish defect).",
     ]
@@ -1007,7 +1034,7 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
     assert events == [
-        "setup_logging", "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
+        "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: the enrichment sweep failed (RuntimeError: sweep defect).",
@@ -1160,7 +1187,7 @@ def _raises_attribute_error_naming(module, name: str):
 
 def _settings_unreadable(monkeypatch):
     """
-    A set-up fault: the gate raises the way it really can, from ``get_settings``
+    A set-up fault: the gate raises the way it really can, from the settings
     (#451's review round 1, N1; ``test_db_socket``'s ``_raise_from_the_settings``
     says why). Replacing ``is_enabled`` instead left the redactor reading
     settings, and pinned a message no real run can log.
@@ -1168,7 +1195,7 @@ def _settings_unreadable(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 def _raises(module, name: str):
@@ -1266,7 +1293,7 @@ def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_ru
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", warning),
     ]
@@ -1294,7 +1321,7 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
     assert httpx.Client.send is ORIGINAL_SYNC_SEND
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
@@ -1388,7 +1415,7 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", warning),
     ]
@@ -1426,7 +1453,7 @@ def test_a_redactor_that_raises_withholds_the_message_and_never_raises(
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", f"Call log: setting up the run failed (RuntimeError: {withheld})."),
     ]
@@ -1521,7 +1548,7 @@ def test_a_body_that_calls_a_model_runs_it_unlogged_when_the_storage_layer_is_br
         response = sync_main() if flavour == "sync" else asyncio.run(async_main())
 
     assert response.value == "the answer"
-    assert events == ["setup_logging", ("work", False), "model"]
+    assert events == [("work", False), "model"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         (
             "WARNING",
@@ -1741,8 +1768,8 @@ def secret_url(monkeypatch):
     """The log enabled through the gate's own inputs, on a URL with a password."""
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: SECRET_URL)),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: SECRET_URL),
     )
 
 
@@ -1931,7 +1958,7 @@ def swept_for_real(enabled, monkeypatch):
     httpx_logger.setLevel(0)
     stream = io.StringIO()
     root.handlers.clear()
-    REAL_SETUP_LOGGING(stream=stream)
+    logging_setup.setup_logging(stream=stream)
     yield stream
     root.handlers.clear()
     root.handlers.extend(handlers)
@@ -2108,7 +2135,7 @@ def test_an_interrupted_finish_is_one_failed_write_in_the_exit_report(
     assert [line.partition(" at ")[0] for line in said] == [
         "Call log write failed (run.finished_at)"
     ]
-    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert events == ["warm_up", *DISPOSE[flavour]]
     assert not seam.entered()
 
 

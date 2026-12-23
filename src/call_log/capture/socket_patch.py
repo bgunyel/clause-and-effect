@@ -214,10 +214,10 @@ ENABLED = "enabled"
 
 # The `request.extensions` key that says this patch wrote the header, so that a
 # retry re-sending the same `Request` records `injected` again (see step 3).
-INJECTED_MARK = "clause_and_effect.metadata_header_injected"
+INJECTED_MARK = "call_log.metadata_header_injected"
 
 # Set on the replacement functions, so an install can recognise its own work.
-_MARK = "__clause_and_effect_socket_patch__"
+_MARK = "__call_log_socket_patch__"
 
 
 def capture(request: httpx.Request) -> str | None:
@@ -541,7 +541,7 @@ def _begin(request: httpx.Request) -> _Pending | None:
     failing the entry point. So the patch is on because an earlier lifecycle
     in the process or a hand-rolled :func:`install` put it there, and the
     installer never uninstalls. After an earlier lifecycle the gate answered
-    when it installed, and ``get_settings`` is ``lru_cache``'d, so the gate
+    when it installed, and this repository's ``get_settings`` is ``lru_cache``'d, so the gate
     raises now only once that cache has been cleared; a hand-rolled install
     asks no gate, so after one it can raise from the start. The gate still comes
     before either seam counter, so a disabled log counts nothing, matched or

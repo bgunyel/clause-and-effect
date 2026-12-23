@@ -54,7 +54,6 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
-from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 from src.call_log import engine as engine_module
@@ -2120,7 +2119,7 @@ def flavour(request):
 
 @pytest.fixture
 def enabled(monkeypatch):
-    monkeypatch.setattr(engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL)))
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL))
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
 
 

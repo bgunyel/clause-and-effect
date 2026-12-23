@@ -38,17 +38,20 @@ While they lived in ``llm_config`` they had to be deferred like ``get_llm``,
 because that module imports ``ai_common.enums`` — 0.24s and 195 modules when
 measured on 2026-08-23 — to
 build its roster. :mod:`src.llm.channels` imports nothing, so the three strings
-now cost nothing to name where they are used. :mod:`src.llm.attribution`, the
-other module-scope import here (#25), imports nothing either.
+now cost nothing to name where they are used. :mod:`src.llm.attribution`
+(#25) imports nothing either. ``StructuredPayload`` comes from the call log's
+:mod:`src.call_log.call`, which unwraps it and is to move to ``ai-common`` (#588);
+that module defers the storage layer, so it loads no SQLAlchemy.
 """
 from __future__ import annotations
 
 import logging
 
-from typing import TYPE_CHECKING, Any, Dict, Generic, TypeVar, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Dict, TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
 
+from src.call_log.call import StructuredPayload
 from src.llm.attribution import APP_TITLE, APP_URL
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA, TOOL_CALL_AUTO
 
@@ -135,6 +138,7 @@ def _warn_outside_the_seam() -> None:
     if _warned_outside_the_seam:
         return
     try:
+        import src.call_log_run  # noqa: F401 — registers the settings the gate reads (#588)
         from src.call_log.run import entered
 
         if entered():
@@ -179,28 +183,6 @@ def _warn_outside_the_seam() -> None:
 
 # The structured-output shape one call returns. Each call site has its own.
 _SchemaT = TypeVar("_SchemaT", bound=BaseModel)
-
-
-class StructuredPayload(TypedDict, Generic[_SchemaT]):
-    """
-    What ``with_structured_output(..., include_raw=True)`` returns.
-
-    Declared rather than left as an untyped dict because the whole cost
-    mechanism rests on the shape: ``parsed`` is what the caller wanted, and
-    ``raw`` is the ``AIMessage`` carrying the metadata the parsed object throws
-    away. Without ``include_raw`` the chain yields ``parsed`` alone and there is
-    no message left to read a price off.
-
-    **This is LangChain's contract, not the judge's**, which is the observation
-    that let the whole classification of a failed call move down here: a
-    product-path structured-output call fails to coerce in exactly this shape,
-    and a shared wrapper that reads it is not duck-typing something defined
-    upstairs.
-    """
-
-    raw: Any
-    parsed: _SchemaT | None
-    parsing_error: Any
 
 
 def payload_from_tool_call(

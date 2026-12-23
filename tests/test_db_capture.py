@@ -36,7 +36,6 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
-from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 import src.call_log as db_package
@@ -609,8 +608,8 @@ def wrapper(request, monkeypatch, fake_run):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(call_module, "_now", lambda: WHEN)
     if flavour == "async":
@@ -1198,7 +1197,7 @@ def _gate_raises(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 # Every step of the wrappers' set-up that can fail, in the order it runs, with
@@ -1606,8 +1605,8 @@ def gate_open(monkeypatch):
     """The log enabled, on a URL nothing here connects to."""
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SecretStr("postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
 
 

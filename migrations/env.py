@@ -67,6 +67,7 @@ from src.call_log.engine import (
     safe_target,
 )
 from src.call_log.models import Base
+import src.call_log_run  # noqa: F401 — registers the DB_URL that raw_url reads (#588)
 from src.logging_setup import setup_logging
 
 logger = logging.getLogger("alembic.env")

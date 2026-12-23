@@ -89,21 +89,25 @@ generator build a model, and their only route to `ai_common`'s model layer,
 `get_llm`, the import that costs torch; the judge still loads `ai_common.enums`
 through `llm_config.py`, and other modules import `ai_common` directly,
 which
-`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
-`llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
-`sum_costs`). Everything here encodes a fact about
+`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists).
+Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
-over it and holds the judge's vocabulary — `JudgeResponseError`,
+over it and over `src/call_log/call.py`, and holds the judge's vocabulary — `JudgeResponseError`,
 `StageResponse`, the `stage=` labels — and, because `stage_call` is the one
 place every judge call passes and no product call does, the backstop that
 counts judge calls made with no case or no declared outer deadline (#435).
 
 **`src/call_log/`** — the LLM call log: `llm_run` (per process) / `llm_call` (per
 logical call) / `llm_attempt` (per upstream HTTP request). It sits directly under
-`src/` because both the product and judge paths make model calls. `capture/` is
+`src/` because both the product and judge paths make model calls. `call.py` is
+the wrapper every call goes through (`llm_call` / `llm_call_sync` — invoke, time,
+log, unwrap; `CallRecord`, `LlmResponse`, `sum_costs`). `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
-writes `llm_attempt`. **`src/call_log/run.py`** is the entry-point seam —
+writes `llm_attempt`. It is to move to `ai-common`, so it imports nothing under
+`src/` but itself (`tests/test_log_boundary.py`); what it needs from here,
+**`src/call_log_run.py`** registers (#588). That module is also what entry points
+import the seam from (`src/call_log/run.py`), with `setup_logging()` before it —
 `async with call_log_run()` / `with call_log_run_sync()` — which installs that
 patch when the log is enabled — unless the entry point measures the wire and
 passes `capture_attempts=False` — finishes the run and logs the exit report.
@@ -117,8 +121,7 @@ live row.
 
 **`src/log_analysis/`** — what the log is read for: the acceptance reads and the
 pin read, through the log's public `read`. It imports `src/call_log/` and never the
-reverse, because the log is to move to `ai-common` and the analysis stays
-(#587, `tests/test_log_boundary.py`).
+reverse, because the log is to move to `ai-common` and the analysis stays (#587).
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so

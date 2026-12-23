@@ -327,15 +327,15 @@ KEY = "OPENROUTER_API_KEY"
 ENDPOINT = "openrouter.ai"
 
 #: What each entry is: `config.py` declares the key; `llm_config.py` reads it
-#: into the roster `get_llm` builds from; `sweep.py` reads it, and names the
-#: endpoint, for the `/api/v1/generation` metadata GET, which is not a model
-#: request; `socket_patch.py` names the endpoint as its capture predicate;
+#: into the roster `get_llm` builds from; `call_log_run.py` registers it with the
+#: call log, whose `sweep.py` names the endpoint, for the `/api/v1/generation`
+#: metadata GET, which is not a model request; `socket_patch.py` names the endpoint as its capture predicate;
 #: `embedding_generator.py` builds an OpenAI client for embeddings at
 #: api.openai.com.
 OTHER_ROUTES = [
     "src/call_log/capture/socket_patch.py openrouter.ai",
-    "src/call_log/sweep.py OPENROUTER_API_KEY",
     "src/call_log/sweep.py openrouter.ai",
+    "src/call_log_run.py OPENROUTER_API_KEY",
     "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
     "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
     "src/clause_and_effect/retrieval/embedding_generator.py openai",

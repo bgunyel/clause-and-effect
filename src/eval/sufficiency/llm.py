@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.runnables import Runnable
 
-    from src.llm.structured import StructuredPayload
+    from src.call_log.call import StructuredPayload
 
 logger = logging.getLogger(__name__)
 

@@ -8,8 +8,8 @@ raw message ``include_raw=True`` keeps. Every caller gets an
 :class:`LlmResponse` rather than a bare value, so a run can report its spend
 without any call site having to know how spend is totalled.
 
-**Nothing in this module is judge-specific**, which is why it sits beside
-``config.py`` rather than under ``src/eval/``. The three outcomes it tells apart
+**Nothing in this module is judge-specific**, which is why it is not under
+``src/eval/``. The three outcomes it tells apart
 are properties of calling a model through LangChain: a structured-output call on
 the product path fails to coerce exactly as a judge stage's does. The judge's
 own vocabulary — ``stage``-worded messages, ``JudgeResponseError``,
@@ -83,6 +83,7 @@ from typing import (
     Iterable,
     Literal,
     Tuple,
+    TypedDict,
     TypeVar,
 )
 
@@ -90,7 +91,6 @@ from pydantic import BaseModel
 
 from src.call_log.run import _failed as _log_step_failed
 from src.call_log.capture import response as response_reader
-from src.llm.structured import StructuredPayload
 
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
@@ -98,6 +98,30 @@ if TYPE_CHECKING:
 
 # The structured-output shape one call returns.
 _SchemaT = TypeVar("_SchemaT", bound=BaseModel)
+
+
+class StructuredPayload(TypedDict, Generic[_SchemaT]):
+    """
+    What ``with_structured_output(..., include_raw=True)`` returns.
+
+    Declared rather than left as an untyped dict because the whole cost
+    mechanism rests on the shape: ``parsed`` is what the caller wanted, and
+    ``raw`` is the ``AIMessage`` carrying the metadata the parsed object throws
+    away. Without ``include_raw`` the chain yields ``parsed`` alone and there is
+    no message left to read a price off.
+
+    **This is LangChain's contract, not the judge's**, which is the observation
+    that let the whole classification of a failed call move out of the judge: a
+    product-path structured-output call fails to coerce in exactly this shape,
+    and a shared wrapper that reads it is not duck-typing something defined
+    upstairs. It is defined here, with the wrappers that read it, and whoever
+    builds a runnable for them imports it (#588).
+    """
+
+    raw: Any
+    parsed: _SchemaT | None
+    parsing_error: Any
+
 
 # What a caller hands back once it has mapped the schema into a domain type —
 # `Decomposition`, `BlindAnswer`, a list of `Claim`. Unconstrained, because the

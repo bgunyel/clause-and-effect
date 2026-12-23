@@ -5,13 +5,9 @@ The entry-point seam: one ``with`` per process that owns the call log's run.
 ``with call_log_run_sync()`` for one that does not. Everything the call log
 needs at the edges of a process happens here, and nowhere else (#12, #433):
 
-- **Enter.** :func:`~src.logging_setup.setup_logging` first, because logging is
-  the seam's only output channel and an unconfigured root logger drops INFO.
-  That configures the *process*, not the seam: root at INFO on stdout, so on an
-  entry point that configured no logging of its own — 19 of the 26 before this
-  seam — every library's INFO records reach stdout too, ``httpx``'s line per
-  request among them, beside whatever the entry point prints. Whether the
-  seam should do this is open (#450, open question 1). Then, only when the depth goes from 0 to 1, ``reset_run()`` and
+- **Enter.** Logging is the seam's only output channel, and configuring it is the
+  application's (#588): an application that leaves the root logger alone drops
+  INFO, and the exit report with it. Only when the depth goes from 0 to 1, ``reset_run()`` and
   ``reset_ledger()`` — on entry and not on exit, so a second lifecycle in one
   process starts fresh and a test can still read the first one's ledger after
   the block; the two forgotten-context registers (#435) are reset with them. Then the warm-up. Then the socket patch is installed **if
@@ -21,9 +17,9 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   justifies leaving the patch out: one transient failure at process start
   would otherwise disable attempt capture for the whole run while the ledger
   recovered and said nothing. When the log is disabled the seam installs
-  nothing and logs one INFO line saying so, and that is all the seam itself
-  logs: HTTP is the caller's, unmodified. What the logging it configured lets
-  through from other loggers is the paragraph's first point, not this one.
+  nothing and logs one INFO line saying so — or one warning, when no settings
+  were registered (#588) — and that is all the seam itself
+  logs: HTTP is the caller's, unmodified.
 - **Entering never raises past logging** (#451). Setting up the run — the
   storage layer's imports, the resets, ``is_enabled()`` and the settings it reads — is
   guarded the way every exit step is: on a failure the seam warns once, naming
@@ -47,12 +43,10 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   under a run this seam does not finish (#562, and the ``finally`` bullet
   below). The warm-up is not guarded here, because it cannot
   raise once the run is set up: the one step outside its own ``try`` that can
-  is ``is_enabled()``, which has just answered, on settings that are
-  ``lru_cache``'d; the rest are a clock, arithmetic and a log line whose
-  target, ``safe_target()``, never raises. ``setup_logging()`` is not guarded
-  either, and that is a choice: it is not the call log, it imports nothing but
-  the standard library, and it configures the channel a warning about its own
-  failure would go out on.
+  is ``is_enabled()``, which has just answered, on settings that this
+  repository's ``get_settings`` caches; the rest are a clock, arithmetic and a log line whose
+  target, ``safe_target()``, never raises. Nor is the application's logging
+  setup, which it runs before it enters (#588).
 - **Normal exit.** ``finish_run`` only if the run row was written, stamping
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   enrichment sweep (:mod:`src.call_log.sweep`, #436), one pass over the **global**
@@ -206,9 +200,16 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import AsyncIterator, Iterator
 
+from src.call_log.settings import registered
+
 logger = logging.getLogger(__name__)
 
 DISABLED_LINE = "Call log disabled (no DB_URL, or a test run) — capture not installed."
+# A warning where the line above is no news: whoever enters the seam meant to log.
+NOT_REGISTERED_LINE = (
+    "Call log disabled: the application registered no settings "
+    "(src.call_log.settings.register) — capture not installed."
+)
 SOCKET_OFF_LINE = (
     "Call log seam: the socket patch was not installed, so no request was "
     "counted and no attempt row written."
@@ -276,13 +277,10 @@ def seam_counters_line(passed_before_sweep: int | None = None) -> str:
 
 def _enter() -> bool:
     """
-    The engine-free half of entering: logging, then the depth. Returns whether
+    The engine-free half of entering: the depth. Returns whether
     this is the outermost seam. A nested one warns and touches nothing.
     """
     global _DEPTH
-    from src import logging_setup
-
-    logging_setup.setup_logging()
     outermost = _DEPTH == 0
     if not outermost:
         logger.warning(
@@ -357,7 +355,10 @@ def _install(enabled: bool, capture_attempts: bool) -> None:
     """
     global _COUNTING
     if not enabled:
-        logger.info(DISABLED_LINE)
+        if registered() is None:
+            logger.warning(NOT_REGISTERED_LINE)
+        else:
+            logger.info(DISABLED_LINE)
         return
     try:
         from src.call_log.capture import socket_patch
@@ -543,7 +544,7 @@ async def _sweep_async() -> None:
     (``src.call_log.sweep``, its two trades, #518). Imported here, so importing the
     seam loads neither ``httpx`` nor SQLAlchemy.
 
-    Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
+    Under :func:`~src.call_log.quiet.quiet_httpx` (#466): ``httpx``'s line per
     fetch would land between the entry point's output and the exit report,
     one for each row the pass asks about and one for each control fetch. The
     body has returned by here, so the requests it made and waited for keep
@@ -552,7 +553,7 @@ async def _sweep_async() -> None:
     """
     from src.call_log import sweep
     from src.call_log.repos import AsyncCallLog
-    from src.logging_setup import quiet_httpx
+    from src.call_log.quiet import quiet_httpx
 
     with quiet_httpx():
         await sweep.sweep_async(
@@ -564,7 +565,7 @@ def _sweep_sync() -> None:
     """The exit sweep, through the product path's repository. See :func:`_sweep_async`."""
     from src.call_log import sweep
     from src.call_log.repos import SyncCallLog
-    from src.logging_setup import quiet_httpx
+    from src.call_log.quiet import quiet_httpx
 
     with quiet_httpx():
         sweep.sweep_sync(SyncCallLog(), passes=sweep.EXIT_PASSES, budget=sweep.EXIT_BUDGET)

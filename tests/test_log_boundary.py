@@ -1,10 +1,11 @@
 """
-The call log imports nothing of what reads it (#587).
+The call log knows nothing of the repository around it (#587, #588).
 
-The log is to move to ``ai-common``, where other projects use it, and the
-analysis of its rows stays here. An import from the one to the other, also one
-deferred into a function, would come to light only at the move, or later still
-on the path that reaches it. So the files are read rather than imported.
+It is to move to ``ai-common``, where other projects use it. An import of
+anything that stays here, also one deferred into a function, would come to light
+only at the move, or later still on the path that reaches it. So the files are
+read rather than imported. What the log needs of the application is registered
+with it (:mod:`src.call_log.settings`).
 
 The other direction is the intended one and is not held.
 """
@@ -14,18 +15,18 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-#: What moves.
-LOG = ["src/call_log"]
-#: What stays, and must not be reached from it.
-STAYS = ("src.log_analysis", "src.eval")
+#: What moves, and all it may import under ``src``.
+LOG = "src/call_log"
+ITSELF = "src.call_log"
 
 
-def log_files(root: Path) -> list[Path]:
-    found = []
-    for entry in LOG:
-        path = root / entry
-        found += sorted(path.rglob("*.py")) if path.is_dir() else [path]
-    return found
+def log_files() -> list[Path]:
+    files = sorted((ROOT / LOG).rglob("*.py"))
+    # A renamed folder would leave nothing to read, and nothing to find.
+    assert {"settings.py", "run.py", "call.py", "engine.py", "call_log.py", "socket_patch.py", "sweep.py"} <= {
+        path.name for path in files
+    }
+    return files
 
 
 def modules_named(source: str, package: str) -> set[str]:
@@ -56,16 +57,12 @@ def crossings(source: str, package: str) -> set[str]:
     return {
         name
         for name in modules_named(source, package)
-        if any(name == kept or name.startswith(f"{kept}.") for kept in STAYS)
+        if name.startswith("src.") and name != ITSELF and not name.startswith(f"{ITSELF}.")
     }
 
 
-def test_the_call_log_imports_neither_the_analysis_nor_the_eval():
-    files = log_files(ROOT)
-    # A renamed folder would leave nothing to read, and nothing to find.
-    assert {"engine.py", "call_log.py", "socket_patch.py", "sweep.py", "run.py", "call.py"} <= {
-        path.name for path in files
-    }
+def test_the_call_log_imports_nothing_of_the_repository_but_itself():
+    files = log_files()
 
     found = {
         str(path.relative_to(ROOT)): crossed
@@ -78,6 +75,20 @@ def test_the_call_log_imports_neither_the_analysis_nor_the_eval():
     assert found == {}
 
 
+def test_the_call_log_finds_nothing_by_where_its_files_lie():
+    """
+    ``__file__`` counted up to the repository's root names the environment's
+    folder in an installed package, and raises nothing (#588): the run row
+    would have recorded no usable commit.
+    """
+    assert [
+        str(path.relative_to(ROOT))
+        for path in log_files()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Name) and node.id == "__file__"
+    ] == []
+
+
 @pytest.mark.parametrize(
     ("source", "crossed"),
     [
@@ -88,8 +99,12 @@ def test_the_call_log_imports_neither_the_analysis_nor_the_eval():
         ("def f():\n    from src.log_analysis import reads", {"src.log_analysis", "src.log_analysis.reads"}),
         ("if TYPE_CHECKING:\n    import src.eval", {"src.eval"}),
         ("importlib.import_module('src.eval.pinned')", {"src.eval.pinned"}),
+        ("def f():\n    from src.config import get_settings", {"src.config", "src.config.get_settings"}),
+        ("from src import logging_setup", {"src.logging_setup"}),
+        ("import src.call_log_run", {"src.call_log_run"}),
         ("from src.call_log import engine", set()),
-        ("from src.evaluation import x", set()),
+        ("import src.call_log.engine", set()),
+        ("from srcs.evaluation import x", set()),
         ("from . import statements", set()),
         ('"""See src.eval."""', set()),
     ],

@@ -50,11 +50,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Coroutine, Iterator, TypeVar
 
-# `src/call_log/capture/context.py` -> capture -> call_log -> src -> the repository.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+from src.call_log.settings import registered
 
 _T = TypeVar("_T")
 
@@ -161,13 +159,13 @@ class CallContext:
 
 
 _current_call: ContextVar[CallContext | None] = ContextVar(
-    "clause_and_effect_current_call", default=None
+    "call_log_current_call", default=None
 )
 _current_case: ContextVar[str | None] = ContextVar(
-    "clause_and_effect_current_case", default=None
+    "call_log_current_case", default=None
 )
 _current_deadline: ContextVar[Deadline] = ContextVar(
-    "clause_and_effect_current_deadline", default=UNDECLARED
+    "call_log_current_deadline", default=UNDECLARED
 )
 
 
@@ -813,20 +811,23 @@ def _build_run_row():
     One row describing this process: where it ran, from what code, and when.
 
     Imported inside the function for the same reason everything heavy in this
-    package is: ``chunk_store`` costs 0.181s and the models pull SQLAlchemy, and
-    a process that logs nothing should pay neither.
+    package is: the models pull SQLAlchemy, and a process that logs nothing
+    should not pay for it. The commit and the dirty paths are the application's
+    to say (``CallLogSettings.code_version``): counted from this file, the
+    repository's root would be the environment's once the log is an installed
+    package, and the row would name no commit with nothing raised (#588).
     """
-    from src.clause_and_effect.chunking.chunk_store import git_state
     from src.call_log.models import LlmRun
 
-    commit, dirty_paths = git_state(_REPO_ROOT)
+    commit, dirty_paths = registered().code_version()
     return LlmRun(
         run_id=uuid.uuid4(),
         entry_point=_entry_point(),
         commit_sha=commit,
         # The paths, not a boolean — departure 1. An empty list is a clean tree
-        # and `["<git unavailable>"]` reads as dirty, which is what `git_state`
-        # intends: an unverifiable tree should never look reproducible.
+        # and `["<git unavailable>"]` reads as dirty, which is what this
+        # repository's `git_state` intends: an unverifiable tree should never
+        # look reproducible.
         git_dirty_paths=dirty_paths,
         started_at=datetime.now(timezone.utc),
         hostname=socket.gethostname(),

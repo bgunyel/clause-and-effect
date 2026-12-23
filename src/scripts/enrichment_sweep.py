@@ -105,7 +105,7 @@ def main(args: argparse.Namespace, *, connected: bool = True) -> int:
     from src.call_log import sweep
     from src.call_log.repos import SyncCallLog
     from src.call_log.repos.ledger import LEDGER
-    from src.logging_setup import quiet_httpx
+    from src.call_log.quiet import quiet_httpx
 
     if not connected:
         logger.info(
