@@ -1253,8 +1253,7 @@ def test_a_failed_read_is_none_and_counted_never_raised_or_empty(
         assert resolve(getattr(flavour(), method)(**kwargs)) is None
     assert [r.getMessage() for r in caplog.records] == [
         f"Call log read failed ({READ_LABELS[method]}) at "
-        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
-        "Further failures of this kind are counted, not logged."
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."
     ]
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 

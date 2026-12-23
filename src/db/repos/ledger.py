@@ -22,13 +22,20 @@ sweep's working-set reads were booked through :meth:`WriteLedger.record_failed`,
 so a process that only read, and had one read of seven fail, reported "0 of 1
 writes landed; 1 failed" — a write lost that was never attempted, and no word of
 the six reads that ran. A read now books itself through :meth:`~WriteLedger.record_read`
-or :meth:`~WriteLedger.record_read_failed`, into counts of its own, and a read's
-first failure of a kind says *read*. One ledger and one line rather than a second
+or :meth:`~WriteLedger.record_read_failed`, into counts of its own, and a failed
+read's warning says *read*. One ledger and one line rather than a second
 ledger: a second would need its own reset and its own line at the seam, and would
 be a second module-level singleton open to the rebinding trap :meth:`~WriteLedger.reset`
 documents. The class keeps its name, which is now narrower than what it counts:
 it is exported, and named in the design doc and in docstrings that contrast it
 with the seam's registers, and the rename is churn the fix does not need.
+
+**A failed read is warned of every time, a failed write once per failure type**
+(#546). One type covers unlike causes: git not knowing a commit and git timing
+out are both ``ValueError``, and each needs a different response, so the second
+must not fall silent behind the first. Reads are few, and writes are one or more
+per model call (:meth:`~WriteLedger.record_failed`). Bertan's call, 2026-12-23,
+narrowing Departure 5 for reads; design §Failure policy says what it gives up.
 
 **The report is per process, not per run.** It counts what this process
 attempted, which is what a process can honestly claim; `llm_run` is a database
@@ -119,14 +126,15 @@ class WriteLedger:
 
     def record_read_failed(self, exc: BaseException, *, what: str, where: str) -> None:
         """
-        Count a read that did not run, and say so as a read, once per failure
-        kind — the kinds kept apart from the writes', so a read's first
-        ``OSError`` is said even after a write's. Otherwise as
-        :meth:`record_failed`, and its message is redacted, not withheld. The
-        sweep withholds because its writes bind a generation record, and with
-        it ``workspace_id``; no read binds one. A read does bind values — run
-        ids, generation ids, candidate sets — and a driver's message can quote
-        them. #464 answered that for the reads with the writes: the engines
+        Count a read that did not run, and say so as a read, **every time** and
+        with its own message (#546): one failure kind covers causes that call
+        for different responses. A read's kinds are counted apart from the
+        writes', and a failed read never uses up a write's first warning of a
+        kind. ``exc`` may be a ``BaseException``, as for :meth:`record_failed`.
+        Its message is redacted, not withheld. The sweep withholds because its
+        writes bind a generation record, and with it ``workspace_id``; no read
+        binds one. A read does bind values — run ids, generation ids, candidate
+        sets — and a driver's message can quote them. #464 answered that for the reads with the writes: the engines
         hide parameters and :func:`~src.db.engine.redact` cuts what the
         driver's text holds after its main line, leaving a value that line
         quotes (#509).
@@ -135,9 +143,8 @@ class WriteLedger:
         with self._lock:
             self.reads_attempted += 1
             self.reads_failed += 1
-            first_of_kind = kind not in self.read_failures
             self.read_failures[kind] = self.read_failures.get(kind, 0) + 1
-        _say_failed("read", exc, kind, first_of_kind, what, where, withhold_message=False)
+        _say_failed("read", exc, kind, None, what, where, withhold_message=False)
 
     def reset(self) -> None:
         """
@@ -234,28 +241,35 @@ def _clause(done: int, attempted: int, verb: str, failed: int, failures: dict[st
 
 
 def _say_failed(
-    kind_of_act: str, exc: BaseException, kind: str, first_of_kind: bool,
+    kind_of_act: str, exc: BaseException, kind: str, first_of_kind: bool | None,
     what: str, where: str, *, withhold_message: bool,
 ) -> None:
     """
-    The first failure of a kind as a warning, the rest at debug, naming the
-    act — ``write`` or ``read`` — that failed. Outside the lock, because
-    :func:`~src.db.engine.redact` and logging have no business holding it.
+    Say that an act — ``write`` or ``read`` — failed. **The two are said by
+    different rules.** A write is warned of once per failure kind:
+    ``first_of_kind`` ``True`` is a warning that says so, ``False`` a debug line
+    with the type only. A read has no such rule and passes ``None``: every
+    failed read is a warning with its own message (#546). Outside the lock,
+    because :func:`~src.db.engine.redact` and logging have no business holding
+    it.
     """
     from src.db.engine import redact
 
-    if first_of_kind:
-        message = (
-            "message withheld: it may quote a bound value"
-            if withhold_message else redact(exc)
-        )
-        logger.warning(
-            "Call log %s failed (%s) at %s — %s: %s. "
-            "Further failures of this kind are counted, not logged.",
-            kind_of_act, what, where, kind, message,
-        )
-    else:
+    if first_of_kind is False:
         logger.debug("Call log %s failed (%s): %s", kind_of_act, what, kind)
+        return
+    message = (
+        "message withheld: it may quote a bound value"
+        if withhold_message else redact(exc)
+    )
+    further = (
+        "" if first_of_kind is None
+        else " Further failures of this kind are counted, not logged."
+    )
+    logger.warning(
+        "Call log %s failed (%s) at %s — %s: %s.%s",
+        kind_of_act, what, where, kind, message, further,
+    )
 
 
 # The process-wide ledger. A module-level singleton for the same reason the

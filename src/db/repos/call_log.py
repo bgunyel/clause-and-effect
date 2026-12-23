@@ -27,9 +27,9 @@ The acceptance reads (#429) return their shaped result, or ``None`` when the
 read did not run, and count themselves in the same ledger **as reads**: a read
 that ran through :meth:`~src.db.repos.ledger.WriteLedger.record_read`, one that
 failed through :meth:`~src.db.repos.ledger.WriteLedger.record_read_failed`,
-whose first warning of a kind says *read*. So do the sweep's two working-set
-reads, :meth:`pending_enrichment` and :meth:`newest_pending`. Until #440 a
-failed read was booked as a failed write, and a process that only read
+which warns of every failed read and says *read* (#546). So do the sweep's two
+working-set reads, :meth:`pending_enrichment` and :meth:`newest_pending`. Until
+#440 a failed read was booked as a failed write, and a process that only read
 reported a write lost that was never attempted; a read now never moves a write
 count, and the run's line reports the two apart. A read skipped because the
 log is disabled books nothing. The exception to *nothing raises* is every read

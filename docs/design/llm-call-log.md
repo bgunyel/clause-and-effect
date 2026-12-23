@@ -1532,8 +1532,9 @@ entry-point seam* has the whole report, the sweep's own line included (#433,
 #436). A run that attempted nothing says so rather than reporting *0 of 0*,
 which reads as success to someone skimming.
 
-**Departure 5 — the first failure of each kind is logged, not every failure.**
-The draft said each failure goes through `logging` at warning level, and that is
+**Departure 5 — the first write failure of each kind is logged, not every one.**
+It holds for writes; reads left it in #546, below. The draft said each failure
+goes through `logging` at warning level, and that is
 wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
@@ -1559,6 +1560,36 @@ path or the warm-up
 ([#493](https://github.com/bgunyel/clause-and-effect/issues/493)). The total is
 the number that matters, and it is never suppressed. Bertan's call,
 2026-08-26.
+
+**Every failed read is a warning with its own message**
+([#546](https://github.com/bgunyel/clause-and-effect/issues/546)). One exception
+type covers unlike causes. A pin read whose git does not know a commit and one
+whose git timed out both raise `ValueError`: the first says the clone lacks a
+commit, the second that the machine or the filesystem is stuck. Once per type,
+only whichever came first was explained, and the report's *2× ValueError* could
+not say which happened, or that both did. So each failed read logs one warning,
+`Call log read failed (<what>) at <target> — <type>: <message>.`, redacted as
+above and without the sentence about further failures. An interrupted read is
+one failed read (#526) and is warned of each time too; its message is usually
+empty. Writes, interrupted writes included, are as above, and a failed read does
+not use up a write's first warning. Counting and the report line did not change.
+Bertan's call, 2026-12-23. **What it gives up:**
+
+- With the database down, a script that runs all ten acceptance reads logs ten
+  similar warnings where it logged one.
+- The exit report still says only the type and its count. The warnings above it
+  tell two causes apart; the report does not.
+- The sweep can repeat itself. A failed `pending_enrichment` ends the sweep, so
+  that is one line. A failed `newest_pending` is read again at the next need.
+  Measured over a fake log in which that read always fails, sync and async,
+  2026-12-23: a pass of 100 rows with ids read it once, and a pass whose rows
+  after the first two have blank generation ids read it 99 times. Since #469 no
+  new row carries a blank id.
+
+Two other choices were on the table and were not taken: keying *first of its
+kind* on the act as well as the type, which does not separate two causes inside
+the pin read, and a `ValueError` subclass for the timeout, which fixes only that
+pair.
 
 **One failure is logged every time: a model call whose own set-up failed**
 ([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the
@@ -2597,8 +2628,8 @@ Four rules hold across all seven:
   `pending_enrichment`, whose empty list is harmless when it is wrong. An empty
   bypass count is a clean bill of health, and a read that did not run must not
   be able to issue one. Every read is counted in `LEDGER` **as a read**, apart
-  from the writes: once as attempted, and as ran or failed, with a failure's
-  first warning of a kind saying *read*. `pending_enrichment` and
+  from the writes: once as attempted, and as ran or failed, with every failure
+  a warning that says *read* (§*Failure policy*, #546). `pending_enrichment` and
   `newest_pending` count the same way. The run's line reports the two apart —
   for example *no writes were attempted; 6 of 7 reads ran; 1 failed (1×
   OSError)* — and a process that wrote and did not read gets the write-only
@@ -3008,9 +3039,9 @@ than a coincidence.
 | 2 | the empty `DB_URL` default makes the suite hermetic | it does not on a machine whose `.env` has a real URL; the gate is structural instead |
 
 **Six departures**, all deliberate, none of which changes what the log is for.
-The fifth is in §Failure policy — the first failure of each kind is logged
-rather than every failure — and is argued there. The rest are column departures,
-argued in `src/db/models/llm_log.py`.
+The fifth is in §Failure policy — a write's failures are logged once per kind
+rather than each one, though every failed read is logged — and is argued there.
+The rest are column departures, argued in `src/db/models/llm_log.py`.
 
 1. **`llm_run.git_dirty_paths` rather than a `git_dirty` boolean.**
    `chunk_store.git_state` argues against the boolean in its own docstring: it

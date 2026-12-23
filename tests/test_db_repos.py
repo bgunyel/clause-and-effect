@@ -1420,8 +1420,11 @@ def test_a_failed_write_never_moves_the_read_counts():
     assert ledger.read_failures == {}
 
 
-def test_a_failed_read_says_read_once_per_kind(caplog):
-    """The first as a warning; the rest at debug, and they say *read* too."""
+def test_every_failed_read_is_a_warning_that_says_read(caplog):
+    """
+    #546: not once per kind, as writes are. One type covers unlike causes, so
+    each failure says its own message.
+    """
     ledger = WriteLedger()
     with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
         for _ in range(3):
@@ -1431,15 +1434,12 @@ def test_a_failed_read_says_read_once_per_kind(caplog):
 
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.WARNING,
-         "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
-         "Further failures of this kind are counted, not logged."),
-        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
-        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
-    ]
+         "Call log read failed (identity floor) at host:5432/db — OSError: refused."),
+    ] * 3
 
 
 def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(caplog):
-    """The two kinds' first-of-kind rules are apart, as their counts are."""
+    """A write's first-of-kind rule says nothing of a read, which is warned of regardless."""
     ledger = WriteLedger()
     with caplog.at_level(logging.WARNING):
         ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
@@ -1448,8 +1448,65 @@ def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(capl
     assert caplog.messages == [
         "Call log write failed (call) at host:5432/db — OSError: refused. "
         "Further failures of this kind are counted, not logged.",
-        "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
-        "Further failures of this kind are counted, not logged.",
+        "Call log read failed (identity floor) at host:5432/db — OSError: refused.",
+    ]
+
+
+def test_a_later_write_failure_of_a_kind_is_a_debug_line_with_the_type_only(caplog):
+    """
+    The writes' rule is unchanged by #546: after the first, the type and
+    nothing else, below warning.
+    """
+    ledger = WriteLedger()
+    ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+        ledger.record_failed(OSError("unreachable"), what="attempt", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.DEBUG, "Call log write failed (attempt): OSError")
+    ]
+
+
+def test_a_failed_read_does_not_use_up_a_writes_first_warning_of_that_kind(caplog):
+    ledger = WriteLedger()
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+        ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
+        ledger.record_failed(OSError("unreachable"), what="call", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — OSError: refused."),
+        (logging.WARNING,
+         "Call log write failed (call) at host:5432/db — OSError: unreachable. "
+         "Further failures of this kind are counted, not logged."),
+    ]
+
+
+def test_a_later_read_failures_message_is_redacted(monkeypatch, caplog):
+    """
+    Until #546 a later failure's message was never logged, so ``redact`` was
+    not on this path. ``DB_URL`` is ``FAKE_URL``, whose password the second
+    message quotes, with a detail line after its main one.
+    """
+    monkeypatch.setattr(
+        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+    )
+    ledger = WriteLedger()
+    leak = ValueError(
+        "password authentication failed for hunter2\n"
+        "DETAIL:  Key (workspace_id)=(ws-1) already exists."
+    )
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+        ledger.record_read_failed(ValueError("bad row"), what="identity floor", where="host:5432/db")
+        ledger.record_read_failed(leak, what="identity floor", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — ValueError: bad row."),
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — ValueError: password "
+         "authentication failed for ***\n[text after the main line withheld (#464)]."),
     ]
 
 
@@ -1561,16 +1618,17 @@ def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeyp
 
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
-    # Said in full (#478's review round 1, F2's sweep). The second read's
-    # OSError is the first's kind, so it is a debug line, and only at debug
-    # does its name show: pinned at WARNING alone, newest_pending could be
-    # given any name and nothing would go red.
+    # Said in full (#478's review round 1, F2's sweep), so that neither read
+    # could be given another name. The second read's OSError is the first's
+    # kind, and is warned of all the same (#546). At debug, so that a line
+    # said there as well would show.
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.WARNING,
          "Call log read failed (pending enrichment) at "
-         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
-         "Further failures of this kind are counted, not logged."),
-        (logging.DEBUG, "Call log read failed (newest pending): OSError"),
+         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."),
+        (logging.WARNING,
+         "Call log read failed (newest pending) at "
+         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."),
     ]
 
 
@@ -1665,9 +1723,35 @@ def test_an_interrupted_read_is_one_failed_read_and_propagates(
     assert LEDGER.report() == READ_REPORTS[name]
     assert [r.getMessage() for r in caplog.records if r.name.startswith("src.")] == [
         f"Call log read failed ({read}) at "
-        f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: . "
-        "Further failures of this kind are counted, not logged."
+        f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: ."
     ]
+
+
+@pytest.mark.parametrize("read", READS)
+def test_two_interrupted_reads_of_one_type_are_each_warned_of_and_counted_once(
+    enabled_log, monkeypatch, caplog, read
+):
+    """
+    #546 takes the interrupted read with the rest: #526 counts it as one failed
+    read, so the second of a type is as loud as the first.
+    """
+    interrupt = an_interrupt(enabled_log)
+    executing_raises(enabled_log, monkeypatch, interrupt)
+    name = interrupt_name(enabled_log)
+
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+        assert raised_by(lambda: READS[read](enabled_log)) is interrupt
+        assert raised_by(lambda: READS[read](enabled_log)) is interrupt
+
+    line = (
+        f"Call log read failed ({read}) at "
+        f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: ."
+    )
+    assert [
+        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.db.repos.ledger"
+    ] == [(logging.WARNING, line), (logging.WARNING, line)]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
+    assert LEDGER.read_failures == {name: 2}
 
 
 def test_an_interrupt_during_the_shaping_costs_the_read_too(

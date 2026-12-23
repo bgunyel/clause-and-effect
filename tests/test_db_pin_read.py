@@ -2204,7 +2204,7 @@ def test_a_failed_read_is_none_and_counted(flavour, enabled, monkeypatch, caplog
         assert resolve(getattr(flavour(), method)(**kwargs())) is None
     assert [r.getMessage() for r in caplog.records] == [
         f"Call log read failed ({LABELS[method]}) at db.invalid:5432/postgres — "
-        "OSError: connection refused. Further failures of this kind are counted, not logged."
+        "OSError: connection refused."
     ]
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 
@@ -2305,6 +2305,66 @@ def test_a_git_that_cannot_answer_fails_the_read_and_not_the_caller(flavour, ena
 
     assert result is None
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
+
+
+#: The two ways :func:`src.eval.pinned.git_is_ancestor` cannot answer, raised
+#: here by an injected ``ancestry`` rather than by a live git, and the line each
+#: is said in. Both are ``ValueError``, and they call for different responses:
+#: the clone lacks a commit, or the machine is stuck (#546).
+UNKNOWN_OBJECT = (
+    "git cannot read the ancestry of '2222222' and '1111111': "
+    "fatal: Not a valid object name 1111111"
+)
+TIMED_OUT = (
+    "git timed out after 30 s, so it cannot tell: git -C /repo merge-base --is-ancestor 2222222 1111111"
+)
+UNKNOWN_OBJECT_LINE = (
+    "Call log read failed (pin read) at db.invalid:5432/postgres — ValueError: "
+    "git cannot read the ancestry of '2222222' and '1111111': fatal: Not a valid object name 1111111."
+)
+TIMED_OUT_LINE = (
+    "Call log read failed (pin read) at db.invalid:5432/postgres — ValueError: "
+    "git timed out after 30 s, so it cannot tell: git -C /repo merge-base --is-ancestor 2222222 1111111."
+)
+
+
+@pytest.mark.parametrize(
+    ("messages", "lines"),
+    [
+        ((UNKNOWN_OBJECT, TIMED_OUT), (UNKNOWN_OBJECT_LINE, TIMED_OUT_LINE)),
+        ((TIMED_OUT, UNKNOWN_OBJECT), (TIMED_OUT_LINE, UNKNOWN_OBJECT_LINE)),
+    ],
+    ids=["unknown-object-first", "timeout-first"],
+)
+def test_two_pin_reads_that_fail_alike_each_say_their_own_cause(
+    flavour, enabled, monkeypatch, caplog, messages, lines
+):
+    """
+    #546: until then only the first ``ValueError`` of the process said its
+    message, so whichever of the two came second could not be told from the
+    first. The report still counts them as one type; the warnings above it
+    are what tell them apart.
+    """
+    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+        for message in messages:
+            answering(monkeypatch, flavour, [cell(), [], []])
+
+            def cannot_tell(ancestor, descendant, message=message):
+                raise ValueError(message)
+
+            assert resolve(flavour().pin_read(
+                declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
+                regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=cannot_tell,
+            )) is None
+
+    assert [
+        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.db.repos.ledger"
+    ] == [(logging.WARNING, line) for line in lines]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
+    assert LEDGER.report() == (
+        "Call log: no writes were attempted; 0 of 2 reads ran; 2 failed (2× ValueError)."
+    )
 
 
 def test_the_positive_control_refuses_bad_names_before_any_query(flavour, enabled):
