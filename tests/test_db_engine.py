@@ -2672,11 +2672,12 @@ _AT_WITHOUT_A_USERINFO_URLS = [
     # No password to log, and the host read is `b` all the same.
     "postgresql://h:5432/db?application_name=a@b",
     "postgresql://h:5432/d@b",
-    # No query has begun in these four: the netloc alone says so.
+    # No query has begun in these: the netloc alone says so.
     "postgresql+psycopg://h:5432/d@b",
     "postgresql://[::1]/d@b",
     "postgresql://h:5432?a@b",
     "postgresql://h?a@b",
+    "postgresql://:5432/d@b",
     # The netloc does not read in these: the query alone says so.
     "postgresql://h:${PORT}/db?password=p@ss",
     "postgresql://h:${PORT}/db?application_name=a@b&password=secret",
@@ -2684,8 +2685,12 @@ _AT_WITHOUT_A_USERINFO_URLS = [
     "postgresql://h:/db?application_name=a@b&password=secret",
     "postgresql://h:+5432/db?password=p@ss",
     "postgresql://::1/db?password=p@ss",
+    # A password that opens with the `@`, so nothing stands between it and `=`.
+    "postgresql://h:${PORT}/db?password=@ss",
     # An `@` typed for a `=`: the host read is `require&password=secret`.
     "postgresql://h:${PORT}/db?sslmode@require&password=secret",
+    # And with nothing on either side of the `@`.
+    "postgresql://h:${PORT}/db?@&password=secret",
 ]
 _AT_WITHOUT_A_USERINFO_IDS = [
     "user-too",
@@ -2704,13 +2709,16 @@ _AT_WITHOUT_A_USERINFO_IDS = [
     "ipv6-in-database",
     "bare-flag",
     "bare-flag-no-port",
+    "no-host-in-database",
     "port-unset",
     "port-unset-password-after",
     "host-list",
     "empty-port",
     "signed-port",
     "ipv6-no-brackets",
+    "password-opens-with-at",
     "at-for-equals",
+    "at-alone",
 ]
 
 
@@ -2738,6 +2746,8 @@ _TRUSTED = [
     (_url_with("/ab"), "host.example:5432/db", "no /ab", "no ***"),
     (_url_with("?ab"), "host.example:5432/db", "no ?ab", "no ***"),
     (_url_with("12345"), "host.example:5432/db", "no 12345", "no ***"),
+    # A netloc has one port, so a second number is a password's.
+    (_url_with("1:2/x"), "host.example:5432/db", "no 1:2/x", "no ***"),
     # A `=` with no `?` in front of it begins no query.
     (_url_with("a=b"), "host.example:5432/db", "no a=b", "no ***"),
     # What reads as a netloc and a path is asked at the URL's start only.
@@ -2770,6 +2780,7 @@ _TRUSTED = [
         "opens-with-slash",
         "opens-with-question",
         "digits",
+        "two-numbers",
         "equals",
         "holds-a-scheme",
         "no-userinfo",
@@ -2904,16 +2915,23 @@ def test_accepted_gap_an_at_in_a_password_with_no_host_logs_its_tail(
         ("postgresql://h:/d@b", "b:None/None"),
         ("postgresql://h:${PORT}/d@b", "b:None/None"),
         ("postgresql://::1/d@b", "b:None/None"),
-        # A `&` typed for the `?`: here the text logged is the password's.
+        # A second slip, and the text logged is the password's: a `&` typed for
+        # the `?`, or an `@` for the `=` of the last parameter.
         ("postgresql://h:/db&password=p@ss", "ss:None/None"),
+        ("postgresql://h:${PORT}/db?password@secret", "secret:None/None"),
     ],
-    ids=["empty-port", "port-unset", "ipv6-no-brackets", "ampersand-for-question"],
+    ids=[
+        "empty-port",
+        "port-unset",
+        "ipv6-no-brackets",
+        "ampersand-for-question",
+        "at-for-the-last-equals",
+    ],
 )
 def test_accepted_gap_a_netloc_that_is_not_a_host_and_a_port(db_url, raw, target):
     """
-    **Accepted** (#566): with no userinfo and no query begun at the ``@``, these
-    read as a password that opens with a ``/`` or a ``:``, so the text behind the
-    ``@`` is logged as the host, and Alembic goes on with it.
+    **Accepted** (#566): with no userinfo, these show neither sign of it, so the
+    text behind the ``@`` is logged as the host, and Alembic goes on with it.
     """
     db_url(raw)
     assert safe_target() == target

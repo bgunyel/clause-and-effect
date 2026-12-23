@@ -1620,8 +1620,8 @@ host read is `require&password=secret`.
 **What that gives up**, each a URL that parses as meant and is untrusted all the
 same, and each trusted once that character is percent-encoded:
 
-- a literal `@` in the username, `user@server:pw@host`;
-- a literal `@` after the host of a URL with a userinfo,
+- more than one literal `@`, as with one in the username,
+  `user@server:pw@host`, or one after the host of a URL with a userinfo,
   `…/db?application_name=a@b`;
 - a password that opens with digits and then a `/` or a `?`:
   `usr:12/secret@h/db` is also how a host `usr`, a port `12` and a database
@@ -1637,20 +1637,23 @@ its lines. **Alembic refuses them, so there the rule stops a URL that works.**
 **What it does not see**, accepted because nothing in the text tells these from
 a URL that means what it reads as:
 
-- with the host missing, a password whose part before its first `/` or `?` is a
-  number as `int` reads one, so digits, and also `+12` or `1_2`:
+- with the host missing, a password with no `@` whose part before its first `/`
+  or `?` is a number as `int` reads one, so digits, and also `+12` or `1_2`:
   `postgresql://user:12345` reads as host `user`, port `12345`, and
   `postgresql://user:12/secret` as port `12`, database `secret`, so
   `safe_target()` logs it;
-- with the host missing, a password holding one `@`:
+- with the host missing, a password holding one `@` and neither sign:
   `postgresql://user:hun@ter2` reads as password `hun`, host `ter2`, so the
   password's tail is logged as the target;
-- with no userinfo and one `@`, a netloc other than a host, or a host and a port
-  in digits (an empty port, a `${PORT}` never substituted, a list of hosts, an
-  IPv6 address with no brackets), and no query begun at the `@`: `h:/d@b` reads
-  as host `b`, so what follows the `@` is logged as the target and Alembic goes
-  on with that host. In a database name that is no password. It is one where a
-  `&` was typed for the `?`: `h:/db&password=p@ss` logs `ss`;
+- with no userinfo and one `@`, a URL that shows neither sign: it does not read
+  as a host, perhaps with a port in digits, and a `/` or a `?` (an empty port, a
+  `${PORT}` never substituted, a list of hosts, an IPv6 address with no
+  brackets), and no `=` or `&` stands where the second sign looks for one. What
+  follows the `@` is read as the host, so it is logged as the target and Alembic
+  goes on with it. Of `h:/d@b` that is `b`, no password. It is password text
+  where a second slip puts some behind the `@`: `h:/db&password=p@ss`, a `&`
+  typed for the `?`, logs `ss`, and `h:/db?password@secret`, an `@` typed for
+  the `=` of the last parameter, logs `secret`;
 - an unescaped `&` ends a query's password early, and what follows is read as
   another parameter. Of `?password=ab&cd` the password read is `ab`; `cd`,
   having no `=`, is dropped, so no driver is handed it, and it stays where a
@@ -1661,7 +1664,9 @@ a URL that means what it reads as:
 **One more is open, and the rule does not cover it**
 ([#585](https://github.com/bgunyel/clause-and-effect/issues/585)): an unescaped
 `/` in the username ends the netloc early, so of `postgresql://corp/usr:pw@h/db`
-the database read holds the password, and `safe_target()` logs it.
+the database read holds the password, and `safe_target()` logs it. Reported
+there too, and with no `@` at all: a `&` typed for the `?`,
+`usr:pw@h/db&password=secret`, leaves the parameter in the database name.
 
 The model call's own failure path withholds an unrenderable message the same
 way; its `error_message` is otherwise unredacted. See §*Schema*
