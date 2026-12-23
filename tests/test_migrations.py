@@ -493,6 +493,34 @@ def test_env_py_guards_every_autogenerate_it_configures():
         assert ast.literal_eval(keywords["compare_type"]) is True
 
 
+def test_env_py_refuses_an_untrusted_url_before_either_mode_uses_it():
+    """
+    ``env.py`` takes its URL from one function, in both modes, and that function
+    refuses an untrusted one before it builds it (#566). What the refusal does is
+    tested in ``test_db_engine.py``; **this is a text check**, for the reason the
+    test above gives.
+    """
+    module = _module(MIGRATIONS_DIR / "env.py")
+    (migration_url,) = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_migration_url"
+    ]
+    body = [ast.unparse(statement) for statement in migration_url.body]
+    assert body[-2:] == [
+        "refuse_untrusted_url(raw)",
+        "return engine_url(raw, SYNC_DRIVER)",
+    ]
+    calls = [
+        node.func.id
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    # Offline's `url=` and online's `create_engine`, and no other way to a URL.
+    assert calls.count("_migration_url") == 2
+    assert calls.count("engine_url") == 1
+
+
 def test_every_created_table_is_dropped_by_the_downgrade():
     """
     The half of a migration nobody runs until the day it is the only thing that
