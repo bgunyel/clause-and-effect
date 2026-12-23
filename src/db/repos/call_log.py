@@ -190,10 +190,10 @@ def _first_try_failed(kind: type[Exception]) -> None:
     sweep write's include the whole generation record and its
     ``workspace_id``. This line is logged on every pass whose first
     transaction failed before its commit, as :func:`_commit_failed`'s is on
-    every one that failed at it, not once per kind like the ledger's. Since
-    #464 :func:`~src.db.engine.redact` would withhold the parameters and the
-    server's ``CONTEXT:`` here too, but not a value the main error line
-    quotes, so the type alone stays.
+    every one that failed at it, not once per kind like the ledger's for a
+    write. Since #464 :func:`~src.db.engine.redact` would withhold the
+    parameters and the server's ``CONTEXT:`` here too, but not a value the main
+    error line quotes, so the type alone stays.
     """
     logger.warning(
         "Enrichment sweep: a pass's transaction failed (%s); trying it once more, "

@@ -1581,17 +1581,17 @@ Bertan's call, 2026-12-23. **What it gives up:**
   tell two causes apart; the report does not.
 - The sweep can repeat itself. A failed `pending_enrichment` ends the sweep, so
   that is one line. A failed `newest_pending` is read again at the next need.
-  Measured over a fake log in which that read always fails, sync and async,
-  2026-12-23: a pass of 100 rows with ids read it once, and a pass whose rows
-  after the first two have blank generation ids read it 99 times. Since #469 no
-  new row carries a blank id.
+  Measured over a fake log in which that read always fails and an endpoint that
+  fails every fetch, sync and async, 2026-12-23: a pass of 100 rows with ids
+  read it once, and a pass whose rows after the first two have blank generation
+  ids read it 99 times. Since #469 no new row carries a blank id.
 
 Two other choices were on the table and were not taken: keying *first of its
 kind* on the act as well as the type, which does not separate two causes inside
 the pin read, and a `ValueError` subclass for the timeout, which fixes only that
 pair.
 
-**One failure is logged every time: a model call whose own set-up failed**
+**A model call whose own set-up failed is logged every time too**
 ([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the
 storage layer does not import, or the gate raises, `llm_call` and
 `llm_call_sync` warn once per call and make the call unlogged. The ledger may be

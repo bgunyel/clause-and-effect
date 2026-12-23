@@ -33,9 +33,10 @@ with the seam's registers, and the rename is churn the fix does not need.
 **A failed read is warned of every time, a failed write once per failure type**
 (#546). One type covers unlike causes: git not knowing a commit and git timing
 out are both ``ValueError``, and each needs a different response, so the second
-must not fall silent behind the first. Reads are few, and writes are one or more
-per model call (:meth:`~WriteLedger.record_failed`). Bertan's call, 2026-12-23,
-narrowing Departure 5 for reads; design §Failure policy says what it gives up.
+must not fall silent behind the first. No read is made per model call, as one or
+more writes are (:meth:`~WriteLedger.record_failed`). Bertan's call, 2026-12-23,
+narrowing Departure 5 for reads; design §Failure policy says what it gives up,
+the one read that can repeat many times in a run included.
 
 **The report is per process, not per run.** It counts what this process
 attempted, which is what a process can honestly claim; `llm_run` is a database
