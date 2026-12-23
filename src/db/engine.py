@@ -18,7 +18,8 @@ The alternative — one engine on a dedicated background loop, with synchronous
 callers blocking on ``run_coroutine_threadsafe`` — was considered and not taken.
 It saves a dependency and costs a thread whose shutdown has to be right.
 
-**Nothing here decides whether a failure is fatal.** These functions build,
+**Nothing here decides whether a failure is fatal**, save
+:func:`refuse_untrusted_url`, which stops a migration. These functions build,
 connect and report; the failure policy of design §Failure policy — catch, never
 raise into a judged call, never fail silently — belongs to the repository layer
 above. What this module guarantees is that the failure arrives *fast*, which is
@@ -295,8 +296,8 @@ def _trusted_url(raw: str) -> URL | None:
 
 def refuse_untrusted_url(raw: str) -> None:
     """
-    Stop a migration before it uses an untrusted ``raw`` (#566): the traceback
-    or the progress line it would print quotes a part of the password. The
+    Stop a migration before it uses an untrusted ``raw`` (#566): an error that
+    reaches the command's traceback can quote a part of the password. The
     migration environment calls this, online and offline, and it is here so
     that a test can drive it without Alembic installed.
 
@@ -306,7 +307,7 @@ def refuse_untrusted_url(raw: str) -> None:
     """
     if _trusted_url(raw) is None:
         raise SystemExit(
-            "DB_URL does not parse as written, so alembic will not use it, and "
+            "DB_URL may not be read as written, so alembic will not use it, and "
             "nothing of it is shown here. Check that it names a host, and write "
             "a literal @ in it as %40."
         )
@@ -314,7 +315,9 @@ def refuse_untrusted_url(raw: str) -> None:
 
 def safe_target() -> str:
     """
-    ``host:port/database`` — the only form of the URL that may be logged.
+    ``host:port/database`` — the only form of the URL that may be logged, and
+    ``<unparseable DB_URL>`` for every untrusted one (:func:`_trusted_url`),
+    though some of those parse (#566).
 
     Returns a placeholder rather than raising when there is nothing to describe,
     since this is called from failure paths and a logging helper that throws
@@ -486,31 +489,43 @@ def redact(message: object) -> str:
     :func:`refuse_untrusted_url` stops a migration. A non-empty ``DB_URL`` is
     untrusted when :func:`make_url` rejects it, when it holds more than one
     literal ``@``, or when it holds one with a ``?`` in front of it and names a
-    ``password`` in its query (:func:`_trusted_url` says why each). Whether the
-    call log connects is not changed: the engines still try the URL.
+    ``password`` in its query (:func:`_trusted_url` says why each). That name is
+    looked for as written, so ``sslpassword``, or ``password`` percent-encoded,
+    does not count. Whether the call log connects is not changed: the engines
+    still try the URL.
 
     **What that gives up**, each a URL that parses as meant and is untrusted all
     the same, and each trusted with the ``@``, or the ``?``, percent-encoded: a
     literal ``@`` in the username (``user@server:pw@host``) or after the host
     (``…/db?application_name=a@b``); ``h/db?password=p@ss``, which with no port
-    is read right; and ``usr:a?b@h/db?password=x``. The call log loses the
-    target and the message from its lines, and Alembic refuses the URL, so
-    there this stops one that works.
+    is read right; and ``usr:a?b@h/db?password=x``, where the remedy is ``%3F``
+    and the placeholders, which name only ``%40``, do not say so. The call log
+    loses the target and the message from its lines, and Alembic refuses the
+    URL, so there this stops one that works.
 
     **What it does not see**, accepted because nothing in the text tells these
     from a URL that means what it reads as, each pinned by a test:
 
-    - with the host missing, a password that is all digits up to its first
-      ``/`` or ``?``: ``postgresql://user:12345`` reads as host ``user``, port
+    - with the host missing, a password whose part before its first ``/`` or
+      ``?`` is a number as :class:`int` reads one, so digits, and also ``+12``
+      or ``1_2``: ``postgresql://user:12345`` reads as host ``user``, port
       ``12345``, and ``postgresql://user:12/secret`` as port ``12``, database
       ``secret``, so :func:`safe_target` logs it;
     - with the host missing, a password holding one ``@``:
       ``postgresql://user:hun@ter2`` reads as password ``hun``, host ``ter2``,
       so the password's tail is logged as the target;
-    - an unescaped ``&`` ends a query's password early: of ``?password=ab&cd``
-      the password read is ``ab``, and ``cd`` stays where a message quotes the
-      URL rewritten. No driver is handed ``cd``. Written ``%26`` the whole of
-      it is stripped.
+    - an unescaped ``&`` ends a query's password early, and what follows is
+      read as another parameter. Of ``?password=ab&cd`` the password read is
+      ``ab``; ``cd``, having no ``=``, is dropped, so no driver is handed it,
+      and it stays where a message quotes the URL rewritten. Of
+      ``?password=ab&cd=1`` the driver is handed ``cd``, and asyncpg names it
+      in the error the warm-up logs. Written ``%26`` the whole of it is
+      stripped.
+
+    **One more is open, and this rule does not cover it** (#585): an unescaped
+    ``/`` in the username ends the netloc early, so of
+    ``postgresql://corp/usr:pw@h/db`` the database read holds the password, and
+    :func:`safe_target` logs it.
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
@@ -533,15 +548,17 @@ def redact(message: object) -> str:
         return "<message withheld: it could not be rendered as text>"
     try:
         raw = raw_url()
+        secrets: list[_Secret] = []
+        if raw:
+            url = _trusted_url(raw)
+            if url is None:
+                return (
+                    "<message withheld: DB_URL may not be read as written, so it "
+                    "cannot be redacted; a literal @ in it must be written %40>"
+                )
+            secrets = _secrets(raw, url)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: DB_URL unreadable, so it cannot be redacted>"
-    url = _trusted_url(raw) if raw else None
-    if raw and url is None:
-        return (
-            "<message withheld: DB_URL does not parse as written, so it cannot be "
-            "redacted; a literal @ in it must be written %40>"
-        )
-    secrets = _secrets(raw, url) if url is not None else []
     try:
         if isinstance(message, BaseException):
             text_out = _withhold_from_exception(message, rendered, secrets)

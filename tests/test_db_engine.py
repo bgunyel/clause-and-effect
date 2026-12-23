@@ -253,7 +253,7 @@ def test_redact_survives_a_url_it_cannot_parse(db_url, monkeypatch):
 
     monkeypatch.setattr(engine_module, "make_url", unparseable)
     assert engine_module.redact(f"could not connect to {FAKE_URL}") == (
-        "<message withheld: DB_URL does not parse as written, so it cannot be "
+        "<message withheld: DB_URL may not be read as written, so it cannot be "
         "redacted; a literal @ in it must be written %40>"
     )
 
@@ -2561,7 +2561,7 @@ def test_safe_target_names_nothing_of_an_untrusted_url(db_url, raw):
 
 
 _UNTRUSTED_WITHHELD = (
-    "<message withheld: DB_URL does not parse as written, so it cannot be "
+    "<message withheld: DB_URL may not be read as written, so it cannot be "
     "redacted; a literal @ in it must be written %40>"
 )
 
@@ -2764,10 +2764,12 @@ def test_accepted_cost_a_url_that_parses_is_untrusted_until_encoded(
         # Digits up to a `/`: what follows is the database, so all of it is
         # logged.
         ("12/secret", "user:12/secret"),
+        # `int` reads more than digits: this too is a port and a database.
+        ("1_2/secret", "user:12/secret"),
         # Digits up to a `?`: what follows is read as the query and not logged.
         ("12?secret", "user:12/None"),
     ],
-    ids=["all-digits", "slash", "question"],
+    ids=["all-digits", "slash", "underscore", "question"],
 )
 def test_accepted_gap_a_password_opening_with_digits_and_no_host(
     db_url, password, target
@@ -2817,7 +2819,7 @@ def test_accepted_gap_an_unescaped_ampersand_ends_a_query_password(
     **Accepted** (#566): ``&`` separates one parameter from the next, so the
     password read is ``ab``, and ``cd`` stays where a message quotes the URL
     rewritten. Written ``%26`` it is stripped whole. The message is SYNTHETIC:
-    no driver is handed ``cd``.
+    ``cd`` has no ``=``, so no driver is handed it.
     """
     db_url(_url_with_query(f"password={password}"))
     assert engine_module.redact(
@@ -2829,7 +2831,7 @@ def test_accepted_gap_an_unescaped_ampersand_ends_a_query_password(
 # installed for `make test`, so it is driven here without it.
 
 _REFUSAL = (
-    "DB_URL does not parse as written, so alembic will not use it, and nothing "
+    "DB_URL may not be read as written, so alembic will not use it, and nothing "
     "of it is shown here. Check that it names a host, and write a literal @ in "
     "it as %40."
 )
@@ -2863,3 +2865,21 @@ def test_accepted_cost_a_url_that_parses_is_refused(raw):
 @pytest.mark.parametrize("raw", [raw for raw, *_ in _TRUSTED] + [FAKE_URL])
 def test_a_url_read_as_meant_is_not_refused(raw):
     assert engine_module.refuse_untrusted_url(raw) is None
+
+
+def test_accepted_gap_a_parameter_cut_from_a_query_password_is_named_by_the_driver(
+    db_url, monkeypatch, caplog
+):
+    """
+    **Accepted** (#566): with an ``=`` behind the unescaped ``&``, what follows
+    is a parameter the driver is handed. asyncpg refuses one it does not know by
+    name, before it opens anything, so this runs the real ``connect``.
+    """
+    monkeypatch.setattr(engine_module, "is_enabled", lambda: True)
+    db_url(_url_with_query("password=ab&cd=1"))
+
+    assert asyncio.run(warm_up_async()) is False
+    assert [record.getMessage() for record in caplog.records] == [
+        "Call log unreachable at host.example:5432/db — writes will be skipped "
+        "(TypeError: connect() got an unexpected keyword argument 'cd')"
+    ]

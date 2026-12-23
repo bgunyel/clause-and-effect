@@ -1452,13 +1452,6 @@ compare a partial index's predicate, and neither is yet applied to the live
 instance.
 Four properties of that setup are load-bearing rather than incidental.
 
-**`env.py` refuses an untrusted `DB_URL`**, as it refuses a missing one, in
-both modes: its traceback, or its `Migrating <target>` line, would quote a part
-of the password (§*Failure policy*,
-[#566](https://github.com/bgunyel/clause-and-effect/issues/566)). The refusal is
-`refuse_untrusted_url` in `src/db/engine.py`, so that a test can drive it
-without Alembic.
-
 **The constraint naming convention had to exist before the first migration**, and
 it does — on `Base.metadata` in `src/db/models/base.py`. Without it Postgres
 invents the names, the invented names land in the first migration, and every
@@ -1502,6 +1495,13 @@ arguments, server default and nullability are all read, plus `routing_chain`'s
 explicit `USING` cast in both directions and the partial index's predicate as
 unchanged. What it cannot see is whether any of it was ever applied, and types
 for any revision but the one it pins.
+
+**`env.py` refuses an untrusted `DB_URL`**, as it refuses a missing one, in
+both modes: an error that reaches the command's traceback can quote a part of
+the password (§*Failure policy*,
+[#566](https://github.com/bgunyel/clause-and-effect/issues/566)). The refusal is
+`refuse_untrusted_url` in `src/db/engine.py`, so that a test can drive it
+without Alembic.
 
 ---
 
@@ -1586,10 +1586,11 @@ the drivers are not handed is stripped too. Letter case is not relaxed.
 ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)). A non-empty
 one is untrusted when `make_url` rejects it, when it holds more than one literal
 `@`, or when it holds one with a `?` in front of it and names a `password` in
-its query. `safe_target()` then returns `<unparseable DB_URL>`, `redact()`
-withholds the whole message as `<message withheld: DB_URL does not parse as
-written, so it cannot be redacted; a literal @ in it must be written %40>`, and
-the migration environment refuses to run, online and `--sql`. One helper,
+its query, that name looked for as written. `safe_target()` then returns
+`<unparseable DB_URL>`, `redact()` withholds the whole message as `<message
+withheld: DB_URL may not be read as written, so it cannot be redacted; a
+literal @ in it must be written %40>`, and the migration environment refuses to
+run, online and `--sql`. One helper,
 `_trusted_url` in `src/db/engine.py`, holds the rule for all three. Whether the
 call log connects is not changed: the engines still try the URL.
 
@@ -1608,7 +1609,8 @@ same, and each trusted with the `@`, or the `?`, percent-encoded:
 - a literal `@` in the username, `user@server:pw@host`;
 - a literal `@` after the host, `…/db?application_name=a@b`;
 - `h/db?password=p@ss`, which with no port is read right;
-- `usr:a?b@h/db?password=x`.
+- `usr:a?b@h/db?password=x`, where the remedy is `%3F`; the placeholders name
+  only `%40` and do not say so.
 
 The call log still connects with these and loses the target and the message from
 its lines. **Alembic refuses them, so there the rule stops a URL that works.**
@@ -1616,17 +1618,25 @@ its lines. **Alembic refuses them, so there the rule stops a URL that works.**
 **What it does not see**, accepted because nothing in the text tells these from
 a URL that means what it reads as:
 
-- with the host missing, a password that is all digits up to its first `/` or
-  `?`: `postgresql://user:12345` reads as host `user`, port `12345`, and
+- with the host missing, a password whose part before its first `/` or `?` is a
+  number as `int` reads one, so digits, and also `+12` or `1_2`:
+  `postgresql://user:12345` reads as host `user`, port `12345`, and
   `postgresql://user:12/secret` as port `12`, database `secret`, so
   `safe_target()` logs it;
 - with the host missing, a password holding one `@`:
   `postgresql://user:hun@ter2` reads as password `hun`, host `ter2`, so the
   password's tail is logged as the target;
-- an unescaped `&` ends a query's password early: of `?password=ab&cd` the
-  password read is `ab`, and `cd` stays where a message quotes the URL
-  rewritten. No driver is handed `cd`. Written `%26` the whole of it is
-  stripped.
+- an unescaped `&` ends a query's password early, and what follows is read as
+  another parameter. Of `?password=ab&cd` the password read is `ab`; `cd`,
+  having no `=`, is dropped, so no driver is handed it, and it stays where a
+  message quotes the URL rewritten. Of `?password=ab&cd=1` the driver is handed
+  `cd`, and asyncpg names it in the error the warm-up logs. Written `%26` the
+  whole of it is stripped.
+
+**One more is open, and the rule does not cover it**
+([#585](https://github.com/bgunyel/clause-and-effect/issues/585)): an unescaped
+`/` in the username ends the netloc early, so of `postgresql://corp/usr:pw@h/db`
+the database read holds the password, and `safe_target()` logs it.
 
 The model call's own failure path withholds an unrenderable message the same
 way; its `error_message` is otherwise unredacted. See §*Schema*
@@ -1653,9 +1663,10 @@ Bertan's call, 2026-12-23. **What it gives up:**
   engine logged 5 to 8 lines each; the identity floor's refused connection, on a
   closed port, logged 3 (2026-12-23).
 - Whatever the line lets through, every failed read lets through, not only
-  the first of a type. That is the password text of the accepted gaps below
-  ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)), and a value
-  the main error line quotes (*Known gaps*).
+  the first of a type. That is the password text of the accepted gaps above
+  ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)), the open
+  one ([#585](https://github.com/bgunyel/clause-and-effect/issues/585)), and a
+  value the main error line quotes (*Known gaps*).
 - The exit report still says only the type and its count. The warnings above it
   tell two causes apart only where what `redact` keeps differs: two errors that
   differ after the driver's main line read the same, and an interrupted read's
