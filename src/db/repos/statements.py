@@ -524,9 +524,8 @@ def _awaiting_enrichment(llm_server: str):
       - *a 200 whose body gave no usable id*: no ``id``, or an empty or blank
         one, which #469 reads as absent. The header id is the only id that can
         look its generation up, and #23 §7 found the two ids agreeing on all 7
-        attempts that carried both. Until #520 it was never fetched or
-        stamped. Neither a missing nor a blank body id has been seen on the
-        wire.
+        attempts that carried both. Until #520 its header id was never asked.
+        Neither a missing nor a blank body id has been seen on the wire.
 
     **Whether a header-only id resolves at ``/api/v1/generation`` is
     unobserved**, and nothing here depends on it. If it does not, the endpoint

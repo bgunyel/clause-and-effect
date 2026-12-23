@@ -100,13 +100,13 @@ How the patch behaves, in the order #385 fixes for one matched send:
    headers, not to the last byte. That bends *null means the provider did
    not report it*, and nothing on the row says it was streamed — a reader
    cannot tell it from a body that reported nothing. **Stated rather than
-   fixed (#449)**: no caller streams today. The generation endpoint holds
-   most of what the body carried, under ``generation_id_header``, and the
-   enrichment sweep asks it for a streamed 200: since #520 it falls back to
-   the header id on a row with a 200, as on one with no status, and it cannot
-   tell a streamed 200 from a body that carried no id
-   (``statements._awaiting_enrichment``). A streaming caller is the trigger
-   for a marker column.
+   fixed (#449)**: no caller streams today. The generation record holds most
+   of what the body carried, and the enrichment sweep asks for it by
+   ``generation_id_header``: since #520 it falls back to the header id on a
+   row with a 200, as on one with no status, and it cannot tell a streamed
+   200 from a body that carried no id (``statements._awaiting_enrichment``).
+   Whether the endpoint answers a header-only id is unobserved. A streaming
+   caller is the trigger for a marker column.
 6. **Parse, write the row inline, then return — or re-raise with a bare
    ``raise``.** ``BaseException`` is caught, not ``Exception``, because an
    outer ``asyncio.timeout`` reaches the socket as ``CancelledError``; and it is

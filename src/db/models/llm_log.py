@@ -459,9 +459,10 @@ class LlmAttempt(Base):
     # generation_id IS NOT NULL AND llm_server = 'openrouter'` as #436 wrote
     # it; since #467 the id term is a disjunction, a body id or a header id
     # with `http_status` null or, since #520, 200,
-    # `statements._awaiting_enrichment`; plus a 60 s floor on `last_enrich_attempt_at`) and it cannot come from a join: the
-    # rows that most need filtering are exactly the ones with a null `call_id`.
-    # The socket will know it from the request URL.
+    # `statements._awaiting_enrichment`; plus a 60 s floor on
+    # `last_enrich_attempt_at`) and it cannot come from a join: the rows that
+    # most need filtering are exactly the ones with a null `call_id`. The
+    # socket will know it from the request URL.
     llm_server: Mapped[str] = mapped_column(String, nullable=False)
     # DEPARTURE 2, again. Attempts within one call are ordered by `seq`; this is
     # what places them against the clock, which is how the retry timeline that

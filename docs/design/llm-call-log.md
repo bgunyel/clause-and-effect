@@ -944,13 +944,14 @@ the same way, with `read()` and `close()`. A caller that asked for
 headers say (`http_status`, `generation_id_header`) and no body column. Those
 nulls are *not read*, not *not reported*, and nothing on the row marks it as
 streamed; its `request_seconds` is the time to the headers. The generation
-endpoint holds most of what the body carried, under `generation_id_header`.
-The sweep asks it for a streamed 200: since
+record holds most of what the body carried, and the sweep asks for it by
+`generation_id_header`: since
 [#520](https://github.com/bgunyel/clause-and-effect/issues/520) it falls back
 to the header id on a row with a 200, as on one with `http_status` null, and it
 cannot tell a streamed 200 from a body that carried no `id` (§*The enrichment
-sweep*). No caller streams today, and a streaming caller is the trigger for a
-marker column ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
+sweep*). Whether the endpoint answers a header-only id is **unobserved**. No
+caller streams today, and a streaming caller is the trigger for a marker column
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 
 Whether OpenRouter sends the headers before the body on a non-streamed
 completion is **unobserved**. The design is the same either way. The answer only
@@ -2101,7 +2102,7 @@ arrived and the body read raised, so the socket wrote `http_status` null
 (§*Headers on a raised body read*). Such an attempt may have been billed, and
 until #467 it was never fetched, stamped or counted. *A 200 with no usable
 body id*: a non-streamed body with no `id`, or with an empty or blank one, which
-#469 reads as absent. Until #520 it was never fetched or stamped. The id
+#469 reads as absent. Until #520 its header id was never asked. The id
 fetched is the body's when both are present. Writes are keyed
 by `attempt_id`, so stamping and deferring are unchanged, and so are the floor,
 the order and the give-up bound. The control (`newest_pending`) uses the same
@@ -2144,12 +2145,12 @@ raised-body row in because it may have been billed and was never fetched,
 stamped or counted, and a completion answered 200 has the stronger claim. The
 one exclusion with a recorded reason, the 400, rests on a measured negative,
 and nothing comparable has been measured for a 200. If the header id does not
-resolve, the row is stamped `ABSENT` past the give-up bound. **Before #520**
-such a row was never fetched or stamped, and only
-`reads.generation_id_agreement`'s `n_header_only` counted it; before #469, a
-200 whose body `id` was `''` was pending by it, took `NO_ID` and was stamped
-`UNREACHABLE` past the bound. No 200 with a missing or blank body `id` has been
-seen on the wire.
+resolve, the row is stamped `ABSENT` past the give-up bound. **Before #520** a
+200 with no body `id` was never fetched or stamped, and only
+`reads.generation_id_agreement`'s `n_header_only` counted it. One whose body
+`id` was `''` was the same from #469; before that it was pending by the `''`,
+took `NO_ID` and was stamped `UNREACHABLE` past the bound. No 200 with a
+missing or blank body `id` has been seen on the wire.
 
 **A 400 whose body read raised is taken in.** The socket writes `http_status`
 null whenever the body read raised, status line or not, so that row is the
@@ -3498,8 +3499,12 @@ written, the working set held four: the header id with no status 30 h old, past
 the bound, then the body id, both ids and the header-only 200. Header-only 201,
 400, 429 and 502 rows and two rows with no id were left out, and
 `newest_pending` named the header-only 200. None of this is a reading of a
-populated, analyzed table. Neither revision this adds to the *Applied* row's
-count is applied to the live instance.
+populated, analyzed table. Neither `9e4a467c0d21` nor `b7d3e1a5c942` is
+applied to the live instance. This document's statements of the header arm were
+checked against the code at `a093d9b`; eight single-edit mutations of the arm,
+its inline literal, the model's predicate and the revision were each caught by
+`tests/test_db_sweep.py`, `test_db_repos.py`, `test_db_models.py` or
+`test_migrations.py`.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
