@@ -1452,6 +1452,9 @@ _SPLIT_SECRETS = [
         'password "sec\nret" rejected, retried "sec\nret"',
         'password "',
     ),
+    # #565: the newline as itself and the `@` still encoded, a spelling that is
+    # neither the URL's nor the decoded one.
+    (_url_with("bcd%0Ax%40y"), "refused bcd\nx%40y rejected", "refused "),
 ]
 
 
@@ -1464,6 +1467,7 @@ _SPLIT_SECRETS = [
         "url",
         "url-split-after-the-port",
         "quoted-twice",
+        "partly-encoded",
     ],
 )
 @pytest.mark.parametrize("form", ["text", "plain", "wrapped", "fallback"])
@@ -1516,6 +1520,19 @@ def testredact_moves_the_cut_again_where_the_first_move_splits_another_secret(db
     assert engine_module.redact(
         "postgresql://usr:b%0Ax@host.example/db\nx rejected"
     ) == "\n[text after the main line withheld (#464)]"
+
+
+def testredact_moves_the_cut_back_over_a_spelling_that_overlaps_an_earlier_one(db_url):
+    """
+    **SYNTHETIC, and contrived.** The password ``ab\\nab`` is spelled twice,
+    overlapping: once with its newline encoded, then, from that spelling's last
+    two characters, with the newline itself, where the cut falls. A scan that
+    resumes after the first match never sees the second, and keeps its start.
+    """
+    db_url(_url_with("ab%0Aab"))
+    assert engine_module.redact("ab%0Aab\nab rejected") == (
+        "\n[text after the main line withheld (#464)]"
+    )
 
 
 def testredact_strips_a_password_that_ends_where_the_cut_falls(db_url):
@@ -2285,3 +2302,230 @@ def test_neither_engine_disables_the_prepared_statement_cache(db_url, monkeypatc
     args = captured["connect_args"]
     assert "statement_cache_size" not in args
     assert "prepared_statement_cache_size" not in args
+
+# --------------------------------------------------------------------------
+# Every spelling of the password (#565)
+#
+# **SYNTHETIC, every message here: no driver error has been captured quoting the
+# password, in any spelling.** The spellings are the ones `make_url` and
+# `URL.render_as_string` were measured to produce or to accept (SQLAlchemy
+# 2.1.10), written out; an undecodable byte's are not, and its test says where
+# they come from. The credentials are made up.
+# --------------------------------------------------------------------------
+
+
+def _url_with_query(query):
+    return f"postgresql://usr@host.example:5432/db?{query}"
+
+
+# Each row: the configured URL, a message, what `redact` returns for it.
+_SPELLINGS = [
+    # The password as the URL spells it, alone and under a driver's scheme.
+    (_url_with("p%40ss"), "rejected p%40ss", "rejected ***"),
+    (
+        _url_with("p%40ss"),
+        "bad dsn postgresql+asyncpg://usr:p%40ss@host.example:5432/db",
+        "bad dsn postgresql+asyncpg://usr:***@host.example:5432/db",
+    ),
+    # Nothing encoded in the URL: SQLAlchemy encodes `!` and `$` when it renders.
+    (_url_with("a!b$c"), "rejected a%21b%24c", "rejected ***"),
+    (
+        _url_with("a!b$c"),
+        "bad dsn postgresql+asyncpg://usr:a%21b%24c@host.example:5432/db",
+        "bad dsn postgresql+asyncpg://usr:***@host.example:5432/db",
+    ),
+    # Rendering changes the hex case: upper, and all lower, neither as configured.
+    (_url_with("p%2fq%3Ar"), "rejected p%2Fq%3Ar", "rejected ***"),
+    (_url_with("p%2fq%3Ar"), "rejected p%2fq%3ar", "rejected ***"),
+    (
+        _url_with("p%2fq%3Ar"),
+        "bad dsn postgresql+psycopg://usr:p%2Fq%3Ar@host.example:5432/db",
+        "bad dsn postgresql+psycopg://usr:***@host.example:5432/db",
+    ),
+    # Any mixture: some characters encoded and some not.
+    (_url_with("p%2fq%3Ar"), "rejected p%2Fq:r", "rejected ***"),
+    (_url_with("p%40ss"), "rejected %70%40s%73", "rejected ***"),
+    # A character of two UTF-8 bytes, encoded as both of them.
+    (
+        _url_with("caf%C3%A9"),
+        "rejected caf%c3%A9, then %63af%C3%A9, then café",
+        "rejected ***, then ***, then ***",
+    ),
+    # The query form, where `url.password` is None.
+    (_url_with_query("password=p%40ss"), "rejected p@ss", "rejected ***"),
+    (_url_with_query("password=p%40ss"), "rejected p%40ss", "rejected ***"),
+    (
+        _url_with_query("password=p%40ss"),
+        "bad dsn postgresql+psycopg://usr@host.example:5432/db?password=p%40ss",
+        "bad dsn postgresql+psycopg://usr@host.example:5432/db?password=***",
+    ),
+    (
+        _url_with_query("password=p%40ss"),
+        "bad dsn postgresql://usr@host.example:5432/db?password=p%40ss",
+        "bad dsn <DB_URL>",
+    ),
+    # Both forms: the drivers are handed `two`, and `str(URL)` masks only `one`.
+    (
+        _url_with("one") + "?password=two",
+        "rejected one then two",
+        "rejected *** then ***",
+    ),
+    (
+        _url_with("one") + "?password=two",
+        "postgresql+psycopg://usr:***@host.example:5432/db?password=two",
+        "postgresql+psycopg://usr:***@host.example:5432/db?password=***",
+    ),
+    # Given twice: `url.query["password"]` is a tuple.
+    (
+        _url_with_query("password=first&password=other"),
+        "rejected first and other",
+        "rejected *** and ***",
+    ),
+    # A `+` in the query is a space, and SQLAlchemy renders it back as `+`.
+    (
+        _url_with_query("password=ab+cd"),
+        "rejected ab cd, ab+cd and ab%20cd",
+        "rejected ***, *** and ***",
+    ),
+]
+
+
+@pytest.mark.parametrize("raw,message,expected", _SPELLINGS)
+@pytest.mark.parametrize("form", [str, RuntimeError], ids=["text", "exception"])
+def test_redact_strips_every_spelling_of_the_password(
+    db_url, raw, message, expected, form
+):
+    db_url(raw)
+    assert engine_module.redact(form(message)) == expected
+
+
+# Each row: the configured URL, a message, what `redact` returns for it.
+_OVERLAPS = [
+    # The decoded password is the start of its own encoded spelling.
+    (_url_with("5%25"), "rejected 5%25 and 5%", "rejected *** and ***"),
+    # One password is part of the other, either way round.
+    (
+        _url_with("one") + "?password=one-two",
+        "rejected one-two and one",
+        "rejected *** and ***",
+    ),
+    (
+        _url_with("one-two") + "?password=two",
+        "rejected one-two and two",
+        "rejected *** and ***",
+    ),
+    # Neither is part of the other, and the message overlaps them.
+    (_url_with("abcd") + "?password=cdef", "rejected abcdef", "rejected ***"),
+    # One password overlapping itself.
+    (_url_with("zqz"), "rejected zqzqz", "rejected ***"),
+    # Side by side is two secrets, each with its own stand-in.
+    (_url_with("zqz"), "rejected zqzzqz", "rejected ******"),
+    # The URL is replaced whole where a password is a part of it.
+    (
+        _url_with("postgres"),
+        "bad dsn postgresql://usr:postgres@host.example:5432/db",
+        "bad dsn <DB_URL>",
+    ),
+    # And where the password is how the URL opens, so both start together.
+    (
+        _url_with("postgresql"),
+        "bad dsn postgresql://usr:postgresql@host.example:5432/db",
+        "bad dsn <DB_URL>",
+    ),
+]
+
+
+@pytest.mark.parametrize("raw,message,expected", _OVERLAPS)
+def test_redact_leaves_no_fragment_where_secrets_overlap(
+    db_url, raw, message, expected
+):
+    db_url(raw)
+    assert engine_module.redact(message) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "postgresql://usr@host.example:5432/db",
+        "postgresql://usr:@host.example:5432/db",
+        "postgresql://usr@host.example:5432/db?password=",
+        "postgresql://usr@host.example:5432/db?password=&password=",
+    ],
+    ids=["none", "empty-userinfo", "empty-query", "empty-query-twice"],
+)
+def test_redact_strips_nothing_for_a_url_with_no_password(db_url, raw):
+    """An empty password must not become a pattern that matches everywhere."""
+    db_url(raw)
+    assert engine_module.redact("connection timed out for usr") == (
+        "connection timed out for usr"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw,message,expected",
+    [
+        # Letter case is not relaxed.
+        (_url_with("p%40ss"), "rejected P@SS and P%40SS", "rejected P@SS and P%40SS"),
+        # A `+` stands for a space, not the other way round.
+        (_url_with("x+y"), "rejected x y", "rejected x y"),
+        # Accepted over-matching: a space in the userinfo form strips `+` too.
+        (_url_with("a%20b"), "rejected a+b", "rejected ***"),
+        # Accepted over-matching: the decoded value looks encoded, so it is
+        # stripped as it reads and as it encodes, and `p@ss` is not.
+        (
+            _url_with("p%2540ss"),
+            "rejected p%40ss, p%2540ss and p@ss",
+            "rejected ***, *** and p@ss",
+        ),
+    ],
+    ids=["letter-case", "literal-plus", "space-as-plus", "looks-encoded"],
+)
+def test_redact_reads_a_spelling_as_written(db_url, raw, message, expected):
+    db_url(raw)
+    assert engine_module.redact(message) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [_url_with("se\udcffret"), _url_with_query("password=se\udcffret")],
+    ids=["userinfo", "query"],
+)
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("rejected se\udcffret", "rejected ***"),
+        ("rejected se%FFret", "rejected ***"),
+        ("rejected se%ffret", "rejected ***"),
+        # What is given up: the surrogate's own three bytes spell no byte of it.
+        ("rejected se%ED%B3%BFret", "rejected se%ED%B3%BFret"),
+    ],
+    ids=["as-itself", "upper-hex", "lower-hex", "the-surrogates-bytes"],
+)
+def test_redact_reads_an_undecodable_byte_as_that_byte(db_url, raw, message, expected):
+    """
+    An environment variable's byte 0xFF arrives as the lone surrogate U+DCFF, and
+    ``quote(..., errors="surrogateescape")`` writes it back as ``%FF``. SQLAlchemy
+    does not: rendering that URL with its password raises.
+    """
+    db_url(raw)
+    assert engine_module.redact(message) == expected
+
+
+@pytest.mark.parametrize(
+    "raw,message,expected",
+    [
+        # The first byte a surrogate can stand for; the last is above.
+        (_url_with("se\udc80ret"), "rejected se%80ret", "rejected ***"),
+        # Either side of that range stands for no byte, and the pattern must
+        # still be built, or every message is withheld as though the URL could
+        # not be read.
+        (_url_with("se\udc7fret"), "rejected se\udc7fret, seret", "rejected ***, seret"),
+        (_url_with("se\udd00ret"), "rejected se\udd00ret, seret", "rejected ***, seret"),
+    ],
+    ids=["first-byte", "below-the-range", "above-the-range"],
+)
+def test_redact_strips_a_password_holding_a_lone_surrogate(
+    db_url, raw, message, expected
+):
+    db_url(raw)
+    assert engine_module.redact(message) == expected

@@ -100,7 +100,7 @@ the strict standard, in exchange for a share of 6.5 seconds.
 Trap 6: **``DB_URL`` is a secret and contains a password.** It is never logged.
 Every message here names :func:`safe_target` — host, port and database — and
 every exception is passed through :func:`redact` before it reaches a log line,
-because connection errors are fond of quoting the DSN they failed on. The
+because a connection error may quote the DSN it failed on. The
 same function keeps a statement's bound values out of the line (#464), with
 both engines built with ``hide_parameters=True`` as its first half.
 """
@@ -125,6 +125,9 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine, URL
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session
+
+# One thing `redact` strips: the pattern of its spellings, and what stands for it.
+_Secret = tuple[re.Pattern[str], str]
 
 logger = logging.getLogger(__name__)
 
@@ -281,7 +284,7 @@ def redact(message: object) -> str:
     Strip the password, the URL carrying it, and the statement's bound values
     out of ``message``.
 
-    Trap 6. Driver-level connection errors quote the DSN they failed on, and a
+    Trap 6. A driver-level connection error may quote the DSN it failed on, and a
     ``SecretStr`` protects the value in *our* code without protecting it in a
     library's exception text. Applied to every exception this module logs, and
     public because the repository layer logs the same class of exception from
@@ -396,11 +399,34 @@ def redact(message: object) -> str:
     would match neither replacement. What follows it on the main line goes
     with it.
 
-    **Two gaps in stripping the password are open, and either can log it or
-    part of it.** A percent-encoded password, quoted other than in the URL
-    exactly as configured, is not matched (#565). When :func:`make_url` raises,
-    only that exact URL is stripped, and an unescaped ``@`` in the password
-    makes it raise or end the password early (#566).
+    **What is stripped as a password** (#565): the userinfo password, and every
+    value of a ``password`` query parameter. Where both are present all of them
+    are stripped, though the drivers are handed only the query's.
+
+    **And in every spelling of it**: each character written as itself or as its
+    percent-encoded UTF-8 bytes (an environment variable's undecodable byte as
+    that byte), hex digits in either case, in any mixture, and a space also as
+    ``+``. The URL as configured becomes ``<DB_URL>`` and every
+    spelling of a password ``***``; matches that overlap are replaced as one, so
+    no piece of one is left. No driver error has been captured quoting the
+    password, in any spelling [NEEDS OBSERVATION]. SQLAlchemy hands both drivers
+    the decoded one. Some of the others are what it writes when it renders a URL
+    with its password, which no product, script or migration code here asks of
+    it.
+
+    **The accepted over-matching**, each a few characters of a log line: a
+    password with a space also strips the same text with ``+``; one that itself
+    looks encoded, ``p%40ss``, strips ``p%40ss`` as well as ``p%2540ss``, though
+    not ``p@ss``; and a userinfo password the drivers are not handed is stripped
+    all the same. Letter case is not relaxed. Encodings other than percent-
+    encoding are not read, and a percent-encoded byte that is not UTF-8 reaches
+    :func:`make_url`'s password as U+FFFD, so how the URL spelled it is matched
+    only inside the URL as configured.
+
+    **One gap in stripping the password is open, and it can log it or part of
+    it.** When :func:`make_url` raises, only that exact URL is stripped, and an
+    unescaped ``@`` in the password makes it raise or end the password early
+    (#566).
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
@@ -432,23 +458,90 @@ def redact(message: object) -> str:
             text_out = _withhold_from_text(rendered, secrets)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         text_out = _keep_main_line(rendered, secrets)
-    for secret, stand_in in secrets:
-        text_out = text_out.replace(secret, stand_in)
-    return text_out
+    return _strip_secrets(text_out, secrets)
 
 
-def _secrets(raw: str) -> list[tuple[str, str]]:
+def _secrets(raw: str) -> list[_Secret]:
     """
-    What :func:`redact` strips out of a message, each with what stands for it:
-    the URL ``raw`` first, then its password. Empty with no URL configured.
+    What :func:`redact` strips out of a message, each as a pattern with what
+    stands for it: the URL ``raw``, matched as it is, then every spelling of
+    each password it carries, the userinfo one and each ``password`` query
+    value. Empty with no URL configured.
     """
     if not raw:
         return []
     try:
-        password = make_url(raw).password
+        url = make_url(raw)
+        userinfo, query = url.password, url.query.get("password", ())
     except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
-        password = None
-    return [(raw, "<DB_URL>")] + ([(password, "***")] if password else [])
+        userinfo, query = None, ()
+    # A parameter given once is a string, and given twice a tuple of them.
+    passwords = (userinfo, *((query,) if isinstance(query, str) else query))
+    patterns = [(re.escape(raw), "<DB_URL>")]
+    patterns += [(_spellings(password), "***") for password in passwords if password]
+    # Inside a lookahead, so that a match may start inside an earlier one.
+    return [(re.compile(f"(?=({pattern}))"), stand_in) for pattern, stand_in in patterns]
+
+
+def _spellings(password: str) -> str:
+    """
+    The pattern of every spelling of ``password``, as :func:`redact` defines
+    one.
+
+    The encoded form is tried first, so that where ``%`` is a character of the
+    password, ``%25`` is read whole and not as a ``%`` with two characters left
+    over.
+
+    **An environment variable's undecodable byte arrives as a lone surrogate**,
+    ``0xFF`` as ``U+DCFF``, which plain UTF-8 refuses to encode. It is
+    percent-encoded as the byte it was, ``%FF``, which ``surrogateescape``
+    gives back. Only ``U+DC80`` to ``U+DCFF`` stand for a byte, and
+    ``surrogateescape`` refuses every other lone surrogate: those take
+    ``surrogatepass``, so that the pattern is still built.
+    """
+    pattern = []
+    for char in password:
+        errors = "surrogateescape" if "\udc80" <= char <= "\udcff" else "surrogatepass"
+        encoded = "".join(f"%{byte:02X}" for byte in char.encode("utf-8", errors))
+        written = [f"(?i:{encoded})", re.escape(char)]
+        if char == " ":
+            written.append(re.escape("+"))
+        pattern.append(f"(?:{'|'.join(written)})")
+    return "".join(pattern)
+
+
+def _secret_spans(text_in: str, secrets: list[_Secret]) -> list[tuple[int, int, str]]:
+    """
+    Where ``text_in`` spells a secret, as ``(start, end, stand_in)``,
+    overlapping matches included. What is stripped and what the cut moves back
+    over are both read from here, so the two cannot differ about a spelling.
+    """
+    return [
+        (*match.span(1), stand_in)
+        for pattern, stand_in in secrets
+        for match in pattern.finditer(text_in)
+    ]
+
+
+def _strip_secrets(text_in: str, secrets: list[_Secret]) -> str:
+    """
+    ``text_in`` with each secret replaced by its stand-in.
+
+    **Every match is found before anything is replaced**, and matches that
+    overlap are replaced as one, so no order of replacement can leave a piece
+    of one. The stand-in is that of the match that starts first; of those that
+    start together it is the one :func:`_secrets` lists first, the URL's, which
+    holds where the password is how the URL opens.
+    """
+    # Stable, so matches that start together stay in the order `secrets` has.
+    spans = sorted(_secret_spans(text_in, secrets), key=lambda span: span[0])
+    pieces, done = [], 0
+    for start, end, stand_in in spans:
+        if start >= done:
+            pieces += [text_in[done:start], stand_in]
+        done = max(done, end)
+    pieces.append(text_in[done:])
+    return "".join(pieces)
 
 
 # SQLAlchemy's trailer, which it appends after the driver's text: the
@@ -476,7 +569,7 @@ _AFTER_MAIN_LINE_WITHHELD = "\n[text after the main line withheld (#464)]"
 _PARAMETERS_WITHHELD = "\n[parameters withheld (#464)]"
 
 
-def _withhold_from_text(text_in: str, secrets: list[tuple[str, str]]) -> str:
+def _withhold_from_text(text_in: str, secrets: list[_Secret]) -> str:
     """
     Cut what follows the main line, and SQLAlchemy's parameters, out of an
     exception's text. :func:`redact` says why; this says how, **where there is
@@ -525,7 +618,7 @@ def _withhold_from_text(text_in: str, secrets: list[tuple[str, str]]) -> str:
 
 
 def _withhold_from_exception(
-    exc: BaseException, rendered: str, secrets: list[tuple[str, str]]
+    exc: BaseException, rendered: str, secrets: list[_Secret]
 ) -> str:
     """
     :func:`_withhold_from_text`, told by the exception where its trailer
@@ -581,7 +674,7 @@ def _withhold_from_exception(
 
 
 def _keep_main_line(
-    body: str, secrets: list[tuple[str, str]], main_line_starts: int = 0
+    body: str, secrets: list[_Secret], main_line_starts: int = 0
 ) -> str:
     """
     Cut ``body`` after the line that starts at ``main_line_starts``, or before
@@ -593,20 +686,18 @@ def _keep_main_line(
     return body[: _before_any_secret(body, end, secrets)] + _AFTER_MAIN_LINE_WITHHELD
 
 
-def _before_any_secret(body: str, cut: int, secrets: list[tuple[str, str]]) -> int:
+def _before_any_secret(body: str, cut: int, secrets: list[_Secret]) -> int:
     """
     ``cut``, moved back until no secret starts before it and ends after it.
 
-    Repeated until nothing moves: a move made for one secret can land inside
-    another, as where the password's start is also the URL's end.
+    A move made for one secret can land inside another, as where the password's
+    start is also the URL's end. So the matches are read from the last start to
+    the first: a move lands at a start, and every match that could straddle it
+    starts earlier and is still to be read.
     """
-    moved = True
-    while moved:
-        moved = False
-        for secret, _ in secrets:
-            start = body.find(secret, max(cut - len(secret) + 1, 0))
-            if 0 <= start < cut:
-                cut, moved = start, True
+    for start, end, _ in sorted(_secret_spans(body, secrets), reverse=True):
+        if start < cut < end:
+            cut = start
     return cut
 
 
