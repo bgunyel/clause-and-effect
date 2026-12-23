@@ -1629,7 +1629,9 @@ output that says otherwise.
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
 cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the
 nets of rule 1 do not take it, and must not: swallowing a cancellation is worse
-than losing the row. It is re-raised as it arrived, with a bare `raise`. Rule 2
+than losing the row. One that reaches a net is re-raised as it arrived, with a
+bare `raise`; one that was lost on the way there is the subject of the last
+paragraphs of this section. Rule 2
 still holds of what it interrupted, and until #526 it did not for reads, the
 sweep's passes and the run's finish: the report said that no read or write had
 been attempted. Where the count is made depends on the statement, so that no
@@ -1666,7 +1668,7 @@ recorder:
 | after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
 | after a model call has ended, and before the recorder has its row | nothing of the call, which was made and has no row |
 | while the ledger is counting the outcome of the run's finish, of an attempt row or a call row, or of the run row opened before either | two writes for the one made |
-| between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
+| on the sync path, between two statements or while SQLAlchemy compiles one inside an `execute`, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again; in the retry, a healthy row can be set aside as refused |
 
 The first window is a few lines wide. The log writes that stood in it, before
 the retry and before a failed commit's count, are now inside a net or a
@@ -1675,6 +1677,37 @@ count logs. The second is the building of the call's row, which touches no
 database. A cancellation reaches none of the first three, since there is no
 `await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
 only a second one is raised where it lands.
+
+**The last row is accepted on the sync path** (Bertan, 2026-12-23). It takes a
+Ctrl-C there and a failing `ROLLBACK` at once, and the remedy is to press Ctrl-C
+again. The interrupt inside an `execute` and the row set aside were reproduced
+on 2026-12-23, with the real `SyncCallLog` over SQLAlchemy and a wrapped
+`sqlite3` connection. An interrupt while the driver runs a statement or a commit
+is not lost: SQLAlchemy invalidates the connection and sends no `ROLLBACK`.
+
+**A cancellation lost the same way is raised again, on the async path**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Over
+`asyncpg`, SQLAlchemy loses one in two places: the pool's pre-ping, which rolls
+back in a `finally` and reconnects when that fails, so that the method would
+return success with nothing raised; and the `ROLLBACK` that closes a read, whose
+failure replaces the cancel. `asyncio.timeout` and `wait_for` cancel once, so
+the deadline was then spent and the judged call ran on without one. Every method
+of `AsyncCallLog` reads the task's `cancelling()` on entry and raises
+`CancelledError` if it has grown, however the block ended. A cancel requested
+before the method does not count, so the recorder still writes the row of a
+cancelled call, and `uncancel()` is never called, so an outer deadline still
+raises `TimeoutError`. The counts are those of the table of #526 above: one
+failed read, and not also the error that replaced the cancel; one failed pass,
+never retried, said as *may have landed* if it is noticed only after every write
+of the first try executed; and nothing for a single-row write, whose caller
+counts it.
+
+The deadline's error then arrives late rather than never. Nothing here shortens
+the wait inside the log's own database operation, and a cancel request the
+server never answers still blocks. The two places were found with fake
+connections and a toy wire-protocol server on loopback, neither of them
+Postgres or the Supabase pooler and with no TLS, so **there is no figure for how
+often this happens**.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is

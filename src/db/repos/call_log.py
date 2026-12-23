@@ -6,10 +6,12 @@ because an asyncpg connection is bound to the event loop that opened it and only
 one of the two engines is ever built in a given process — save the socket
 patch's accepted exception, a process sending through both ``httpx`` clients
 (see :mod:`src.db.engine`). The two classes are deliberately parallel and the
-duplication is deliberate: the bodies differ only by ``await``, save one
-stated difference, ``AsyncCallLog._read``'s ``off_loop``, which shapes the pin
+duplication is deliberate: the bodies differ only by ``await``, save two
+stated differences. ``AsyncCallLog._read``'s ``off_loop`` shapes the pin
 read in a worker thread and has no sync counterpart because there is no event
-loop to keep it off (#443). The alternatives — a shared base with a hook per
+loop to keep it off (#443). And ``AsyncCallLog`` raises a cancellation that
+was lost on its way out, where ``SyncCallLog`` lets a lost Ctrl-C stay lost
+(below, #550). The alternatives — a shared base with a hook per
 statement, or one class branching on a flag — both hide which path a reader is
 on, in a layer whose whole purpose is that a failure on one path must not reach
 the other.
@@ -45,8 +47,8 @@ call site.
 propagates** (#526; where that stops holding is below). A cancellation
 or a Ctrl-C is not an ``Exception``, so until then it passed every net here and
 was counted nowhere, and the report said no read or write had been attempted.
-It is re-raised exactly as it arrived — a bare ``raise``, no ``uncancel()`` —
-because swallowing a cancellation is worse than losing the row or the read, and
+One that reaches a net is re-raised exactly as it arrived — a bare ``raise``,
+no ``uncancel()`` — because swallowing a cancellation is worse than losing the row or the read, and
 an outer ``asyncio.timeout`` turns it back into a ``TimeoutError`` only if it
 arrives as it left. **Where it is counted
 depends on the statement**, so that nothing is counted twice: every read and
@@ -59,6 +61,26 @@ Counting in :meth:`_write` was rejected (Bertan, 2026-12-15): it would count eve
 interrupted attempt twice unless the socket's handlers went, and every test
 that fakes at this module's boundary would bypass it. The price is that a
 new caller of a write has to remember its own count.
+
+**A cancellation that was lost on its way out is raised again, in
+``AsyncCallLog`` only** (#550). If the cleanup a cancel sets off raises, the
+cleanup's exception replaces it, and over ``asyncpg`` SQLAlchemy does that in
+two places: the pool's pre-ping, after which it reconnects and **the method
+would return success**, and a read's closing ``ROLLBACK``. ``asyncio.timeout``
+cancels once, so the deadline was spent and the judged call ran on without one,
+and a database that could not be reached was enough to cause it. Every method
+of the class therefore reads ``cancelling()`` on entry and raises
+``CancelledError`` if it has grown (:func:`_raising_a_swallowed_cancel`). The
+books are those of a cancel that was not lost: one failed read; one failed
+pass, never tried again, and said as *may have landed* if it is noticed only
+after every write of the first try executed; nothing for a single-row write,
+which its caller counts.
+
+**What that does not do.** The deadline's error arrives late rather than never.
+The wait inside the log's own database operation is not shortened, and a cancel
+request the server never answers still blocks. It is measured against fake
+connections and a toy server on loopback, not against Postgres or the Supabase
+pooler, and there is no figure for how often it happens.
 
 **The nets cover the statements, not the bookkeeping around them, so a Ctrl-C
 can still be miscounted** (#550). Measured by raising one at every line of the
@@ -76,12 +98,19 @@ sync paths:
 - **Counted twice:** while :meth:`_write` is counting its row's outcome. The
   row is in the ledger already, and its caller, which cannot see that, counts
   the interrupt as a second write.
-- **Lost, and swallowed:** between two statements, when the ``ROLLBACK`` or the
-  connection close that follows itself raises. That ``Exception`` replaces the
-  interrupt before any net here sees it, so it is handled as the ordinary
-  failure it looks like, and a sweep pass is tried again. An interrupt inside
-  an ``execute`` or a ``commit`` is not affected: SQLAlchemy invalidates the
-  connection and sends no ``ROLLBACK``.
+- **Lost, and swallowed, on the sync path:** wherever SQLAlchemy then sends a
+  ``ROLLBACK``, or closes a connection, and that itself raises. Its
+  ``Exception`` replaces the interrupt before any net here sees it, so it is
+  handled as the ordinary failure it looks like. That is between two
+  statements, and **inside an** ``execute`` **too**, while SQLAlchemy compiles
+  the statement, which is before its own error handling starts. A sweep pass is
+  then tried again, and **in the retry, where the rollback is a savepoint's, a
+  healthy row can be set aside as refused** (both reproduced 2026-12-23, real
+  ``SyncCallLog`` over real SQLAlchemy and a wrapped ``sqlite3`` connection).
+  An interrupt while the driver runs a statement or a commit is not affected:
+  SQLAlchemy invalidates the connection and sends no ``ROLLBACK``.
+  **Accepted as it is** (Bertan, 2026-12-23): it takes a Ctrl-C there and a
+  failing ``ROLLBACK`` at once, and the remedy is to press Ctrl-C again.
 
 A cancellation does none of the first two, because it arrives at an ``await``
 and there is none there. Under ``asyncio.run`` the first Ctrl-C is a
@@ -124,7 +153,8 @@ import logging
 import uuid
 from datetime import datetime
 from functools import partial
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, TypeVar
 
 from sqlalchemy import Executable
@@ -157,6 +187,57 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
     return git_is_ancestor(ancestor, descendant)
 
+
+
+@contextmanager
+def _raising_a_swallowed_cancel() -> Iterator[Callable[[], None]]:
+    """
+    Raise ``CancelledError`` out of the block if the running task was cancelled
+    while it ran and the cancel did not come out of it (#550).
+
+    A cancel is an exception raised at an ``await``. If the cleanup it sets off
+    raises too, the cleanup's exception replaces it. SQLAlchemy does that in two
+    places here, both over ``asyncpg``:
+
+    - **The pool's pre-ping**, which rolls back in a ``finally``. When that
+      ``ROLLBACK`` raises, the pool takes the connection for dead, opens another
+      and carries on, so **nothing raises at all** and the method would return
+      success. This is why the block is checked when it ends normally.
+    - **A read's connection close**, whose ``ROLLBACK`` raising replaces the
+      cancel with an ordinary ``Exception``. This is why it is checked when an
+      ``Exception`` leaves it. ``__context__`` is not walked for one: the first
+      case leaves no exception, and an ordinary failure raised in a handler of
+      an *earlier* cancel carries that one in its chain.
+
+    ``asyncio.timeout`` and ``wait_for`` cancel **once**, so a swallowed cancel
+    spent the deadline and the judged call ran on without one.
+
+    **Compared with the count on entry, not with zero.** A cancel requested
+    before the block does not count: the recorder writes a cancelled call's row
+    from inside its handler, and that row must be written. ``uncancel()`` is
+    never called, so an outer timeout still turns the raise into its
+    ``TimeoutError``.
+
+    A ``BaseException`` that comes out of the block is left as it arrived
+    (#526). The raise is bare of any message the original cancel carried.
+
+    Yields the same check, to be made **right after a checkout**, where it stops
+    a statement being sent for a cancel the pre-ping has already lost. It does
+    not replace the two made here.
+    """
+    task = asyncio.current_task()
+    on_entry = task.cancelling()
+
+    def raise_if_swallowed() -> None:
+        if task.cancelling() > on_entry:
+            raise asyncio.CancelledError
+
+    try:
+        yield raise_if_swallowed
+    except Exception:
+        raise_if_swallowed()
+        raise
+    raise_if_swallowed()
 
 
 def _sweep_failed(exc: BaseException) -> None:
@@ -304,7 +385,9 @@ class AsyncCallLog:
     """
     The judge path's repository. Every method is a coroutine, and none raise an
     ``Exception`` except the parameterised reads on a malformed parameter. A
-    ``BaseException`` propagates from all of them (module docstring, #526).
+    ``BaseException`` propagates from all of them (module docstring, #526), and
+    a task cancelled while one runs gets ``CancelledError`` from it even where
+    SQLAlchemy's cleanup had replaced the cancel (#550).
     """
 
     async def record_run(self, run: LlmRun) -> bool:
@@ -355,10 +438,12 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return []
         try:
-            statement = statements.pending_enrichment(llm_server, limit=limit)
-            async with engine_module.get_async_engine().connect() as conn:
-                result = await conn.execute(statement)
-                rows = [tuple(row) for row in result.all()]
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                statement = statements.pending_enrichment(llm_server, limit=limit)
+                async with engine_module.get_async_engine().connect() as conn:
+                    raise_if_swallowed()
+                    result = await conn.execute(statement)
+                    rows = [tuple(row) for row in result.all()]
         except Exception as exc:
             LEDGER.record_read_failed(
                 exc, what="pending enrichment", where=engine_module.safe_target()
@@ -380,9 +465,11 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return None
         try:
-            statement = statements.newest_pending(llm_server)
-            async with engine_module.get_async_engine().connect() as conn:
-                newest = (await conn.execute(statement)).scalar()
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                statement = statements.newest_pending(llm_server)
+                async with engine_module.get_async_engine().connect() as conn:
+                    raise_if_swallowed()
+                    newest = (await conn.execute(statement)).scalar()
         except Exception as exc:
             LEDGER.record_read_failed(
                 exc, what="newest pending", where=engine_module.safe_target()
@@ -476,17 +563,20 @@ class AsyncCallLog:
         counted as the failed commit above is; anywhere else as a lost pass.
         The per-write net of the second transaction does not take it for a
         refused row, because that net catches ``Exception`` only. The line saying that the pass is tried again is logged inside the
-        second net, so an interrupt there is counted as well. The module
-        docstring says where one still is not (#550).
+        second net, so an interrupt there is counted as well. A cancel that a
+        transaction lost is raised and counted the same way (#550), and the
+        module docstring says where an interrupt still is not.
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
         all_executed = False
         try:
-            async with engine_module.get_async_engine().begin() as conn:
-                for write in writes:
-                    await conn.execute(statements.enrichment_write(write))
-                all_executed = True
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                async with engine_module.get_async_engine().begin() as conn:
+                    raise_if_swallowed()
+                    for write in writes:
+                        await conn.execute(statements.enrichment_write(write))
+                    all_executed = True
         except Exception as exc:
             if all_executed:
                 _commit_failed(exc)
@@ -501,17 +591,19 @@ class AsyncCallLog:
         refused: dict[uuid.UUID, Exception] = {}
         try:
             _first_try_failed(first_failure)
-            async with engine_module.get_async_engine().begin() as conn:
-                for write in writes:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(statements.enrichment_write(write))
-                    except Exception as exc:
-                        if write.outcome is None:
-                            raise
-                        async with conn.begin_nested():
-                            await conn.execute(statements.defer_enrichment(write.attempt_id))
-                        refused[write.attempt_id] = exc
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                async with engine_module.get_async_engine().begin() as conn:
+                    raise_if_swallowed()
+                    for write in writes:
+                        try:
+                            async with conn.begin_nested():
+                                await conn.execute(statements.enrichment_write(write))
+                        except Exception as exc:
+                            if write.outcome is None:
+                                raise
+                            async with conn.begin_nested():
+                                await conn.execute(statements.defer_enrichment(write.attempt_id))
+                            refused[write.attempt_id] = exc
         except Exception as exc:
             _sweep_failed(exc)
             return statements.EnrichmentLanded(0)
@@ -718,13 +810,17 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return None
         try:
-            row_sets = []
-            async with engine_module.get_async_engine().connect() as conn:
-                await conn.execution_options(**ONE_SNAPSHOT)
-                for statement in build():
-                    result = await conn.execute(statement)
-                    row_sets.append([tuple(row) for row in result.all()])
-            shaped = await asyncio.to_thread(shape, *row_sets) if off_loop else shape(*row_sets)
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                row_sets = []
+                async with engine_module.get_async_engine().connect() as conn:
+                    raise_if_swallowed()
+                    await conn.execution_options(**ONE_SNAPSHOT)
+                    for statement in build():
+                        result = await conn.execute(statement)
+                        row_sets.append([tuple(row) for row in result.all()])
+                shaped = (
+                    await asyncio.to_thread(shape, *row_sets) if off_loop else shape(*row_sets)
+                )
         except Exception as exc:
             LEDGER.record_read_failed(exc, what=what, where=engine_module.safe_target())
             return None
@@ -751,10 +847,12 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return False
         try:
-            statement = build(*args)
-            async with engine_module.get_async_engine().connect() as conn:
-                await conn.execution_options(**AUTOCOMMIT)
-                await conn.execute(statement)
+            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+                statement = build(*args)
+                async with engine_module.get_async_engine().connect() as conn:
+                    raise_if_swallowed()
+                    await conn.execution_options(**AUTOCOMMIT)
+                    await conn.execute(statement)
         except Exception as exc:
             LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
             return False
@@ -766,9 +864,12 @@ class SyncCallLog:
     """
     The product path's repository, on psycopg.
 
-    Parallel to :class:`AsyncCallLog` line for line, save ``off_loop`` and the
-    ``asyncio.to_thread`` it selects, which only the async ``_read`` has
-    (#443). See this module's docstring for why that is written out twice
+    Parallel to :class:`AsyncCallLog` line for line, with two differences. Only
+    the async ``_read`` has ``off_loop`` and the ``asyncio.to_thread`` it
+    selects (#443). And nothing here looks for an interrupt that SQLAlchemy's
+    cleanup replaced, as the async class does for a cancel (#550): nothing
+    cancels a sync call, and the Ctrl-C this loses is accepted. See this
+    module's docstring for both, and for why the two are written out twice
     rather than shared.
     """
 
