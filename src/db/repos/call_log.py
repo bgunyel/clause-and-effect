@@ -71,6 +71,10 @@ cancels once, so the deadline was spent and the judged call ran on without one,
 and a database that could not be reached was enough to cause it. Every method
 of the class therefore reads ``cancelling()`` on entry and raises
 ``CancelledError`` if it has grown (:func:`_raising_a_swallowed_cancel`). The
+count also grows for a cancel that is only pending, asked for from synchronous
+code, so that one is let arrive at an ``await`` first and is delivered once. One
+asked for after the check, while the method counts its outcome, is not raised by
+the method: it arrives at the caller's next ``await``. The
 books are those of a cancel that was not lost: one failed read; one failed
 pass, never tried again, and said as *may have landed* if it is noticed only
 after every write of the first try executed; nothing for a single-row write,
@@ -154,8 +158,10 @@ import logging
 import uuid
 from datetime import datetime
 from functools import partial
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import (
+    AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence,
+)
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 from sqlalchemy import Executable
@@ -190,10 +196,10 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 
-@contextmanager
-def _raising_a_swallowed_cancel(
+@asynccontextmanager
+async def _raising_a_swallowed_cancel(
     since: int | None = None,
-) -> Iterator[Callable[[], None]]:
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
     """
     Raise ``CancelledError`` out of the block if the running task was cancelled
     while it ran and the cancel did not come out of it (#550).
@@ -215,6 +221,16 @@ def _raising_a_swallowed_cancel(
     ``asyncio.timeout`` and ``wait_for`` cancel **once**, so a swallowed cancel
     spent the deadline and the judged call ran on without one.
 
+    **A count that grew does not say the cancel was lost.** ``task.cancel()``
+    grows it when the cancel is *asked for*. Asked for from synchronous code
+    with no ``await`` left, as ``asyncio.run``'s SIGINT handler can, it is still
+    pending when the check is made: raising by hand then leaves it to arrive a
+    second time, in the caller's cleanup. So the check first gives it an
+    ``await`` to arrive at, ``asyncio.sleep(0)``, and raises by hand only if
+    nothing came. That ``sleep`` runs only when the count has grown. Every
+    method has such a place, after the ``await`` that closes its connection,
+    and a read that shapes on the loop a longer one, its shaping.
+
     **Compared with the count on entry, not with zero.** ``since`` is that count
     where the method read it before this block, as a sweep pass does for its
     two tries: a cancel asked for between them arrived during the method. Left
@@ -225,7 +241,7 @@ def _raising_a_swallowed_cancel(
     ``TimeoutError``.
 
     A ``BaseException`` that comes out of the block is left as it arrived
-    (#526). The raise is bare of any message the original cancel carried.
+    (#526). A cancel raised by hand is bare of any message the lost one carried.
 
     Yields the same check, to be made **right after a checkout**, where it stops
     a statement being sent for a cancel the pre-ping has already lost. It does
@@ -234,16 +250,17 @@ def _raising_a_swallowed_cancel(
     task = asyncio.current_task()
     on_entry = task.cancelling() if since is None else since
 
-    def raise_if_swallowed() -> None:
+    async def raise_if_swallowed() -> None:
         if task.cancelling() > on_entry:
+            await asyncio.sleep(0)      # a cancel still pending arrives here
             raise asyncio.CancelledError
 
     try:
         yield raise_if_swallowed
     except Exception:
-        raise_if_swallowed()
+        await raise_if_swallowed()
         raise
-    raise_if_swallowed()
+    await raise_if_swallowed()
 
 
 def _sweep_failed(exc: BaseException) -> None:
@@ -444,10 +461,10 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return []
         try:
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel() as raise_if_swallowed:
                 statement = statements.pending_enrichment(llm_server, limit=limit)
                 async with engine_module.get_async_engine().connect() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     result = await conn.execute(statement)
                     rows = [tuple(row) for row in result.all()]
         except Exception as exc:
@@ -471,10 +488,10 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return None
         try:
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel() as raise_if_swallowed:
                 statement = statements.newest_pending(llm_server)
                 async with engine_module.get_async_engine().connect() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     newest = (await conn.execute(statement)).scalar()
         except Exception as exc:
             LEDGER.record_read_failed(
@@ -579,9 +596,9 @@ class AsyncCallLog:
         on_entry = asyncio.current_task().cancelling()
         all_executed = False
         try:
-            with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
                 async with engine_module.get_async_engine().begin() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     for write in writes:
                         await conn.execute(statements.enrichment_write(write))
                     all_executed = True
@@ -599,9 +616,9 @@ class AsyncCallLog:
         refused: dict[uuid.UUID, Exception] = {}
         try:
             _first_try_failed(first_failure)
-            with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel(since=on_entry) as raise_if_swallowed:
                 async with engine_module.get_async_engine().begin() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     for write in writes:
                         try:
                             async with conn.begin_nested():
@@ -818,10 +835,10 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return None
         try:
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel() as raise_if_swallowed:
                 row_sets = []
                 async with engine_module.get_async_engine().connect() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     await conn.execution_options(**ONE_SNAPSHOT)
                     for statement in build():
                         result = await conn.execute(statement)
@@ -855,10 +872,10 @@ class AsyncCallLog:
         if not engine_module.is_enabled():
             return False
         try:
-            with _raising_a_swallowed_cancel() as raise_if_swallowed:
+            async with _raising_a_swallowed_cancel() as raise_if_swallowed:
                 statement = build(*args)
                 async with engine_module.get_async_engine().connect() as conn:
-                    raise_if_swallowed()
+                    await raise_if_swallowed()
                     await conn.execution_options(**AUTOCOMMIT)
                     await conn.execute(statement)
         except Exception as exc:

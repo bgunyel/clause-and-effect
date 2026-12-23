@@ -1704,6 +1704,18 @@ never retried, said as *may have landed* if it is noticed only after every write
 of the first try executed; and nothing for a single-row write, whose caller
 counts it.
 
+**A count that grew does not say the cancel was lost.** `cancelling()` grows
+when a cancel is asked for, not when it arrives. One asked for from synchronous
+code with no `await` left, as `asyncio.run`'s SIGINT handler can, is still
+pending at the check, and raising by hand then delivered it twice: once from the
+method and again at the caller's next `await`, which may be in its cleanup. The
+first version of #550's fix did that in all five methods, after the `await` that
+closes the connection, and while a read shapes on the loop (found by #578's review,
+2026-12-23). So the check now gives a pending cancel an `await` to arrive at,
+`asyncio.sleep(0)`, and raises by hand only if nothing came. One asked for after
+the check, while the method counts its outcome, is not raised by the method: it
+is not lost, and arrives at the caller's next `await`.
+
 The deadline's error then arrives late rather than never. Nothing here shortens
 the wait inside the log's own database operation, and a cancel request the
 server never answers still blocks. The two places were found on 2026-12-23

@@ -12,7 +12,12 @@ a dead connection and reconnects past, and a ``ROLLBACK`` that raises while a
 read's connection closes. ``swallow_at`` drives a third that is **made up**: a
 driver that eats the cancel and returns normally. No such driver is known. It is
 here because the check after the checkout catches every pre-ping swallow first,
-so without it nothing would show that the method is also checked as it ends.
+so without it nothing would show that a cancel lost later is raised by a method
+that ends normally.
+
+A cancel that was only **asked for**, from synchronous code with no ``await``
+left to arrive at, reaches the check as a method ends with no made-up driver.
+It is not lost, and the tests of it are that it arrives once.
 
 Expected values are literals.
 """
@@ -27,7 +32,7 @@ import pytest
 from asyncpg.transaction import Transaction
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from src.db import engine as engine_module
 from src.db.capture import recorder, socket_patch
@@ -579,6 +584,74 @@ def test_a_retry_that_ends_normally_still_raises_the_cancel(run_over, caplog):
     assert "COMMIT" in script.wire
     assert MAY_HAVE_LANDED not in caplog.text
     booked_as_cancelled("pass")
+
+
+# --------------------------------------------------------------------------
+# A cancel asked for and not yet delivered: it arrives once
+# --------------------------------------------------------------------------
+# `task.cancel()` from synchronous code only asks. With an `await` still to come
+# the cancel arrives there. Without one, `cancelling()` has grown all the same,
+# and raising by hand left the request to arrive a second time, in the caller's
+# cleanup.
+
+
+async def cancelled_and_then(log, method):
+    """What came out of ``method``, then what the caller's next ``await`` got."""
+    try:
+        await method(log)
+        came_out = "nothing"
+    except asyncio.CancelledError:
+        came_out = "CancelledError"
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        return came_out, "cancelled again", asyncio.current_task().cancelling()
+    return came_out, "not cancelled", asyncio.current_task().cancelling()
+
+
+ARRIVED_ONCE = ("CancelledError", "not cancelled", 1)
+
+
+@pytest.mark.parametrize("name", METHODS)
+def test_a_cancel_asked_for_after_the_last_await_arrives_once(run_over, monkeypatch, name):
+    """
+    Asked for as the connection's close returns, where ``asyncio.run``'s SIGINT
+    handler can put one. Only synchronous code is left in the method.
+    """
+    script = a_script()
+    closes = AsyncConnection.__aexit__
+
+    async def close_then_cancel(self, *exc_info):
+        await closes(self, *exc_info)
+        if script.task is not None:                     # not the warming checkout
+            script.task.cancel()
+
+    monkeypatch.setattr(AsyncConnection, "__aexit__", close_then_cancel)
+
+    outcome = run_over(script, lambda log: cancelled_and_then(log, METHODS[name]))
+
+    assert outcome == ARRIVED_ONCE
+    booked_as_cancelled(name)
+
+
+@pytest.mark.parametrize("ends", ["returns", "raises"])
+def test_a_cancel_asked_for_while_a_read_shapes_arrives_once(run_over, ends):
+    """A shaping that raises leaves the method by its other exit."""
+    script = a_script()
+
+    def shape(rows):
+        script.task.cancel()
+        if ends == "raises":
+            raise ValueError("unreadable row")
+        return "shaped"
+
+    def shaping_read(log):
+        return log._read(lambda: [text("SELECT 1")], shape, what="r")
+
+    outcome = run_over(script, lambda log: cancelled_and_then(log, shaping_read))
+
+    assert outcome == ARRIVED_ONCE
+    booked_as_cancelled("read")
 
 
 # --------------------------------------------------------------------------
