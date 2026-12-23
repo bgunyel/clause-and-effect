@@ -55,6 +55,8 @@ import configparser
 from pathlib import Path
 
 import pytest
+from sqlalchemy import Column
+from sqlalchemy.sql import ClauseElement
 
 from src.db.models import Base
 
@@ -202,6 +204,10 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
     defaults and nullability are asserted against literals for the map's
     revision only, below, and the live empty-autogenerate check is still the
     only thing that sees the database.
+
+    **A name declared twice is refused.** Postgres refuses it at ``upgrade``,
+    and here the second would overwrite or merge into the first, leaving one of
+    the two unread.
     """
     tables: dict[str, set[str]] = {}
     indexes: dict[str, tuple] = {}
@@ -214,12 +220,14 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
                 continue
             assert op in _FOLDED, f"op.{op} is not folded by this test"
             if op == "create_table":
-                tables[_name_argument(call.args[0])] = {
-                    column.args[0].value for column in _columns_of(call)
-                }
+                name = _name_argument(call.args[0])
+                assert name not in tables, f"table {name} is created twice"
+                tables[name] = {column.args[0].value for column in _columns_of(call)}
             elif op == "add_column":
                 (column,) = _columns_of(call)
-                tables[_name_argument(call.args[0])].add(column.args[0].value)
+                table, name = _name_argument(call.args[0]), column.args[0].value
+                assert name not in tables[table], f"column {table}.{name} is added twice"
+                tables[table].add(name)
             elif op == "drop_column":
                 tables[_name_argument(call.args[0])].remove(call.args[1].value)
             elif op == "alter_column":
@@ -229,7 +237,9 @@ def _fold(revisions: list[list[ast.Call]]) -> tuple[dict[str, set[str]], dict[st
                     columns.remove(call.args[1].value)
                     columns.add(renamed.value)
             elif op == "create_index":
-                indexes[_name_argument(call.args[0])] = _index_declaration(call)
+                name = _name_argument(call.args[0])
+                assert name not in indexes, f"index {name} is created twice"
+                indexes[name] = _index_declaration(call)
             elif op == "drop_index":
                 indexes.pop(_name_argument(call.args[0]))
     return tables, indexes
@@ -396,21 +406,34 @@ def test_every_model_index_is_declared_as_its_migration_created_it():
     (round 1, G3). Before #520's review only the predicate was compared, so a
     column index made ``unique`` in the model passed too.
 
-    Both sides are text: the migration's is read out of the AST, the model's is
-    what each ``Index`` was declared with. ``column.index is True`` does not see
+    The migration's side is read out of the AST, the model's is what each
+    ``Index`` was declared with. ``column.index is True`` does not see
     uniqueness, which is why this reads the ``Index`` itself.
+
+    **The key is ``index.expressions``, not ``index.columns``** (#520, review
+    round 2, G2). ``columns`` holds the column under a key, so ``run_id DESC``
+    and ``lower(generation_id)`` read as the plain column. A key that is not a
+    column is compared as its SQL, whatever it is labelled. A clause in an
+    option is compared as its SQL too, as ``_value`` reads ``sa.text``; any
+    other value is left as it is.
     """
-    declared = {
-        index.name: (
+    declared = [
+        (index.name, (
             table.name,
-            [column.name for column in index.columns],
+            [key.name if isinstance(key, Column) else str(key)
+             for key in index.expressions],
             bool(index.unique),
-            {name: str(value) for name, value in index.dialect_kwargs.items()},
-        )
+            {name: str(value) if isinstance(value, ClauseElement) else value
+             for name, value in index.dialect_kwargs.items()},
+        ))
         for table in Base.metadata.tables.values()
         for index in table.indexes
-    }
-    assert declared == _schema()[1]
+    ]
+    # A dict keeps one of two indexes sharing a name, and `table.indexes` is a
+    # set, so which one depends on where the two sit in memory: one such edit
+    # survived 20 runs of 20 in one checkout and failed 20 of 20 in another.
+    assert len(declared) == len(dict(declared)), "two model indexes share a name"
+    assert dict(declared) == _schema()[1]
 
 
 def test_the_naming_convention_reached_the_migration():
