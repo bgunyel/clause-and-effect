@@ -1387,9 +1387,10 @@ and no rows — which is the only way to see the two properties below at all.
 
 `AsyncCallLog` serves the judge path and `SyncCallLog` the product path, written
 out separately rather than sharing a base. The duplication is deliberate: the
-bodies differ only by `await`, save the async `_read`'s `off_loop`, which shapes
-the pin read in a worker thread where the sync side has no loop to keep it off
-(#443). Both alternatives — a base class with a hook per statement, or one
+bodies differ only by `await`, save two stated differences. The async `_read`'s
+`off_loop` shapes the pin read in a worker thread where the sync side has no
+loop to keep it off (#443), and only the async class raises a cancellation that
+was lost on its way out (#550, §*Failure policy*). Both alternatives — a base class with a hook per statement, or one
 class branching on a flag — hide which path a reader is on, in the layer whose
 whole purpose is that a failure on one path must not reach the other.
 
@@ -1629,7 +1630,9 @@ output that says otherwise.
 ([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
 cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the
 nets of rule 1 do not take it, and must not: swallowing a cancellation is worse
-than losing the row. It is re-raised as it arrived, with a bare `raise`. Rule 2
+than losing the row. One that reaches a net is re-raised as it arrived, with a
+bare `raise`; one that was lost on the way there is the subject of the last
+paragraphs of this section. Rule 2
 still holds of what it interrupted, and until #526 it did not for reads, the
 sweep's passes and the run's finish: the report said that no read or write had
 been attempted. Where the count is made depends on the statement, so that no
@@ -1666,7 +1669,7 @@ recorder:
 | after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
 | after a model call has ended, and before the recorder has its row | nothing of the call, which was made and has no row |
 | while the ledger is counting the outcome of the run's finish, of an attempt row or a call row, or of the run row opened before either | two writes for the one made |
-| between two statements, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again |
+| on the sync path, between two statements or while SQLAlchemy compiles one inside an `execute`, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again; in the retry, a healthy row can be set aside as refused |
 
 The first window is a few lines wide. The log writes that stood in it, before
 the retry and before a failed commit's count, are now inside a net or a
@@ -1675,6 +1678,50 @@ count logs. The second is the building of the call's row, which touches no
 database. A cancellation reaches none of the first three, since there is no
 `await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
 only a second one is raised where it lands.
+
+**The last row is accepted on the sync path** (Bertan, 2026-12-23). It takes a
+Ctrl-C there and a failing `ROLLBACK` at once, and the remedy is to press Ctrl-C
+again. The interrupt inside an `execute` and the row set aside were reproduced
+on 2026-12-23, with the real `SyncCallLog` over SQLAlchemy and a wrapped
+`sqlite3` connection. An interrupt while the driver runs a statement or a commit
+is not lost: SQLAlchemy invalidates the connection and sends no `ROLLBACK`.
+
+**A cancellation lost the same way is raised again, on the async path**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Over
+`asyncpg`, SQLAlchemy loses one in two places: the pool's pre-ping, which rolls
+back in a `finally` and reconnects when that fails, so that the method would
+return success with nothing raised; and the `ROLLBACK` that closes a read, whose
+failure replaces the cancel. `asyncio.timeout` and `wait_for` cancel once, so
+the deadline was then spent and the judged call ran on without one. Every method
+of `AsyncCallLog` reads the task's `cancelling()` on entry and raises
+`CancelledError` if it has grown, whether the database work ended normally or
+with an `Exception`. A cancel requested
+before the method does not count, so the recorder still writes the row of a
+cancelled call, and `uncancel()` is never called, so an outer deadline still
+raises `TimeoutError`. The counts are those of the table of #526 above: one
+failed read, and not also the error that replaced the cancel; one failed pass,
+never retried, said as *may have landed* if it is noticed only after every write
+of the first try executed; and nothing for a single-row write, whose caller
+counts it.
+
+**A count that grew does not say the cancel was lost.** `cancelling()` grows
+when a cancel is asked for, not when it arrives. One asked for from synchronous
+code with no `await` left, as `asyncio.run`'s SIGINT handler can, is still
+pending at the check, and raising by hand then delivered it twice: once from the
+method and again at the caller's next `await`, which may be in its cleanup. The
+first version of #550's fix did that in all five methods, after the `await` that
+closes the connection, and while a read shapes on the loop (found by #578's review,
+2026-12-23). So the check now gives a pending cancel an `await` to arrive at,
+`asyncio.sleep(0)`, and raises by hand only if nothing came. One asked for after
+the check, while the method counts its outcome, is not raised by the method: it
+is not lost, and arrives at the caller's next `await`.
+
+The deadline's error then arrives late rather than never. Nothing here shortens
+the wait inside the log's own database operation, and a cancel request the
+server never answers still blocks. The two places were found on 2026-12-23
+(SQLAlchemy 2.1.10, asyncpg 0.32.0, Python 3.13), with fake connections and a
+toy wire-protocol server on loopback, neither of them Postgres or the Supabase
+pooler and with no TLS, so **there is no figure for how often this happens**.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is
