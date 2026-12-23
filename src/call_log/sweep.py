@@ -8,11 +8,11 @@ endpoint's latency, the whole generation record — is at
 put the first 200 between 6.84 s and 13.84 s after the response (design §*The
 generation record is not readable immediately*). So the sweep
 completes rows afterwards, and **never finds new ones**: it reads the working
-set the socket left (:func:`~src.db.repos.statements.pending_enrichment`) and
+set the socket left (:func:`~src.call_log.repos.statements.pending_enrichment`) and
 asks for each id. A generation whose id was not captured at call time is
 unreachable by any API.
 
-**Run at every entry point's exit**, by the seam (:mod:`src.call_log_run`),
+**Run at every entry point's exit**, by the seam (:mod:`src.call_log.run`),
 **and as a standalone command** (``python -m src.scripts.enrichment_sweep``),
 which mops up rows that were inside the lag when their process exited
 (decision 18). The working set is **global**, not per run (#23), so any exit
@@ -36,7 +36,7 @@ replaces another sweep's stamp. An answer, ``FOUND`` or ``ABSENT``, replaces an
 cannot beat the record another sweep fetched (``statements._answerable``).
 
 What each answer is written as (#23), per row, as an
-:class:`~src.db.repos.statements.EnrichmentWrite`:
+:class:`~src.call_log.repos.statements.EnrichmentWrite`:
 
 | answer | inside the give-up bound | past it | the pass |
 |---|---|---|---|
@@ -187,7 +187,7 @@ record carries ``workspace_id``, which identifies the account: harmless in the
 database, a leak if a record is pasted into a public document.
 
 **The sync and async loops are written out twice**, for the repositories'
-reason (:mod:`src.db.repos.call_log`): they differ only by ``await``, and a
+reason (:mod:`src.call_log.repos.call_log`): they differ only by ``await``, and a
 shared body would hide which path a reader is on. Everything that decides is
 shared — :func:`_read`, :class:`_Pass`, :func:`_after_pass` — so what is
 duplicated is the iteration and the fetch, and nothing else.
@@ -277,7 +277,7 @@ is made, and no row with an empty id, which is never asked, nor a fetch the
 budget refused before making it.
 
 Import cost: ``httpx`` and the statements' module (SQLAlchemy);
-``src.db.capture.response``, for ``_askable``'s blank, imports only
+``src.call_log.capture.response``, for ``_askable``'s blank, imports only
 ``typing``. The seam imports this inside its exit hook only.
 """
 from __future__ import annotations
@@ -290,9 +290,10 @@ from typing import Any, Callable, Protocol
 
 import httpx
 
-from src.db.capture.response import as_generation_id
-from src.db.models import EnrichmentOutcome
-from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
+from src.call_log.capture.response import as_generation_id
+from src.call_log.models import EnrichmentOutcome
+from src.call_log.repos.statements import EnrichmentLanded, EnrichmentWrite
+from src.call_log.settings import registered
 
 logger = logging.getLogger(__name__)
 
@@ -484,7 +485,7 @@ def _askable(generation_id: str | None) -> bool:
     """
     Whether an id can be asked at all. An empty or blank one cannot: asking
     ``?id=`` is a request about no generation (#436's review round 5, C2).
-    Blank is :func:`~src.db.capture.response.as_generation_id`'s, the one
+    Blank is :func:`~src.call_log.capture.response.as_generation_id`'s, the one
     capture reads with, called rather than restated so the two cannot drift.
     Since #469 capture reads such an id as absent, so no new row carries one;
     this guard stays for the rows the socket wrote before that, which stored
@@ -688,9 +689,8 @@ def _refused(answer: _Answer) -> str:
 
 
 def _api_key() -> str:
-    from src.config import get_settings
-
-    return get_settings().OPENROUTER_API_KEY.get_secret_value()
+    settings = registered()
+    return "" if settings is None else settings.openrouter_api_key()
 
 
 def _headers(api_key: str) -> dict[str, str]:

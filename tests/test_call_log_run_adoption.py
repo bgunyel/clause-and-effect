@@ -41,7 +41,7 @@ the literal ``asyncio.run(...)``, through the name ``asyncio``, is read as a
 loop; a file that ran one through ``from asyncio import run``, an alias,
 ``run_until_complete`` or ``anyio.run`` used to be read as sync, told to
 ``with call_log_run_sync()``, and passed — and the sync seam cannot dispose an
-async engine built on that loop (``src/call_log_run.py``). The classifier now
+async engine built on that loop (``src/call_log/run.py``). The classifier now
 has a third answer. A file is *unrecognised* when it imports ``asyncio`` under
 an alias, imports anything ``from asyncio``, imports ``anyio``, ``trio`` or
 ``uvloop``; names ``run_until_complete``, ``run_forever`` or ``Runner``, or
@@ -213,7 +213,7 @@ that file, unless a second seam elsewhere in it calls into the file.
 **A probe that wraps ``send`` says which side of the seam's patch it wants.**
 The seam's patch is installed before ``main()``, so it sits inside any wrapper
 a probe puts on ``httpx``'s ``send``: right for a fault injector, wrong for a
-probe that measures the wire (``src/call_log_run.py`` has the measurement). So
+probe that measures the wire (``src/call_log/run.py`` has the measurement). So
 a file that writes ``send`` must pass ``capture_attempts=`` to its seam
 explicitly — the default is not a decision anybody made — and which files say
 ``False`` is pinned as a literal, because that set is the decision.

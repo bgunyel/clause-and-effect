@@ -78,14 +78,14 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     (#462), so ``--help``, an unknown flag and a refused ``--passes`` leave
     through argparse's ``SystemExit`` without warming up the call log.
 
-    It imports ``src.db.sweep`` for ``PASS_LIMIT`` in the help text, so that
+    It imports ``src.call_log.sweep`` for ``PASS_LIMIT`` in the help text, so that
     import now comes before the seam rather than inside it: 0.40s, measured
     three times, loading ``httpx`` and ``sqlalchemy`` and not torch. The
     order changes nothing the seam's patch intercepts, because the patch
     replaces ``send`` on httpx's client classes when the seam is entered,
     whatever imported httpx first.
     """
-    from src.db import sweep
+    from src.call_log import sweep
 
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
@@ -102,10 +102,10 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
 
 
 def main(args: argparse.Namespace, *, connected: bool = True) -> int:
-    from src.db import sweep
-    from src.db.repos import SyncCallLog
-    from src.db.repos.ledger import LEDGER
-    from src.logging_setup import quiet_httpx
+    from src.call_log import sweep
+    from src.call_log.repos import SyncCallLog
+    from src.call_log.repos.ledger import LEDGER
+    from src.call_log.quiet import quiet_httpx
 
     if not connected:
         logger.info(

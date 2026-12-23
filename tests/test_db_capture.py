@@ -36,15 +36,14 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
-from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
-import src.db as db_package
-import src.db.capture as capture_package
-from src.db import engine as engine_module
-from src.db.capture import context as context_module
-from src.db.capture import recorder, response
-from src.db.capture.context import (
+import src.call_log as db_package
+import src.call_log.capture as capture_package
+from src.call_log import engine as engine_module
+from src.call_log.capture import context as context_module
+from src.call_log.capture import recorder, response
+from src.call_log.capture.context import (
     CallContext,
     call_context,
     case_context,
@@ -52,11 +51,11 @@ from src.db.capture.context import (
     current_case,
     reset_run,
 )
-from src.db.models import CallStatus, LlmCall, LlmRun
-from src.db.repos import LEDGER, WriteLedger, reset_ledger, statements
-from src.db.repos import ledger as ledger_module
-from src.llm import call as call_module
-from src.llm.call import CallRecord, LlmResponseError, llm_call, llm_call_sync
+from src.call_log.models import CallStatus, LlmCall, LlmRun
+from src.call_log.repos import LEDGER, WriteLedger, reset_ledger, statements
+from src.call_log.repos import ledger as ledger_module
+from src.call_log import call as call_module
+from src.call_log.call import CallRecord, LlmResponseError, llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CALL_ID = uuid.UUID("55555555-5555-4555-8555-555555555555")
@@ -391,7 +390,7 @@ def test_a_failed_call_stores_what_the_model_said_in_full():
 
     assert row.status == "STRUCTURE_PROBLEM"
     assert row.raw_output == "y" * 4000
-    assert row.error_type == "src.llm.call.LlmResponseError"
+    assert row.error_type == "src.call_log.call.LlmResponseError"
     assert row.error_message == "the model's output would not coerce"
 
 
@@ -609,8 +608,8 @@ def wrapper(request, monkeypatch, fake_run):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(call_module, "_now", lambda: WHEN)
     if flavour == "async":
@@ -802,7 +801,7 @@ def test_an_unparseable_response_is_logged_and_then_still_raised(wrapper):
     assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
     assert wrapper.rows[0].raw_output == "I cannot answer that."
     assert wrapper.rows[0].cost == 3.235e-05
-    assert wrapper.rows[0].error_type == "src.llm.call.LlmResponseError"
+    assert wrapper.rows[0].error_type == "src.call_log.call.LlmResponseError"
     assert wrapper.rows[0].error_message == str(caught.value)
 
 
@@ -827,7 +826,7 @@ def test_a_call_that_raised_is_logged_and_its_own_exception_re_raised(
     **One status for all four** (#383). The wrapper used to choose between a
     timeout and a transport failure by exception type, and no timeout the
     stack raises passed its test. The row names the class in full instead, and
-    :func:`src.db.error_types.failure_kind` draws the distinction in a read.
+    :func:`src.call_log.error_types.failure_kind` draws the distinction in a read.
     """
     with pytest.raises(BaseException) as caught:
         wrapper.call(_FakeRunnable(raises=raised))
@@ -1136,7 +1135,7 @@ def test_a_wrapper_raises_and_logs_an_unrenderable_parsing_error_as_any_other(wr
 
     _assert_the_call_is_accounted_for(caught.value)
     assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
-    assert wrapper.rows[0].error_type == "src.llm.call.LlmResponseError"
+    assert wrapper.rows[0].error_type == "src.call_log.call.LlmResponseError"
     assert wrapper.rows[0].error_message == str(caught.value)
     assert wrapper.rows[0].cost == 3.235e-05
 
@@ -1198,7 +1197,7 @@ def _gate_raises(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 # Every step of the wrappers' set-up that can fail, in the order it runs, with
@@ -1206,25 +1205,25 @@ def _gate_raises(monkeypatch):
 # any of them out of the guard is a red test.
 STORAGE_FAULTS = {
     "engine": (
-        _module_gone("src.db.engine", db_package),
+        _module_gone("src.call_log.engine", db_package),
         "Call log: setting up a model call's row failed (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the import named src.db.engine).",
+        "the import named src.call_log.engine).",
     ),
     "recorder": (
-        _module_gone("src.db.capture.recorder", capture_package),
+        _module_gone("src.call_log.capture.recorder", capture_package),
         "Call log: setting up a model call's row failed (ModuleNotFoundError: "
-        "import of src.db.capture.recorder halted; None in sys.modules).",
+        "import of src.call_log.capture.recorder halted; None in sys.modules).",
     ),
     "context": (
-        _module_gone("src.db.capture.context"),
+        _module_gone("src.call_log.capture.context"),
         "Call log: setting up a model call's row failed (ModuleNotFoundError: "
-        "import of src.db.capture.context halted; None in sys.modules).",
+        "import of src.call_log.capture.context halted; None in sys.modules).",
     ),
     "models": (
-        _module_gone("src.db.models"),
+        _module_gone("src.call_log.models"),
         "Call log: setting up a model call's row failed (ModuleNotFoundError: "
-        "import of src.db.models halted; None in sys.modules).",
+        "import of src.call_log.models halted; None in sys.modules).",
     ),
     "gate": (
         _gate_raises,
@@ -1330,7 +1329,7 @@ def test_every_call_that_loses_its_row_says_so(wrapper, monkeypatch, caplog):
     """
     _gate_raises(monkeypatch)
 
-    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
         wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
 
@@ -1363,10 +1362,10 @@ class _ModuleThatRaises(ModuleType):
 
 # What each import statement of the set-up reads first, and from which module.
 IMPORTED = {
-    "engine": ("src.db", "engine"),
-    "recorder": ("src.db.capture", "recorder"),
-    "context": ("src.db.capture.context", "call_context"),
-    "models": ("src.db.models", "CallStatus"),
+    "engine": ("src.call_log", "engine"),
+    "recorder": ("src.call_log.capture", "recorder"),
+    "context": ("src.call_log.capture.context", "call_context"),
+    "models": ("src.call_log.models", "CallStatus"),
 }
 
 
@@ -1402,7 +1401,7 @@ def test_a_set_up_failure_of_any_class_costs_the_row_and_not_the_call(
     _step_raises(monkeypatch, step, _StorageDefect("a defect"))
     parsed = _Parsed()
 
-    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         result = wrapper.call(_FakeRunnable(a_payload(parsed=parsed)))
 
     assert result.value is parsed
@@ -1429,7 +1428,7 @@ def test_an_interrupt_during_the_set_up_is_not_taken_for_a_storage_failure(
     assert runnable.seen_context == "not invoked"
 
 
-@pytest.mark.parametrize("module", ["sqlalchemy", "src.db.repos.ledger"])
+@pytest.mark.parametrize("module", ["sqlalchemy", "src.call_log.repos.ledger"])
 def test_the_measured_breakages_reach_neither_the_import_nor_the_call(module):
     """
     The two modes #491 was measured in, in a fresh interpreter, where the
@@ -1441,7 +1440,7 @@ def test_the_measured_breakages_reach_neither_the_import_nor_the_call(module):
     probe = f"""
 import sys
 sys.modules[{module!r}] = None
-import src.llm.call as call
+import src.call_log.call as call
 print("imported")
 import asyncio
 
@@ -1597,7 +1596,7 @@ def _writes_said_lost(caplog):
     """The ledger's warnings, up to the target: which row each one names."""
     return [
         r.getMessage().partition(" at ")[0]
-        for r in caplog.records if r.name == "src.db.repos.ledger"
+        for r in caplog.records if r.name == "src.call_log.repos.ledger"
     ]
 
 
@@ -1606,8 +1605,8 @@ def gate_open(monkeypatch):
     """The log enabled, on a URL nothing here connects to."""
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SecretStr("postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
 
 

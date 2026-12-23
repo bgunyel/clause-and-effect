@@ -59,7 +59,7 @@ For counting events the two are equivalent — config propagates down to the cha
 model — and construction-time attachment is what the design will actually do.
 
 **With `DB_URL` set, the call log's attempt rows disagree with this report, and
-neither is wrong.** The call-log seam (`src/call_log_run.py`, #433) installs its
+neither is wrong.** The call-log seam (`src/call_log/run.py`, #433) installs its
 socket patch before `main()` runs, and `_intercepting` wraps `send` inside
 `main()`, so the fault injector sits *outside* the seam's patch, which is
 closest to the real send. The seam's `llm_attempt` rows therefore record the

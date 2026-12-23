@@ -33,16 +33,15 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from pydantic import SecretStr
 from sqlalchemy import literal, select
 from sqlalchemy.dialects import postgresql
 
-from src.db import engine as engine_module
-from src.db.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
-from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
-from src.db.repos import call_log as call_log_module
-from src.db.repos import ledger as ledger_module
-from src.db.repos import statements
+from src.call_log import engine as engine_module
+from src.call_log.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
+from src.call_log.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
+from src.call_log.repos import call_log as call_log_module
+from src.call_log.repos import ledger as ledger_module
+from src.call_log.repos import statements
 
 # Same sentinel password as test_db_engine, for the same reason: it appears in
 # no other test, so finding it in a log record means redaction did not happen.
@@ -124,7 +123,7 @@ def enabled_log(request, monkeypatch):
     process. Trap 5 is tested separately, on the unforced gate.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     return request.param()
@@ -1058,12 +1057,12 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
     with caplog.at_level(logging.WARNING):
         resolve(enabled_log.enrich_attempts(PASS))
 
-    said = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.call_log"]
+    said = [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.call_log"]
     assert said == [
         "Enrichment sweep: a pass's commit failed (OSError); it may have landed, "
         "and it is counted as failed and not tried again."
     ]
-    counted = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
+    counted = [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.ledger"]
     assert counted == [
         "Call log write failed (enrichment sweep) at "
         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
@@ -1157,7 +1156,7 @@ def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplo
     """
     transaction(enabled_log, monkeypatch, fail_at={2})
 
-    with caplog.at_level(logging.WARNING, logger="src.db.repos.call_log"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.repos.call_log"):
         resolve(enabled_log.enrich_attempts(PASS))
 
     assert caplog.messages == [
@@ -1428,7 +1427,7 @@ def test_every_failed_read_is_a_warning_that_says_read(caplog):
     each failure says its own message.
     """
     ledger = WriteLedger()
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         for _ in range(3):
             ledger.record_read_failed(
                 OSError("refused"), what="identity floor", where="host:5432/db"
@@ -1462,7 +1461,7 @@ def test_a_later_write_failure_of_a_kind_is_a_debug_line_with_the_type_only(capl
     ledger = WriteLedger()
     ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
     caplog.clear()
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         ledger.record_failed(OSError("unreachable"), what="attempt", where="host:5432/db")
 
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
@@ -1472,7 +1471,7 @@ def test_a_later_write_failure_of_a_kind_is_a_debug_line_with_the_type_only(capl
 
 def test_a_failed_read_does_not_use_up_a_writes_first_warning_of_that_kind(caplog):
     ledger = WriteLedger()
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
         ledger.record_failed(OSError("unreachable"), what="call", where="host:5432/db")
 
@@ -1492,14 +1491,14 @@ def test_a_later_read_failures_message_is_redacted(monkeypatch, caplog):
     message quotes, with a detail line after its main one.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     ledger = WriteLedger()
     leak = ValueError(
         "password authentication failed for hunter2\n"
         "DETAIL:  Key (workspace_id)=(ws-1) already exists."
     )
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         ledger.record_read_failed(ValueError("bad row"), what="identity floor", where="host:5432/db")
         ledger.record_read_failed(leak, what="identity floor", where="host:5432/db")
 
@@ -1614,7 +1613,7 @@ def test_the_working_set_reads_book_as_reads_when_they_run(enabled_log, recorded
 
 def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeypatch, caplog):
     unreachable(monkeypatch)
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
         assert resolve(enabled_log.newest_pending("openrouter")) is None
 
@@ -1746,7 +1745,7 @@ def test_two_interrupted_reads_of_one_type_are_each_warned_of_and_counted_once(
     executing_raises(enabled_log, monkeypatch, interrupt)
     name = interrupt_name(enabled_log)
 
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         assert raised_by(lambda: READS[read](enabled_log)) is interrupt
         assert raised_by(lambda: READS[read](enabled_log)) is interrupt
 
@@ -1755,7 +1754,7 @@ def test_two_interrupted_reads_of_one_type_are_each_warned_of_and_counted_once(
         f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: ."
     )
     assert [
-        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.db.repos.ledger"
+        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.call_log.repos.ledger"
     ] == [(logging.WARNING, line), (logging.WARNING, line)]
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
     assert LEDGER.read_failures == {name: 2}
@@ -1882,7 +1881,7 @@ def test_a_deadline_over_a_read_is_still_a_timeout_error_above_it(monkeypatch):
     arrived. The read it cost is counted under what reached it.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
 
@@ -1904,7 +1903,7 @@ def test_a_deadline_over_a_read_is_still_a_timeout_error_above_it(monkeypatch):
 
 
 def sweep_lines(caplog) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == "src.db.repos.call_log"]
+    return [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.call_log"]
 
 
 def one_interrupted_write(enabled_log) -> bool:
@@ -1956,7 +1955,7 @@ def test_a_pass_interrupted_at_its_commit_is_said_to_be_unconfirmed(
         f"Enrichment sweep: a pass's commit failed ({name}); it may have landed, "
         "and it is counted as failed and not tried again."
     ]
-    assert [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"] == [
+    assert [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.ledger"] == [
         "Call log write failed (enrichment sweep) at "
         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
         f" — {name}: message withheld: it may quote a bound value. "
@@ -2051,7 +2050,7 @@ def test_a_ctrl_c_while_a_refused_row_is_said_leaves_the_landed_writes_counted(
     enabled_log, monkeypatch
 ):
     """The pass committed: three writes, one of them the refused row's deferral."""
-    from src.db.repos import ledger as ledger_module
+    from src.call_log.repos import ledger as ledger_module
 
     interrupt = KeyboardInterrupt()
     calls = transaction(enabled_log, monkeypatch, fail_at={1, 2})

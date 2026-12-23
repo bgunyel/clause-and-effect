@@ -4,7 +4,7 @@ The product path's one wrapping assertion (#434).
 **One test, on purpose.** The generator is product code, and per the asymmetry
 of standards (``docs/evaluation-plan.md`` §1) it stays untested beyond the one
 property the call log depends on: each answer is exactly one model call, made
-through :func:`~src.llm.call.llm_call_sync` with ``stage='generate'``. A second
+through :func:`~src.call_log.call.llm_call_sync` with ``stage='generate'``. A second
 call would be a billed generation the log records as a call that should not
 exist; a bypass would be an attempt row with a null ``call_id``.
 

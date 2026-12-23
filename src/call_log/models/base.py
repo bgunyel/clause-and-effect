@@ -37,7 +37,7 @@ class Base(DeclarativeBase):
     also the reason no mapped class may have an attribute called ``metadata``:
     the name is taken. ``llm_call`` has a column named ``metadata`` in the
     design, and it is mapped as ``call_metadata`` for exactly this reason —
-    see :class:`~src.db.models.llm_log.LlmCall`.
+    see :class:`~src.call_log.models.llm_log.LlmCall`.
 
     **The two timestamps live here rather than in a mixin the tables opt into**
     — Bertan, 2026-08-26: every table carries them, whatever it stores. On the
@@ -59,7 +59,7 @@ class Base(DeclarativeBase):
     # DEPARTURE 4. Not in the design's column list. Every table carries the two
     # row-lifecycle stamps, and they are on the base so a table added next year
     # cannot be the one that forgot. Argued with the other column departures in
-    # `src/db/models/llm_log.py`.
+    # `src/call_log/models/llm_log.py`.
     #
     # `server_default` rather than a Python default, deliberately: the clock is
     # the database's. Runs come from more than one machine, and rows stamped by

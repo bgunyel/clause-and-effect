@@ -43,8 +43,8 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import Select, func, select
 
-from src.db.capture.response import HOISTED_PERMASLUG
-from src.db.models import CallStatus, LlmAttempt, LlmCall, LlmRun
+from src.call_log.capture.response import HOISTED_PERMASLUG
+from src.call_log.models import CallStatus, LlmAttempt, LlmCall, LlmRun
 import hashlib
 
 from src.log_analysis.reads import HEADER_CARRIED, _group_key, _routing, _Routing, canonical_name
@@ -587,7 +587,7 @@ def require_pinned_cases(cases: Any) -> Any:
     the class.
 
     The import is deferred on purpose. ``src.eval``'s ``__init__`` loads the
-    golden-set modules, and ``src/db`` serves the product path as well as the
+    golden-set modules, and ``src/call_log`` serves the product path as well as the
     judge, so the repository layer takes no import-time dependency on it.
     """
     from src.eval.pinned import PinnedCases
@@ -694,7 +694,7 @@ def scope_bypass(run_ids: Collection[uuid.UUID]) -> Select:
     """
     The attempts in the scope's runs that name no call, by run and by the slug
     off the request body, the only model such an attempt can name. What can
-    cause one is under :class:`~src.db.repos.reads.Bypass`.
+    cause one is under :class:`~src.call_log.repos.reads.Bypass`.
     """
     attempt = LlmAttempt.__table__.c
     return (
@@ -855,7 +855,7 @@ class Admissibility:
       ``only`` among them. A null request is not one: it is another routing,
       which ``regime_uniform`` weighs (ADR 0009).
     - ``bypass_clean``: no attempt in the scope's runs has a null ``call_id``.
-      Every bypass blocks; naming its cause (:class:`~src.db.repos.reads.Bypass`)
+      Every bypass blocks; naming its cause (:class:`~src.call_log.repos.reads.Bypass`)
       is the caller's.
     - ``n_declared``: the cell reached exactly its declared n, and under a pin
       went no further.

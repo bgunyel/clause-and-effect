@@ -12,11 +12,11 @@ inside one of them.
 What is left is what the judge means rather than what a model does:
 
 ``JudgeResponseError``
-    The same failure as :class:`~src.llm.call.LlmResponseError`, said in the
+    The same failure as :class:`~src.call_log.call.LlmResponseError`, said in the
     judge's terms — a *case* that was not judged. Kept a distinct type because
     the sample size depends on nobody catching it by accident.
 ``StageResponse``
-    :class:`~src.llm.call.LlmResponse` under the name five stages, two
+    :class:`~src.call_log.call.LlmResponse` under the name five stages, two
     aggregators and six probe scripts are typed on.
 ``require_response`` / ``stage_call``
     The ``stage=`` vocabulary. Both add to the shared tier which of five
@@ -40,16 +40,16 @@ from typing import TYPE_CHECKING, Any, Dict, TypeVar
 
 from pydantic import BaseModel
 
-from src.db.capture.context import (
+from src.call_log.capture.context import (
     UNATTRIBUTED, UNDECLARED_DEADLINES, current_case, current_deadline,
 )
-from src.llm.call import LlmResponse, LlmResponseError, llm_call, require_payload
+from src.call_log.call import LlmResponse, LlmResponseError, llm_call, require_payload
 
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.runnables import Runnable
 
-    from src.llm.structured import StructuredPayload
+    from src.call_log.call import StructuredPayload
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ class JudgeResponseError(LlmResponseError):
     A stage's model call returned nothing parseable into its schema.
 
     Everything about *why* this is a distinct exception type is in
-    :class:`~src.llm.call.LlmResponseError`, and everything about what it
+    :class:`~src.call_log.call.LlmResponseError`, and everything about what it
     carries — the failed call's price, generation id and reasoning tokens — is
     inherited from it. What this subclass adds is the judge's reading of the
     event: **the case was not judged**, and a caller that folds it in with a
@@ -83,7 +83,7 @@ class StageResponse(LlmResponse[_ValueT]):
     """
     One stage's result, what the calls to produce it cost, and which they were.
 
-    Adds no field to :class:`~src.llm.call.LlmResponse`; it is the same three
+    Adds no field to :class:`~src.call_log.call.LlmResponse`; it is the same three
     facts under the name the judge's five stages, ``stage_a_twocall.decompose``,
     ``judge.probe_case`` and the probe scripts are written against. The
     reasoning behind each field — why ``cost`` may be ``None`` and why that is
@@ -98,7 +98,7 @@ def require_response(
     """
     Unwrap a stage's structured payload, or raise naming the stage.
 
-    The unwrapping itself is :func:`src.llm.call.require_payload`; this adds the
+    The unwrapping itself is :func:`src.call_log.call.require_payload`; this adds the
     stage. The stage label is not decoration — it is the only thing in the
     message that says *which* of five identically-shaped call sites failed, and
     a run that loses a case needs to record which stage lost it.
@@ -128,7 +128,7 @@ async def stage_call(
     metadata: Dict[str, Any] | None = None,
 ) -> StageResponse[_SchemaT]:
     """
-    :func:`src.llm.call.llm_call`, in the judge's vocabulary.
+    :func:`src.call_log.call.llm_call`, in the judge's vocabulary.
 
     Everything that happens — the timing, the log row, the three statuses, the
     re-raise of a failure that was still billed — happens down there. This
@@ -143,8 +143,8 @@ async def stage_call(
     every judged entry point runs ``main()`` under ``without_deadline`` at its
     root, and every bound is imposed through ``with_deadline``, an undeclared deadline here means exactly *a
     declaration was forgotten*. Every judge call is counted in
-    :data:`~src.db.capture.context.UNATTRIBUTED` and
-    :data:`~src.db.capture.context.UNDECLARED_DEADLINES`, each forgotten one
+    :data:`~src.call_log.capture.context.UNATTRIBUTED` and
+    :data:`~src.call_log.capture.context.UNDECLARED_DEADLINES`, each forgotten one
     by stage, and the first forgotten call of a stage is also logged as a
     WARNING. The entry-point seam prints both registers' lines at exit when the
     log is enabled — with it off no row is written, so there is nothing to

@@ -30,16 +30,15 @@ from types import SimpleNamespace
 import asyncpg
 import pytest
 from asyncpg.transaction import Transaction
-from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
-from src.db import engine as engine_module
-from src.db.capture import recorder, socket_patch
-from src.db.capture.context import RUN, with_deadline
-from src.db.models import EnrichmentOutcome, LlmAttempt, LlmCall
-from src.db.repos import LEDGER, AsyncCallLog, reset_ledger
-from src.db.repos import statements
+from src.call_log import engine as engine_module
+from src.call_log.capture import recorder, socket_patch
+from src.call_log.capture.context import RUN, with_deadline
+from src.call_log.models import EnrichmentOutcome, LlmAttempt, LlmCall
+from src.call_log.repos import LEDGER, AsyncCallLog, reset_ledger
+from src.call_log.repos import statements
 
 FAKE_URL = "postgresql://postgres.abcdefghijkl:hunter2@aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
 
@@ -191,7 +190,7 @@ def _clean_ledger():
 def enabled(monkeypatch):
     """The gate forced open, as ``test_db_repos``' ``enabled_log`` does it."""
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
 
@@ -553,7 +552,7 @@ def test_a_cancel_asked_for_between_the_two_tries_counts(run_over):
             if TRYING_AGAIN in record.getMessage():
                 script.task.cancel()
 
-    logger = logging.getLogger("src.db.repos.call_log")
+    logger = logging.getLogger("src.call_log.repos.call_log")
     handler = CancelsOnTheRetryLine()
     logger.addHandler(handler)
     try:

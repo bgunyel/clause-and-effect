@@ -33,12 +33,12 @@ import pytest
 
 from types import SimpleNamespace
 
-from src.db import engine as engine_module
-from src.db.capture import context as context_module
-from src.db.capture import socket_patch
-from src.db.capture.context import CallContext, call_context, reset_run, RUN
-from src.db.models import LlmRun
-from src.db.repos import call_log, reset_ledger, LEDGER
+from src.call_log import engine as engine_module
+from src.call_log.capture import context as context_module
+from src.call_log.capture import socket_patch
+from src.call_log.capture.context import CallContext, call_context, reset_run, RUN
+from src.call_log.models import LlmRun
+from src.call_log.repos import call_log, reset_ledger, LEDGER
 
 OBSERVATIONS = (
     Path(__file__).resolve().parents[1]
@@ -155,8 +155,8 @@ def rows(monkeypatch):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(call_log.AsyncCallLog, "record_attempt", record_async)
     monkeypatch.setattr(call_log.SyncCallLog, "record_attempt", record_sync)
@@ -943,7 +943,7 @@ def test_a_bookkeeping_defect_costs_the_row_is_counted_and_never_the_request(
     monkeypatch.setattr(socket_patch.wire, reader, _raise_reader_defect)
     transport = Transport(ok)
 
-    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+    with caplog.at_level("WARNING", logger="src.call_log.repos.ledger"):
         if client == "async":
             response = asyncio.run(post_async(transport))
         else:
@@ -1353,8 +1353,8 @@ def test_importing_the_patch_installs_nothing():
 
     probe = (
         "import httpx\n"
-        "import src.db.capture.socket_patch as p\n"
-        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__clause_and_effect_socket_patch__'))\n"
+        "import src.call_log.capture.socket_patch as p\n"
+        "print(p.installed(), hasattr(httpx.AsyncClient.send, '__call_log_socket_patch__'))\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", probe],
@@ -1395,7 +1395,7 @@ def test_importing_the_patch_does_not_load_the_storage_layer():
 
     probe = (
         "import sys\n"
-        "import src.db.capture.socket_patch\n"
+        "import src.call_log.capture.socket_patch\n"
         "print(','.join(m for m in ('sqlalchemy', 'torch', 'langchain_core') if m in sys.modules))\n"
     )
     result = subprocess.run(
@@ -1453,8 +1453,8 @@ def test_a_wrapped_calls_seconds_exclude_its_attempts_writes(slow_writes, clock,
     """
     from types import SimpleNamespace
 
-    from src.db.capture import recorder
-    from src.llm.call import llm_call
+    from src.call_log.capture import recorder
+    from src.call_log.call import llm_call
 
     calls = []
 
@@ -1494,9 +1494,9 @@ def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatc
     """
     from types import SimpleNamespace
 
-    from src.db import engine as engine_module
-    from src.db.capture import recorder
-    from src.llm.call import llm_call
+    from src.call_log import engine as engine_module
+    from src.call_log.capture import recorder
+    from src.call_log.call import llm_call
 
     calls = []
 
@@ -1506,8 +1506,8 @@ def test_a_wrapped_call_and_its_attempts_meet_through_the_tally(rows, monkeypatc
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(recorder, "record_call", record_call)
     transport = Transport(ok)
@@ -1545,8 +1545,8 @@ def test_a_sync_wrapped_call_and_its_attempt_meet_through_the_tally(rows, monkey
     row are real; only the two writers are lists. One call row, one attempt
     row whose `call_id` is the call's, and a tally of 1 on the call.
     """
-    from src.db.capture import recorder
-    from src.llm.call import llm_call_sync
+    from src.call_log.capture import recorder
+    from src.call_log.call import llm_call_sync
 
     calls = []
 
@@ -1595,9 +1595,9 @@ def test_eight_gathered_calls_under_with_case_each_carry_their_own_identity(rows
     not a shared count across the gather. ``timeout`` differs per call, so a
     tally shared between calls would show up as a foreign timeout too.
     """
-    from src.db.capture import recorder
-    from src.db.capture.context import with_case
-    from src.llm.call import llm_call
+    from src.call_log.capture import recorder
+    from src.call_log.capture.context import with_case
+    from src.call_log.call import llm_call
 
     calls = []
 
@@ -2031,7 +2031,7 @@ def test_a_pool_with_no_entries_is_stored_as_sent_without_a_warning(rows, caplog
 
 def _raise_from_the_settings(monkeypatch):
     """
-    Make the gate raise the way it really can: ``get_settings`` itself fails.
+    Make the gate raise the way it really can: reading the registered ``DB_URL`` fails.
 
     Not ``is_enabled`` replaced (review round 1, G1). Every failure path that
     counts or describes the loss reads the same settings, so a fault injected
@@ -2041,7 +2041,7 @@ def _raise_from_the_settings(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])
@@ -2077,7 +2077,7 @@ def test_a_raising_gate_on_a_matched_request_is_counted_under_its_own_label(
     _raise_from_the_settings(monkeypatch)
     transport = Transport(ok)
 
-    with caplog.at_level("WARNING", logger="src.db.repos.ledger"):
+    with caplog.at_level("WARNING", logger="src.call_log.repos.ledger"):
         if client == "async":
             response = asyncio.run(post_async(transport))
         else:
@@ -2149,14 +2149,14 @@ def test_an_install_under_a_foreign_wrapper_still_wraps_once(rows):
     # on it to hold against a second copy of the module. Asserted present
     # here, because the absence below holds for any spelling once `_MARK` is
     # renamed, and the rename survived the literal alone.
-    assert hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
-    assert hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+    assert hasattr(httpx.Client.send, "__call_log_socket_patch__")
+    assert hasattr(httpx.AsyncClient.send, "__call_log_socket_patch__")
 
     # Both restored by `rows`' monkeypatch.
     httpx.Client.send = foreign_sync(httpx.Client.send)
     httpx.AsyncClient.send = foreign_async(httpx.AsyncClient.send)
-    assert not hasattr(httpx.Client.send, "__clause_and_effect_socket_patch__")
-    assert not hasattr(httpx.AsyncClient.send, "__clause_and_effect_socket_patch__")
+    assert not hasattr(httpx.Client.send, "__call_log_socket_patch__")
+    assert not hasattr(httpx.AsyncClient.send, "__call_log_socket_patch__")
     assert socket_patch.installed() is True
 
     socket_patch.install()
@@ -2266,7 +2266,7 @@ def test_a_raising_gate_on_unmatched_requests_is_warned_about_once(rows, monkeyp
     _raise_from_the_settings(monkeypatch)
     transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
 
-    with caplog.at_level("WARNING", logger="src.db.capture.socket_patch"):
+    with caplog.at_level("WARNING", logger="src.call_log.capture.socket_patch"):
         post_sync(transport, url=GROQ)
         post_sync(transport, url=GROQ)
 
@@ -2333,7 +2333,7 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
                          name=name, daemon=True)
         for name in ("first", "second")
     )
-    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+    with caplog.at_level("DEBUG", logger="src.call_log.capture.socket_patch"):
         first.start()
         assert reading.wait(10)
         second.start()
@@ -2341,7 +2341,7 @@ def test_two_threads_racing_for_the_first_gate_failure_warn_once(rows, monkeypat
         second.join(20)
 
     assert arrived.is_set()
-    said = [r for r in caplog.records if r.name == "src.db.capture.socket_patch"]
+    said = [r for r in caplog.records if r.name == "src.call_log.capture.socket_patch"]
     assert sorted((r.threadName, r.levelname) for r in said) == [
         ("first", "WARNING"), ("second", "DEBUG"),
     ]
@@ -2364,12 +2364,12 @@ def test_neither_gate_failure_line_is_logged_under_the_lock(rows, monkeypatch, c
 
     monkeypatch.setattr(socket_patch, "_unmatched_gate_warned", False)
     monkeypatch.setattr(
-        logging.getLogger("src.db.capture.socket_patch"), "handlers", [AsksTheLock()],
+        logging.getLogger("src.call_log.capture.socket_patch"), "handlers", [AsksTheLock()],
     )
     _raise_from_the_settings(monkeypatch)
     transport = Transport(lambda r: httpx.Response(200, content=b"{}"))
 
-    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+    with caplog.at_level("DEBUG", logger="src.call_log.capture.socket_patch"):
         post_sync(transport, url=GROQ)
         post_sync(transport, url=GROQ)
 
@@ -2400,7 +2400,7 @@ def settings_quoting_a_secret(rows, monkeypatch, tmp_path):
     # would hold for any logging at all.
     with pytest.raises(Exception, match=QUOTED_SECRET):
         settings()
-    monkeypatch.setattr(engine_module, "get_settings", settings)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=settings))
 
 
 @pytest.mark.parametrize("client", ["async", "sync"])
@@ -2443,7 +2443,7 @@ def test_a_count_that_fails_logs_types_and_frames_and_no_message(
     traceback carried the settings error as chained context, quoted value
     included. It logs both exceptions' types and the failing frames now.
     """
-    from src.db.repos import ledger as ledger_module
+    from src.call_log.repos import ledger as ledger_module
 
     def a_broken_count(self, exc, **kwargs):
         raise OSError(LEDGER_FAULT_MESSAGE)
@@ -2497,7 +2497,7 @@ def test_a_client_whose_is_closed_raises_is_served_and_recorded(rows, caplog, cl
         with OpaqueSync(transport=transport.sync()) as opaque:
             return opaque.post(COMPLETIONS, content=b"{}")
 
-    with caplog.at_level("DEBUG", logger="src.db.capture.socket_patch"):
+    with caplog.at_level("DEBUG", logger="src.call_log.capture.socket_patch"):
         response = asyncio.run(run_async()) if client == "async" else run_sync()
 
     assert response.status_code == 200

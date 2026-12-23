@@ -1,5 +1,5 @@
 """
-The guard around counting a loss (``src/db/counting.py``, #526).
+The guard around counting a loss (``src/call_log/counting.py``, #526).
 
 What its four callers do with it is tested where they are: the socket's nets
 in ``test_db_socket``, the recorder's in ``test_db_capture``, the repository's in
@@ -14,10 +14,10 @@ import sys
 
 import pytest
 
-import src.db
-import src.db.repos
-from src.db import counting
-from src.db.repos import LEDGER, WriteLedger, reset_ledger
+import src.call_log
+import src.call_log.repos
+from src.call_log import counting
+from src.call_log.repos import LEDGER, WriteLedger, reset_ledger
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +48,7 @@ def test_an_interrupt_of_the_counting_itself_is_not_swallowed(monkeypatch, caplo
 
 @pytest.mark.parametrize(
     ("package", "name", "module"),
-    [(src.db, "engine", "src.db.engine"), (src.db.repos, "ledger", "src.db.repos.ledger")],
+    [(src.call_log, "engine", "src.call_log.engine"), (src.call_log.repos, "ledger", "src.call_log.repos.ledger")],
     ids=["engine", "ledger"],
 )
 def test_a_storage_layer_that_does_not_import_is_logged_and_not_raised(

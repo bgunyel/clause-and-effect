@@ -15,7 +15,7 @@ whatever happened to get through.
 **It counts what was attempted, so a row lost before that is outside it.** A
 model call whose wrapper could not import the recorder is one such (#491): the
 report can read complete without its row, and the wrapper's warning, one per
-call, is what says so (:mod:`src.llm.call`).
+call, is what says so (:mod:`src.call_log.call`).
 
 **Reads are counted apart from writes** (#440). The acceptance reads and the
 sweep's working-set reads were booked through :meth:`WriteLedger.record_failed`,
@@ -97,13 +97,13 @@ class WriteLedger:
         to produce — including, on a judged run, the findings themselves. Every
         failure is counted, and the first of each kind is also a warning; the
         count is reported at the end, which is the number that actually matters. ``where`` is
-        :func:`~src.db.engine.safe_target` and never the URL.
+        :func:`~src.call_log.engine.safe_target` and never the URL.
 
         ``withhold_message`` says the type and not the message, for a caller
         whose statement binds what must not reach a log. The enrichment
         sweep's writes bind a whole generation record, ``workspace_id``
         included (#436's review round 6, C10). Every other write's message
-        goes through :func:`~src.db.engine.redact`, which withholds the bound
+        goes through :func:`~src.call_log.engine.redact`, which withholds the bound
         parameters (#464) and what the driver's text holds after its main
         line (#509), but keeps that line, and a value quoted there with it — so
         a message may still quote a bound value, and that is the reason
@@ -137,7 +137,7 @@ class WriteLedger:
         binds one. A read does bind values — run ids, generation ids, candidate
         sets — and a driver's message can quote them. #464 answered that for the
         reads with the writes: the engines hide parameters and
-        :func:`~src.db.engine.redact` cuts what the driver's text holds after
+        :func:`~src.call_log.engine.redact` cuts what the driver's text holds after
         its main line, leaving a value that line quotes (#509).
         """
         kind = type(exc).__name__
@@ -251,10 +251,10 @@ def _say_failed(
     ``first_of_kind`` ``True`` is a warning that says so, ``False`` a debug line
     with the type only. A read has no such rule and passes ``None``: every
     failed read is a warning with its own message (#546). Outside the lock,
-    because :func:`~src.db.engine.redact` and logging have no business holding
+    because :func:`~src.call_log.engine.redact` and logging have no business holding
     it.
     """
-    from src.db.engine import redact
+    from src.call_log.engine import redact
 
     if first_of_kind is False:
         logger.debug("Call log %s failed (%s): %s", kind_of_act, what, kind)

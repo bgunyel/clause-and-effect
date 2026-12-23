@@ -7,7 +7,7 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`), the analysis over it (`src/log_analysis/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/call_log/engine.py`), the three tables at the map's column set (`src/call_log/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/call_log/repos/`), the analysis over it (`src/log_analysis/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/call_log/capture/`), the async `llm_call()` wrapper (`src/call_log/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/call_log/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log/run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/call_log/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
 > | **Applied** | two revisions of four, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance. The other two are **not applied**: `9e4a467c0d21` (#467, the pending index's header arm) and `b7d3e1a5c942` (#520, its 200), written 2026-12-23. Until both are, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 17.4, empty table, the query as of #520 read `pending_enrichment` as a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`, with `enable_seqscan` on and off; `newest_pending` read a `Seq Scan` with it on and the same `BitmapOr` with it off. `9e4a467c0d21`'s predicate alone gave the same plans (footer, 2026-12-23). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging a predicate change and applying its revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 >
 > So the document is part description and part specification, and the two are
@@ -363,7 +363,7 @@ and this way the log reports it instead of missing it.
 
 ### The case is named by whoever iterates the inputs — `with_case`
 
-Built in `src/db/capture/context.py` (#435), on the decisions of
+Built in `src/call_log/capture/context.py` (#435), on the decisions of
 [#21](https://github.com/bgunyel/clause-and-effect/issues/21). The stage
 functions take a question and an answer, not a case id, so the case reaches
 `llm_call()` through a contextvar that the caller sets and the wrapper reads.
@@ -443,7 +443,7 @@ scope call `tag_claims` — which is accepted, because the static test names the
 
 ### One wrapper, at every call site
 
-`src/llm/call.py`. The five judge stages used to repeat the same two lines —
+`src/call_log/call.py`. The five judge stages used to repeat the same two lines —
 `build_judge_llm(...)` followed by
 `require_response(await llm.ainvoke(prompt), stage=...)`. The wrapper replaces
 both: it sets the context, invokes, times the invocation, writes the row, and
@@ -460,6 +460,11 @@ judge: `build_structured_llm` (renamed — nothing about it judges),
 `src/eval/sufficiency/llm.py` is now an adapter holding the judge's vocabulary:
 `JudgeResponseError`, `StageResponse`, and the `stage=` labels.
 
+On 2026-12-23 the wrapper moved once more, into the log itself (#588): what
+invokes, times, logs and unwraps a call is `src/call_log/call.py`, with
+`StructuredPayload`, the shape it unwraps. What builds a model stayed in
+`src/llm/`.
+
 **Sequencing, and it is not the obvious one** — Bertan, 2026-08-26. Promoting
 code after it works is usually cheaper than promoting it during, but the socket
 patch reads the contextvar and imports from wherever the wrapper lands, so
@@ -467,7 +472,7 @@ lifting afterwards would mean touching the patch too. The lift went first.
 
 The product path is **synchronous**: `generator.py` calls `.invoke()`, and
 `ComplianceAgent.ask()` is a sync method. So the wrapper has two entry points,
-`llm_call()` and `llm_call_sync()` (`src/llm/call.py`, #434), sharing one
+`llm_call()` and `llm_call_sync()` (`src/call_log/call.py`, #434), sharing one
 recording path — `recorder.build_call_row` for the row, and
 `recorder.record_call_sync` for the sync one's write. The two bodies differ only
 by `await` and the names it forces — `ainvoke` against `invoke`, `record_call`
@@ -679,7 +684,7 @@ log, not the condition.
 
 ### The entry-point seam
 
-**Built in `src/call_log_run.py`** (#433, decided on #12): `async with
+**Built in `src/call_log/run.py`** (#433, decided on #12): `async with
 call_log_run()` in an entry point that runs `asyncio.run`, `with
 call_log_run_sync()` in one that does not. It owns the run's lifecycle — a
 fresh run at entry, the finish at a normal exit — the patch install, the exit
@@ -690,11 +695,15 @@ first row was built, not when the seam was entered, and
 `finished_at - started_at` runs from the first model write to the normal exit;
 whatever `main()` did before it — loading data, the warm-up — is outside it.
 Stamping it at entry instead was considered and not done (#450 review round
-2): it would give the column two meanings, one on each side of the change. It sits beside `logging_setup.py` because logging is its only output
-channel, and every heavy import in it is deferred, so importing it costs the
+2): it would give the column two meanings, one on each side of the change.
+Every heavy import in it is deferred, so importing it costs the
 standard library.
 
-- **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
+**Entry points import it through `src/call_log_run.py`** (#588), which calls
+`setup_logging()` and then enters the log's seam. Logging is the exit report's
+only channel, and configuring it is the application's to do, not the log's.
+
+- **Enter.** When the depth goes from 0 to 1,
   `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
   starts fresh, and the gate `is_enabled()` is read. That set-up is guarded
   (#451): if an import, a reset or the gate raises, the seam logs one warning,
@@ -711,15 +720,15 @@ standard library.
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit
   inside that wrapper, writing the metadata header and awaiting the attempt
-  row there (`src/call_log_run.py`'s module docstring has the measurement). An
+  row there (`src/call_log/run.py`'s module docstring has the measurement). An
   opt-out cannot take off a patch an earlier lifecycle in the same process
   installed, and warns instead. The install is never gated on the warm-up's result, which
   is false for *enabled but unreachable* too, so one transient failure at
   process start cannot leave a whole run uncaptured. With the log disabled the
   seam installs nothing and logs exactly one INFO line of its own, *Call log
   disabled (no DB_URL, or a test run) — capture not installed.*, and HTTP is
-  left as the caller made it. The logging it configured on entry is the
-  process's, though: root at INFO on stdout, so on an entry point that
+  left as the caller made it. The logging that `src/call_log_run.py` configured
+  on entry is the process's, though: root at INFO on stdout, so on an entry point that
   configured none of its own and `print`s its report, library INFO records —
   `httpx`'s line per request — land beside that report, enabled or not
   (`src/logging_setup.py`; open question 1 of #450). The exit sweep's own
@@ -838,7 +847,7 @@ reports itself.
 
 ### When `send` raises, and the deadline it raised under
 
-**The attempt half is built** in `src/db/capture/socket_patch.py`
+**The attempt half is built** in `src/call_log/capture/socket_patch.py`
 ([#432](https://github.com/bgunyel/clause-and-effect/issues/432)), to the
 specification [#385](https://github.com/bgunyel/clause-and-effect/issues/385)
 wrote from the decision taken in
@@ -920,7 +929,7 @@ deadline in force goes on the call.
    is one, so every real timeout was written as `TRANSPORT_PROBLEM`. The status
    was retired, `llm_call.error_type` now follows this same rule through the
    same function
-   (`src/db/error_types.py`, `qualified_name`), and `failure_kind` beside it
+   (`src/call_log/error_types.py`, `qualified_name`), and `failure_kind` beside it
    draws the distinction in a read. It keeps a library's timeout, a cancellation
    and anything else apart, and does not say whether a cancellation counts as a
    timeout. The column joins the `llm_attempt` table in
@@ -980,7 +989,7 @@ other's.
 `probe_a2_panel.run_cell` bounds `tag_claims` with a deadline, frames above
 `llm_call()`, and asyncio offers no public way to read a task's enclosing
 timeout. So the caller that imposes the deadline declares it, through a context
-manager beside `call_context` in `src/db/capture/context.py`,
+manager beside `call_context` in `src/call_log/capture/context.py`,
 `deadline_in_force(seconds)`, which sets a contextvar that the wrapper reads;
 and a bound is imposed and declared together through `with_deadline(seconds,
 coro)`, which is built on it (*Where each declaration is entered*, below).
@@ -1025,7 +1034,7 @@ httpx stamps the effective value on every request as
 request after the original `send` returns or raises, because `_set_timeout`
 fills it inside `send` when the builder did not. It publishes the value into the
 call's context, the way it increments `seam_matched` — both on the call's
-`CallTally` (`src/db/capture/context.py`, #432). The wrapper's row writes the
+`CallTally` (`src/call_log/capture/context.py`, #432). The wrapper's row writes the
 **distinct values seen across the call's matched attempts**: a list, normally
 holding one dict. An empty list means no matched request reached the socket,
 which is not the same fact as *no limit*. A null inside the dict is httpx's own
@@ -1065,7 +1074,7 @@ rather than a value the check could read.
 
 **Where each declaration is entered.** Every declaration in `src/eval/` and
 `scripts/` is made by one of two coroutine wrappers in
-`src/db/capture/context.py`, built on `deadline_in_force`, which is named
+`src/call_log/capture/context.py`, built on `deadline_in_force`, which is named
 nowhere there. Each wrapper declares inside the coroutine it returns, so the
 declaration holds wherever that coroutine runs, however it was built and
 passed around. A `with` block declares only for code written inside it, while
@@ -1152,7 +1161,7 @@ net:
     may be a namespace attribute. A plain `getattr(obj, k)` is refused with
     it.
   - a str or bytes literal that begins with the name of such a module
-    followed by a separator or nothing (`'asyncio'`, `'src.llm.call'`,
+    followed by a separator or nothing (`'asyncio'`, `'src.call_log.call'`,
     `'asyncio:wait_for'`, and the other spellings the resolvers accept, such
     as `'asyncio:'` or `'asyncio..wait_for'`), or a path to anything under
     `src/` or `scripts/`, whatever it is given to:
@@ -1349,14 +1358,17 @@ the arrangement this section originally proposed. The cost is that integration
 tests against a scratch database now need that one line changed, deliberately
 and with its own review.
 
-### Where the code lives — `src/db/`
+### Where the code lives — `src/call_log/`
 
 `src/` has two peers, `clause_and_effect/` (product) and `eval/` (instrument),
 plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 `logging_setup.py`. The log spans both peers, so it cannot live inside either.
 
 ```
-src/db/
+src/call_log/
+  settings.py        # what the application registers (#588); stdlib only
+  run.py             # the entry-point seam (#433); stdlib only
+  call.py            # llm_call() and llm_call_sync(), the wrapper
   engine.py          # async engine, session factory, the DB_URL gate
   counting.py        # the guard around counting a loss (#526); stdlib only
   error_types.py     # the name an exception is stored under, and what a stored
@@ -1365,8 +1377,12 @@ src/db/
   repos/             # the repository layer the rest of the code talks to
   capture/           # the write side: contexts, recorder, response readers, socket patch
   sweep.py           # the enrichment sweep (#436)
+  quiet.py           # keeps httpx's line per fetch out of a sweep's output (#466)
 
-src/log_analysis/    # what the log is read for; imports src/db/, never the reverse
+src/call_log_run.py  # registers this repository's settings, and wraps the seam
+                     # in its logging setup; what every entry point imports
+
+src/log_analysis/    # what the log is read for; imports src/call_log/, never the reverse
   reads.py           # the descriptive acceptance reads (#429)
   pin_read.py        # the pin read and the reads beside it (#430)
   queries.py         # one method per read, through the log's public `read`
@@ -1374,19 +1390,38 @@ src/log_analysis/    # what the log is read for; imports src/db/, never the reve
 
 **The analysis is outside the log** (#587, 2026-12-23). The log is to move to
 `ai-common`, where other projects use it, and what this repository asks of its
-rows stays here (Bertan, 2026-12-22). So nothing in `src/db/`,
-`src/call_log_run.py` or `src/llm/call.py` imports `src/log_analysis/` or
-`src/eval/`, which `tests/test_log_boundary.py` holds. Until #587 the ten reads
+rows stays here (Bertan, 2026-12-22). Until #587 the ten reads
 were methods of the two repositories, and the log imported the git check of the
 pinned cases for one of them.
 
+**The log knows nothing of the repository around it** (#588, 2026-12-23). It
+imports nothing under `src/` but itself and counts no path from its own files,
+which `tests/test_log_boundary.py` holds. What it needs, the application
+registers once per process as a `CallLogSettings`:
+
+| setting | here | used for |
+|---|---|---|
+| `project` | `clause-and-effect` | `application_name` on every connection |
+| `db_url` | `Settings.DB_URL` | the gate, the engines, the redactor, the migrations |
+| `openrouter_api_key` | `Settings.OPENROUTER_API_KEY` | the enrichment sweep |
+| `code_version` | `chunk_store.git_state` on the repository's root | `llm_run`'s commit and dirty paths |
+
+All but the name are functions, asked where the log is already guarded, so a
+setting that cannot be read costs a warning and the rows and never the call, and
+registering costs nothing. With nothing registered the log is off, and the seam
+warns. **Registered rather than passed** (Bertan, 2026-12-23): `llm_call` and the
+socket patch need them too, so passing them would have been an argument at every
+model call. The commit is the case that made the last row necessary: `context.py`
+found the repository by counting three folders up from itself, and from an
+installed package that is the environment's folder, with no error raised.
+
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
-nothing about `src/db/`; `src/db/` reads config. That module's docstring carries
+nothing about `src/call_log/`; `src/call_log_run.py` stands between the two. That module's docstring carries
 an explicit contract — no LLM dependency, 0.21s import, paid by all eight modules
 that import it — and inverting the dependency would put SQLAlchemy on every one
 of them.
 
-### The repository layer — `src/db/repos/`
+### The repository layer — `src/call_log/repos/`
 
 **Built 2026-08-26**, as three modules. One split is what makes the
 layer checkable: `statements.py` builds SQLAlchemy Core constructs and never
@@ -1471,7 +1506,7 @@ instance.
 Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
-it does — on `Base.metadata` in `src/db/models/base.py`. Without it Postgres
+it does — on `Base.metadata` in `src/call_log/models/base.py`. Without it Postgres
 invents the names, the invented names land in the first migration, and every
 later `op.drop_constraint` quotes a string nobody chose. Adding the convention
 afterwards means a migration that renames every constraint in the database to
@@ -1518,7 +1553,7 @@ for any revision but the one it pins.
 both modes: an error that reaches the command's traceback can quote a part of
 the password (§*Failure policy*,
 [#566](https://github.com/bgunyel/clause-and-effect/issues/566)). The refusal is
-`refuse_untrusted_url` in `src/db/engine.py`, so that a test can drive it
+`refuse_untrusted_url` in `src/call_log/engine.py`, so that a test can drive it
 without Alembic.
 
 ---
@@ -1541,7 +1576,7 @@ achievable: an unreachable database must cause skipped writes, not a stalled run
 Neither timeout bounds the lookup of the database's host, so a stalled resolver
 can still stall one (#573: observed with a patched `getaddrinfo` only).
 
-**Built in `src/db/repos/ledger.py`**, as a process-wide `WriteLedger` counting
+**Built in `src/call_log/repos/ledger.py`**, as a process-wide `WriteLedger` counting
 attempted, written and failed, plus a count per exception type — and, apart
 from those, the same for reads: attempted, ran and failed, with their own count
 per exception type (#440). A read never moves a write count. One ledger and one
@@ -1612,7 +1647,7 @@ it and the `@`, or with a `&` behind the `@` and no new `?` before that.
 withheld: DB_URL may not be read as written, so it cannot be redacted; a
 literal @ in it must be written %40, and a / or ? in its username or password
 %2F or %3F>`, and the migration environment refuses to run, online and `--sql`.
-One helper, `_trusted_url` in `src/db/engine.py`, holds the rule for all three.
+One helper, `_trusted_url` in `src/call_log/engine.py`, holds the rule for all three.
 Whether the call log connects is not changed: the engines still try the URL.
 
 The conditions are there because each misses what the others catch. A
@@ -1774,7 +1809,7 @@ the socket's handlers were removed, and every test that fakes at the repository
 boundary would bypass it. The price is that a new caller of a single-row write
 has to bring its own count. An interrupted write is counted as failed whether or
 not the server applied it, since nobody can confirm it. And the counting is
-guarded (`src/db/counting.py`): if it raises, the loss is logged by exception
+guarded (`src/call_log/counting.py`): if it raises, the loss is logged by exception
 type and frames, and the interrupt still propagates.
 
 **A Ctrl-C can still be miscounted, because the nets cover the statements and
@@ -1866,8 +1901,8 @@ a long-lived server is not a script invocation.
 |---|---|
 | `run_id` | generated uuid; the join key |
 | `entry_point` | caller, e.g. `probe_a2_stability.py` |
-| `commit_sha` | `chunk_store.git_state` |
-| `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
+| `commit_sha` | the registered `code_version`: here `chunk_store.git_state` |
+| `git_dirty_paths` | the registered `code_version`; JSONB, **departure 1** — the paths, not a boolean |
 | `started_at` | the first row's build: the first call or attempt row of the run, not the seam's entry (§*The entry-point seam*) |
 | `finished_at` | the entry-point seam, at a normal exit |
 | `hostname` | for when runs come from more than one machine |
@@ -1913,7 +1948,7 @@ only when the log is on, so the exception that comes out is the one that was
 raised and the failed call still has its row. That exception's message may not
 render, so a caller that does a bare `str(exc)` on it raises in its own handler
 ([#581](https://github.com/bgunyel/clause-and-effect/issues/581)). The text for
-a message that cannot be rendered is `redact`'s, restated in `src/llm/call.py` because the wrappers
+a message that cannot be rendered is `redact`'s, restated in `src/call_log/call.py` because the wrappers
 have to work when the storage layer does not import (#491): null would read as
 an `OK` row and an empty string as an exception with no message.
 `require_payload` quotes `parsing_error` in the message of the
@@ -2077,7 +2112,7 @@ and not said so, and the two must not average together.
 **On a JSONB column that null has to be SQL NULL and not the JSON value
 `null`**, and SQLAlchemy defaults to the second. Bare `JSONB()` binds Python
 `None` as `'null'::jsonb`, which is a present value, so `IS NULL` does not find
-it. Every JSONB column in `src/db/models/llm_log.py` is therefore built by
+it. Every JSONB column in `src/call_log/models/llm_log.py` is therefore built by
 `_jsonb()`, which is `JSONB(none_as_null=True)`. On the two `NOT NULL` columns
 the flag makes a stray `None` get refused rather than stored as `null`. Found in
 review of #428: `enrich_attempt`'s absent `routing_chain` was processed to
@@ -2312,8 +2347,8 @@ observations it lists have been made.
 A row is written immediately with everything the socket saw, and completed
 later — at the end of the script, or the next day, or never — by a sweep that
 fetches `GET /api/v1/generation?id=<generation_id>` for attempts whose
-enrichment is still null. **Built (#436)**: `src/db/sweep.py`, over the
-statement builders in `src/db/repos/statements.py` and the repositories'
+enrichment is still null. **Built (#436)**: `src/call_log/sweep.py`, over the
+statement builders in `src/call_log/repos/statements.py` and the repositories'
 `pending_enrichment` and `enrich_attempts`. The query form is the one that
 resolves: the path form `/generation/{id}` answered 404, live on 2026-12-01,
 for an id the query form found — so the observations README's
@@ -2508,7 +2543,7 @@ not decided; #518's measurement is what a decision would start from.
 over 100 pending rows printed 101 lines — measured at #466's triage, with a
 fake log and `httpx.MockTransport` — between the entry point's output and the
 exit report. Both the exit pass and the standalone command run the sweep
-inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
+inside `quiet_httpx()` (`src/call_log/quiet.py`), which holds the module-global
 `httpx` logger at WARNING or above and puts its level back afterwards, raised
 or not; `httpx` has no logger per client to configure instead. `httpcore` is
 left alone: it is its own logger, not a child of `httpx`, and it logs at DEBUG
@@ -3205,7 +3240,7 @@ makes this visible; it does not fix it, and the fix belongs in `todo.md`.
 | 1 | Remote Supabase Postgres, **session** pooler on 5432 | Bertan, 26th |
 | 2 | SQLAlchemy + asyncpg, **repository pattern**, `models/` and `repos/` | Bertan, 26th |
 | 3 | **Alembic from the first commit** | Bertan, 26th |
-| 4 | Code lives in `src/db/`, config dependency one-way | assistant, 26th |
+| 4 | Code lives in `src/call_log/`, config dependency one-way | assistant, 26th |
 | 5 | Scope is **every LLM call**, product path included | Bertan, 26th |
 | 6 | **Both capture levels**: call-site wrapper + socket patch | Bertan, 26th |
 | 7 | Patch `httpx` **here**; extending `ai_common` stays open | Bertan, 26th |
@@ -3233,7 +3268,7 @@ makes this visible; it does not fix it, and the fix belongs in `todo.md`.
 Collected here so that a reader who knows the original design can find every
 difference in one place. The corrections are marked at the sections they
 correct; the departures are marked at the columns they affect and argued in
-`src/db/models/llm_log.py`, which is where someone reversing one would be.
+`src/call_log/models/llm_log.py`, which is where someone reversing one would be.
 
 **Two corrections. Both are cases where a decision was recorded and then
 silently not in force**, which is this project's recurring defect class rather
@@ -3247,7 +3282,7 @@ than a coincidence.
 **Six departures**, all deliberate, none of which changes what the log is for.
 The fifth is in §Failure policy — a write's failures are logged once per kind
 rather than each one, though every failed read is logged — and is argued there.
-The rest are column departures, argued in `src/db/models/llm_log.py`.
+The rest are column departures, argued in `src/call_log/models/llm_log.py`.
 
 1. **`llm_run.git_dirty_paths` rather than a `git_dirty` boolean.**
    `chunk_store.git_state` argues against the boolean in its own docstring: it
@@ -3548,8 +3583,8 @@ What was checked on the live instance:
 
 The full commands and their output are on the ticket.
 
-**Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
-storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
+**Verified against:** `dev-04` at the commit that added `src/call_log/repos/` — the
+storage half only, covered by 183 tests (`src/call_log/engine.py` 37, the models 104,
 the migration environment 9, the repositories 33), each file mutation-swept with
 no survivors. At that commit the capture half did not exist. Its logical-call
 half — the wrapper, the contexts and the recorder — has been built since, and is

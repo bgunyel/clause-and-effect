@@ -11,7 +11,7 @@ and those that log their report must.
 No expected value here is obtained by calling `setup_logging` — the streams are
 named directly and the handler count and level are literals.
 
-`quiet_httpx` (#466) is tested here too, at its own boundary: the `httpx`
+The call log's `quiet_httpx` (#466) is tested here too, at its own boundary: the `httpx`
 logger's level inside and after the block, from NOTSET, INFO and ERROR and
 through a raise, and which records reach a captured stream. That the sweep's
 three call sites use it is tested where they are, in `test_call_log_run.py`
@@ -23,7 +23,8 @@ import sys
 
 import pytest
 
-from src.logging_setup import quiet_httpx, setup_logging
+from src.call_log.quiet import quiet_httpx
+from src.logging_setup import setup_logging
 
 
 @pytest.fixture(autouse=True)

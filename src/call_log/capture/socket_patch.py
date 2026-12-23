@@ -1,7 +1,7 @@
 """
 The socket patch: one ``llm_attempt`` row per OpenRouter completion request.
 
-The wrapper (:func:`src.llm.call.llm_call`) knows *why* a call was made and
+The wrapper (:func:`src.call_log.call.llm_call`) knows *why* a call was made and
 nothing about what it cost; this knows exactly what each upstream request cost,
 who served it and how it ended, and nothing about why. It wraps plain
 ``httpx``'s ``Client.send`` and ``AsyncClient.send``, reads the call in flight
@@ -47,15 +47,15 @@ mode per probe would put fault injection on the path every judged call takes.
 How the patch behaves, in the order #385 fixes for one matched send:
 
 0. **The log's gate.** Nothing below happens while
-   :func:`src.db.engine.is_enabled` is false — no count, no header, no row,
+   :func:`src.call_log.engine.is_enabled` is false — no count, no header, no row,
    and no run built, since building one shells out to git. The request goes to
    the original ``send`` exactly as the caller made it, ``stream`` included.
-   This is the gate :func:`src.llm.call.llm_call` asks before it builds a
+   This is the gate :func:`src.call_log.call.llm_call` asks before it builds a
    context, and for the same reason: a fresh clone with no ``DB_URL`` must not
-   run a subprocess to make a model call. The seam (:mod:`src.call_log_run`,
+   run a subprocess to make a model call. The seam (:mod:`src.call_log.run`,
    #433) also installs the patch only when the log is enabled; this gate is the
    backstop that does not depend on its installer. Its own cost is the one :func:`llm_call` pays
-   too: asking imports :mod:`src.db.engine`, and with it SQLAlchemy, once per
+   too: asking imports :mod:`src.call_log.engine`, and with it SQLAlchemy, once per
    process (0.28 s, measured 2026-11-30). The capture predicate is *evaluated*
    before the gate — a dict lookup, and the reason is a gate that raises: its
    loss is counted under ``gate`` only for a request that had a row to lose
@@ -122,7 +122,7 @@ original rides as its ``__context__``.
 
 **The write is inside the caller's timer, and its seconds are taken back
 out.** Writing inline means writing inside ``ainvoke``, so inside
-:func:`~src.llm.call.llm_call`'s timer and inside any outer deadline. The time
+:func:`~src.call_log.call.llm_call`'s timer and inside any outer deadline. The time
 from the response (or the raise) to the end of the write — the row built, the
 run opened, the row written — is added to the call's ``CallTally.write_seconds``,
 and the recorder subtracts it from ``call_seconds``, which keeps design §The
@@ -130,7 +130,7 @@ timed region excludes the write true of the column. What is *not* taken out:
 steps 0-4 before the send, which parse the request body — measured
 2026-11-30 at a median of 0.02 ms for ``hdr-1``'s 615-byte body and 0.10 ms
 with a 60 KB prompt; the first request in a process also imports the models,
-208 ms, which :func:`~src.llm.call.llm_call` has already paid before its timer
+208 ms, which :func:`~src.call_log.call.llm_call` has already paid before its timer
 starts — and the time an outer deadline spends
 waiting on the write. **That last is a trade, stated rather than fixed, and it
 has two cases.** A deadline that fires *during the write* cancels it: the row
@@ -140,7 +140,7 @@ socket as ``CancelledError``, and the socket awaits the row — the run opened,
 the row written — before it re-raises. Nothing in the socket bounds that wait;
 what ends a stalled write is the engine's own connect, statement and pool
 timeouts (design decision 20). So the caller's ``TimeoutError`` arrives a whole
-write after its deadline. :func:`~src.llm.call.llm_call` does the same for the
+write after its deadline. :func:`~src.call_log.call.llm_call` does the same for the
 call row, awaiting its record before its bare ``raise``, so this is decision
 9's trade and the socket adds a second write to it. Bounding the write would
 cancel it, which loses the row the inline write exists to keep. Moving the write off the request's path means a queue, which design
@@ -149,7 +149,7 @@ a queue loses rows at exit; #385 then fixed the write inline, before the
 response or the exception reaches the caller.
 
 **Installed only by an explicit call, never on import**, and at most once. The
-one production caller is the entry-point seam, :mod:`src.call_log_run`, which
+one production caller is the entry-point seam, :mod:`src.call_log.run`, which
 every entry point enters. :func:`install` checks for its own mark on the methods it would wrap, so two
 installs leave one wrapping and every attempt is written once.
 
@@ -164,13 +164,13 @@ they are written while the call is in flight, before the recorder opens the run.
 through ``AsyncCallLog`` and a ``Client`` through ``SyncCallLog``, because a
 sync ``send`` cannot await and an async one must not block its loop. A process
 that sends through both — a sync client inside an async judge run — therefore
-builds both engines, against :mod:`src.db.engine`'s *only one is ever built*.
+builds both engines, against :mod:`src.call_log.engine`'s *only one is ever built*.
 No such caller exists: ``openrouter`` builds the client its caller's method
 calls for, and the judge path calls ``ainvoke``. It is accepted rather than
 guarded, because the alternative is dropping that request's row.
 
 **The async writer assumes one event loop per process**, the precondition
-:mod:`src.db.engine` states for the judge path, and the socket extends it to
+:mod:`src.call_log.engine` states for the judge path, and the socket extends it to
 bare requests (#449). A process that sends through ``httpx.AsyncClient``
 under two separate ``asyncio.run`` calls writes the second loop's attempts
 through a pool holding connections of the first, closed, loop. Those rows are
@@ -196,10 +196,10 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from src.db.capture import response as wire
-from src.db.capture.context import RUN, CallContext, current_call
-from src.db.counting import count_failed_write
-from src.db.error_types import qualified_name
+from src.call_log.capture import response as wire
+from src.call_log.capture.context import RUN, CallContext, current_call
+from src.call_log.counting import count_failed_write
+from src.call_log.error_types import qualified_name
 
 logger = logging.getLogger(__name__)
 
@@ -214,10 +214,10 @@ ENABLED = "enabled"
 
 # The `request.extensions` key that says this patch wrote the header, so that a
 # retry re-sending the same `Request` records `injected` again (see step 3).
-INJECTED_MARK = "clause_and_effect.metadata_header_injected"
+INJECTED_MARK = "call_log.metadata_header_injected"
 
 # Set on the replacement functions, so an install can recognise its own work.
-_MARK = "__clause_and_effect_socket_patch__"
+_MARK = "__call_log_socket_patch__"
 
 
 def capture(request: httpx.Request) -> str | None:
@@ -248,7 +248,7 @@ def metadata_header_state(headers: httpx.Headers, *, injected: bool) -> str:
     That errs toward *header not carried*, which every read that depends on the
     header excludes and counts, rather than toward a pool that may not exist.
     """
-    from src.db.models import MetadataHeader
+    from src.call_log.models import MetadataHeader
 
     if injected:
         return MetadataHeader.INJECTED.value
@@ -289,7 +289,7 @@ def resolve_served_provider(body: Any) -> ServedProvider:
     """
     The three ``served_provider*`` columns of one response body (#14).
 
-    Resolved by :data:`~src.db.capture.response.SERVED_PROVIDER_PRECEDENCE`, and
+    Resolved by :data:`~src.call_log.capture.response.SERVED_PROVIDER_PRECEDENCE`, and
     **resolved is not tidied**: the winning string is written exactly as spelled,
     with no strip, no case-fold and no mapping onto ``LlmServers``. The two
     readings are compared byte for byte, so ``Baidu`` and ``baidu`` *differ*.
@@ -300,7 +300,7 @@ def resolve_served_provider(body: Any) -> ServedProvider:
     here it also covers *a pool that named two*. Never observed — every
     captured pool marks exactly one (#20) — and flagged on #432's pull request.
     """
-    from src.db.models import ServedProviderSource
+    from src.call_log.models import ServedProviderSource
 
     selected = wire.selected_providers(wire.endpoints_of_body(body))
     if len(selected) > 1:
@@ -326,7 +326,7 @@ def pool_of(body: Any, *, who: str) -> dict | None:
     """
     ``llm_attempt.endpoints``: the pool, with the permaslug hoisted when constant.
 
-    Hoisted to the sibling key :data:`~src.db.capture.response.HOISTED_PERMASLUG`
+    Hoisted to the sibling key :data:`~src.call_log.capture.response.HOISTED_PERMASLUG`
     only when every entry carries the same **string** ``model`` (#20), and the
     pool carries no key of that name itself. Otherwise the pool is kept as
     sent, each entry with its own ``model``, so the anomaly is carried in the
@@ -455,7 +455,7 @@ class _Pending:
 
 def _log_enabled() -> bool:
     """Step 0: the call log's own gate, asked per request (settings are cached)."""
-    from src.db import engine as engine_module
+    from src.call_log import engine as engine_module
 
     return engine_module.is_enabled()
 
@@ -502,7 +502,7 @@ def _say_unmatched_gate_failed(exc: Exception) -> None:
     round 2, G4). The gate reads nothing but settings, and a settings error
     quotes what it refused: pydantic-settings rejects an undeclared ``.env``
     key with ``input_value='<its value>'`` in the message, so the message can
-    carry a secret. :func:`~src.db.engine.redact` would not help: it strips
+    carry a secret. :func:`~src.call_log.engine.redact` would not help: it strips
     only the DSN, and on this path it cannot read the DSN either.
     """
     global _unmatched_gate_warned
@@ -541,7 +541,7 @@ def _begin(request: httpx.Request) -> _Pending | None:
     failing the entry point. So the patch is on because an earlier lifecycle
     in the process or a hand-rolled :func:`install` put it there, and the
     installer never uninstalls. After an earlier lifecycle the gate answered
-    when it installed, and ``get_settings`` is ``lru_cache``'d, so the gate
+    when it installed, and this repository's ``get_settings`` is ``lru_cache``'d, so the gate
     raises now only once that cache has been cleared; a hand-rolled install
     asks no gate, so after one it can raise from the start. The gate still comes
     before either seam counter, so a disabled log counts nothing, matched or
@@ -609,7 +609,7 @@ def _finish(
         if pending.context is not None and isinstance(timeout, dict):
             pending.context.tally.saw_timeout(timeout)
 
-        from src.db.models import LlmAttempt
+        from src.call_log.models import LlmAttempt
 
         headers = dict(response.headers) if response is not None else {}
         row = LlmAttempt(
@@ -667,7 +667,7 @@ def _count_failure(exc: BaseException, *, what: str = "attempt") -> None:
     **Guarded itself**, because every safety net in this module calls it, and
     an exception here would escape the net it sits in, into a judged call. If
     counting fails, the loss is still logged — never silent, and never raised —
-    by :func:`~src.db.counting.count_guarded`, which the recorder, the
+    by :func:`~src.call_log.counting.count_guarded`, which the recorder, the
     repository and the seam share (#393, #526) and which says why it logs types
     and frames and never a message. The target and the redaction read settings, which is what a
     raising gate could not read; both return a placeholder rather than raise
@@ -692,7 +692,7 @@ async def _write_async(row) -> None:
     if row is None:
         return
     try:
-        from src.db.repos import AsyncCallLog
+        from src.call_log.repos import AsyncCallLog
 
         log = AsyncCallLog()
         if not RUN.written:
@@ -711,7 +711,7 @@ def _write_sync(row) -> None:
     if row is None:
         return
     try:
-        from src.db.repos import SyncCallLog
+        from src.call_log.repos import SyncCallLog
 
         log = SyncCallLog()
         if not RUN.written:

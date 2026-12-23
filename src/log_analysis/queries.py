@@ -2,8 +2,8 @@
 The analysis reads as methods: each joins one statement builder to one shaping
 function and hands both to the call log's ``read``.
 
-These ten were methods of :class:`~src.db.repos.call_log.AsyncCallLog` and
-:class:`~src.db.repos.call_log.SyncCallLog` until #587. The log is to move to
+These ten were methods of :class:`~src.call_log.repos.call_log.AsyncCallLog` and
+:class:`~src.call_log.repos.call_log.SyncCallLog` until #587. The log is to move to
 ``ai-common`` and the analysis stays, so the log offers one public ``read`` and
 knows nothing of what is asked. **What a read promises is therefore the log's**:
 one snapshot for every statement, a failure counted in the log's ledger and
@@ -28,7 +28,8 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any
 
-from src.db.repos import AsyncCallLog, SyncCallLog
+from src.call_log.repos import AsyncCallLog, SyncCallLog
+import src.call_log_run  # noqa: F401 — registers the settings the log's gate reads (#588)
 from src.log_analysis import pin_read as pins
 from src.log_analysis import reads
 
@@ -41,7 +42,7 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
 
 
 class AsyncLogAnalysis:
-    """The reads on :class:`~src.db.repos.call_log.AsyncCallLog`. Every method is a coroutine."""
+    """The reads on :class:`~src.call_log.repos.call_log.AsyncCallLog`. Every method is a coroutine."""
 
     def __init__(self, log: AsyncCallLog | None = None) -> None:
         self._log = AsyncCallLog() if log is None else log
@@ -218,7 +219,7 @@ class AsyncLogAnalysis:
 
 
 class SyncLogAnalysis:
-    """The reads on :class:`~src.db.repos.call_log.SyncCallLog`."""
+    """The reads on :class:`~src.call_log.repos.call_log.SyncCallLog`."""
 
     def __init__(self, log: SyncCallLog | None = None) -> None:
         self._log = SyncCallLog() if log is None else log

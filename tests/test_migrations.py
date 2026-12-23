@@ -58,7 +58,7 @@ import pytest
 from sqlalchemy import Column
 from sqlalchemy.sql import ClauseElement
 
-from src.db.models import Base
+from src.call_log.models import Base
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
@@ -314,7 +314,7 @@ def test_alembic_ini_points_at_the_migration_directory():
     assert parser.get("alembic", "script_location") == "migrations"
     assert (MIGRATIONS_DIR / "env.py").is_file()
     assert (MIGRATIONS_DIR / "script.py.mako").is_file()
-    # Without this, `import src.db.models` inside env.py fails and autogenerate
+    # Without this, `import src.call_log.models` inside env.py fails and autogenerate
     # writes a migration dropping every table.
     assert parser.get("alembic", "prepend_sys_path") == "."
 

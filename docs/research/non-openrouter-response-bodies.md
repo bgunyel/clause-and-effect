@@ -606,5 +606,5 @@ documentation site or its own published OpenAPI document.
 - OpenRouter — `https://openrouter.ai/docs/api-reference/overview`;
   `https://openrouter.ai/docs/api-reference/get-a-generation`
 - This repository — `docs/design/llm-call-log.md`;
-  `src/db/models/llm_log.py`; `ai_common` at `uv.lock` rev `0f0bad2…`
+  `src/call_log/models/llm_log.py`; `ai_common` at `uv.lock` rev `0f0bad2…`
   (`.venv/lib/python3.13/site-packages/ai_common/{enums,llm}.py`)

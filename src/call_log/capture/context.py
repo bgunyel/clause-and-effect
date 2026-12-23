@@ -50,11 +50,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Coroutine, Iterator, TypeVar
 
-# `src/db/capture/context.py` -> capture -> db -> src -> the repository.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+from src.call_log.settings import registered
 
 _T = TypeVar("_T")
 
@@ -161,13 +159,13 @@ class CallContext:
 
 
 _current_call: ContextVar[CallContext | None] = ContextVar(
-    "clause_and_effect_current_call", default=None
+    "call_log_current_call", default=None
 )
 _current_case: ContextVar[str | None] = ContextVar(
-    "clause_and_effect_current_case", default=None
+    "call_log_current_case", default=None
 )
 _current_deadline: ContextVar[Deadline] = ContextVar(
-    "clause_and_effect_current_deadline", default=UNDECLARED
+    "call_log_current_deadline", default=UNDECLARED
 )
 
 
@@ -179,7 +177,7 @@ def current_call() -> CallContext | None:
     request made outside any wrapper writes an attempt row with a null
     ``call_id``, which is how a bypassed wrapper reports itself. A wrapper whose
     own set-up failed publishes no call either, so its requests read the same;
-    it logs a warning per call (#491, :mod:`src.llm.call`).
+    it logs a warning per call (#491, :mod:`src.call_log.call`).
     """
     return _current_call.get()
 
@@ -440,7 +438,7 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
     Declare the outer deadline every model call underneath this runs under.
 
     **The wrapper cannot see an outer deadline, so the caller says it** (#385).
-    A ``wait_for`` several frames above :func:`~src.llm.call.llm_call` leaves
+    A ``wait_for`` several frames above :func:`~src.call_log.call.llm_call` leaves
     nothing the wrapper can read, and a call that deadline cut short would
     otherwise be a ``TRANSPORT_PROBLEM`` with no bound beside it.
 
@@ -719,7 +717,7 @@ class RunRegistry:
     ``seam_matched`` counts every request the socket captured in this process,
     inside a call or not, and ``seam_unmatched`` every request it saw and passed
     through. They are in-process counts that the entry-point seam
-    (:mod:`src.call_log_run`) writes at ``finish_run`` into the ``llm_run``
+    (:mod:`src.call_log.run`) writes at ``finish_run`` into the ``llm_run``
     columns of the same names. Those *do*
     take a lock — they are plain increments, held for nothing but the
     increment, and the sync client may be on any thread. ``attempts_written``
@@ -739,7 +737,7 @@ class RunRegistry:
     first to insert wins). Measured by rev-agent-432 on #432's pull request:
     two threads behind a barrier and a 50 ms build gave two ``run_id``, 5 runs
     of 5. So :meth:`row` takes ``_build_lock`` on every call and checks under
-    it, with no unlocked fast path, for the reason :mod:`src.db.engine` gives
+    it, with no unlocked fast path, for the reason :mod:`src.call_log.engine` gives
     for its own lazy builds: a double-checked lock makes each check redundant
     alone and so untestable alone. It is a lock of its own because the build
     runs git, and holding the counters' lock across a subprocess would stall
@@ -813,20 +811,23 @@ def _build_run_row():
     One row describing this process: where it ran, from what code, and when.
 
     Imported inside the function for the same reason everything heavy in this
-    package is: ``chunk_store`` costs 0.181s and the models pull SQLAlchemy, and
-    a process that logs nothing should pay neither.
+    package is: the models pull SQLAlchemy, and a process that logs nothing
+    should not pay for it. The commit and the dirty paths are the application's
+    to say (``CallLogSettings.code_version``): counted from this file, the
+    repository's root would be the environment's once the log is an installed
+    package, and the row would name no commit with nothing raised (#588).
     """
-    from src.clause_and_effect.chunking.chunk_store import git_state
-    from src.db.models import LlmRun
+    from src.call_log.models import LlmRun
 
-    commit, dirty_paths = git_state(_REPO_ROOT)
+    commit, dirty_paths = registered().code_version()
     return LlmRun(
         run_id=uuid.uuid4(),
         entry_point=_entry_point(),
         commit_sha=commit,
         # The paths, not a boolean — departure 1. An empty list is a clean tree
-        # and `["<git unavailable>"]` reads as dirty, which is what `git_state`
-        # intends: an unverifiable tree should never look reproducible.
+        # and `["<git unavailable>"]` reads as dirty, which is what this
+        # repository's `git_state` intends: an unverifiable tree should never
+        # look reproducible.
         git_dirty_paths=dirty_paths,
         started_at=datetime.now(timezone.utc),
         hostname=socket.gethostname(),

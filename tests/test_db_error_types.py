@@ -1,8 +1,8 @@
 """
-Unit tests for :mod:`src.db.error_types`: what a stored ``error_type`` says.
+Unit tests for :mod:`src.call_log.error_types`: what a stored ``error_type`` says.
 
 **Every expected value is a literal**, the names included: they are the strings
-the column holds, and a name built by :func:`~src.db.error_types.qualified_name`
+the column holds, and a name built by :func:`~src.call_log.error_types.qualified_name`
 would agree with the reader whatever both of them said.
 
 The last tests are about the installed packages and not about the function.
@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from src.db.error_types import FailureKind, failure_kind
+from src.call_log.error_types import FailureKind, failure_kind
 
 TIMEOUTS = [
     "builtins.TimeoutError",
@@ -97,7 +97,7 @@ def test_a_cancellation_is_its_own_kind_and_not_a_timeout():
         "httpx.RemoteProtocolError",
         "httpx.ConnectError",
         "builtins.ConnectionError",
-        "src.llm.call.LlmResponseError",
+        "src.call_log.call.LlmResponseError",
         *SERVER_REPORTED,
         # A timeout of a library the set does not name. A full name is looked
         # up in full and never by its last word, so this is the trade: unknown
