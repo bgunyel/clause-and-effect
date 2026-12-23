@@ -2653,7 +2653,8 @@ def test_a_warm_up_logs_no_password_text_for_an_untrusted_url(
 # `make_url` accepts it, taking all that stands before the `@` for a username and
 # a password and what follows it for the host. So `safe_target` named what
 # followed. The first is from the review of #582; `sslpassword`, the encoded
-# name and the database name are from the review of #586.
+# name, the database name and the netlocs that do not read are from the reviews
+# of #586.
 _AT_WITHOUT_A_USERINFO_URLS = [
     "postgresql://h:5432/db?user=usr&password=p@ss",
     "postgresql://h:5432/db?password=p@ss",
@@ -2671,6 +2672,20 @@ _AT_WITHOUT_A_USERINFO_URLS = [
     # No password to log, and the host read is `b` all the same.
     "postgresql://h:5432/db?application_name=a@b",
     "postgresql://h:5432/d@b",
+    # No query has begun in these four: the netloc alone says so.
+    "postgresql+psycopg://h:5432/d@b",
+    "postgresql://[::1]/d@b",
+    "postgresql://h:5432?a@b",
+    "postgresql://h?a@b",
+    # The netloc does not read in these: the query alone says so.
+    "postgresql://h:${PORT}/db?password=p@ss",
+    "postgresql://h:${PORT}/db?application_name=a@b&password=secret",
+    "postgresql://h:5432,h2:5433/db?password=p@ss",
+    "postgresql://h:/db?application_name=a@b&password=secret",
+    "postgresql://h:+5432/db?password=p@ss",
+    "postgresql://::1/db?password=p@ss",
+    # An `@` typed for a `=`: the host read is `require&password=secret`.
+    "postgresql://h:${PORT}/db?sslmode@require&password=secret",
 ]
 _AT_WITHOUT_A_USERINFO_IDS = [
     "user-too",
@@ -2685,6 +2700,17 @@ _AT_WITHOUT_A_USERINFO_IDS = [
     "encoded-name",
     "no-secret",
     "in-database",
+    "driver-in-scheme",
+    "ipv6-in-database",
+    "bare-flag",
+    "bare-flag-no-port",
+    "port-unset",
+    "port-unset-password-after",
+    "host-list",
+    "empty-port",
+    "signed-port",
+    "ipv6-no-brackets",
+    "at-for-equals",
 ]
 
 
@@ -2712,14 +2738,17 @@ _TRUSTED = [
     (_url_with("/ab"), "host.example:5432/db", "no /ab", "no ***"),
     (_url_with("?ab"), "host.example:5432/db", "no ?ab", "no ***"),
     (_url_with("12345"), "host.example:5432/db", "no 12345", "no ***"),
+    # A `=` with no `?` in front of it begins no query.
+    (_url_with("a=b"), "host.example:5432/db", "no a=b", "no ***"),
     # What reads as a netloc and a path is asked at the URL's start only.
     (_url_with("a://b/c"), "host.example:5432/db", "no a://b/c", "no ***"),
     # No userinfo was read, so a netloc with a path behind it is just that.
     ("postgresql://h.example:5432/db", "h.example:5432/db", "no pw", "no pw"),
     ("postgresql://h/db?password=p@ss", "h:None/db", "no p@ss", "no ***"),
-    # A `?` in a password, not behind digits.
+    # A `?` in a password, not behind digits, with no `=` before the `@` and a
+    # query of its own behind it.
     (
-        "postgresql://usr:a?b@host.example:5432/db?password=x",
+        "postgresql://usr:a?b@host.example:5432/db?password=x&sslmode=require",
         "host.example:5432/db",
         "no a?b",
         "no ***",
@@ -2741,6 +2770,7 @@ _TRUSTED = [
         "opens-with-slash",
         "opens-with-question",
         "digits",
+        "equals",
         "holds-a-scheme",
         "no-userinfo",
         "query-no-port",
@@ -2784,6 +2814,16 @@ _ACCEPTED_COSTS = [
         "postgresql://us%3Fer:pw@db.invalid:5432/postgres",
         "db.invalid:5432/postgres",
     ),
+    (
+        "postgresql://usr:a?x=b@db.invalid:5432/postgres",
+        "postgresql://usr:a%3Fx=b@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://usr:a?b@db.invalid:5432/p&q",
+        "postgresql://usr:a%3Fb@db.invalid:5432/p&q",
+        "db.invalid:5432/p&q",
+    ),
 ]
 _ACCEPTED_COST_IDS = [
     "at-in-username",
@@ -2791,6 +2831,8 @@ _ACCEPTED_COST_IDS = [
     "digits-slash",
     "digits-question",
     "question-in-username",
+    "question-then-equals",
+    "question-then-ampersand",
 ]
 
 
@@ -2857,17 +2899,25 @@ def test_accepted_gap_an_at_in_a_password_with_no_host_logs_its_tail(
 
 
 @pytest.mark.parametrize(
-    "raw",
-    ["postgresql://h:/db?password=p@ss", "postgresql://::1/db?password=p@ss"],
-    ids=["empty-port", "ipv6-no-brackets"],
+    "raw,target",
+    [
+        ("postgresql://h:/d@b", "b:None/None"),
+        ("postgresql://h:${PORT}/d@b", "b:None/None"),
+        ("postgresql://::1/d@b", "b:None/None"),
+        # A `&` typed for the `?`: here the text logged is the password's.
+        ("postgresql://h:/db&password=p@ss", "ss:None/None"),
+    ],
+    ids=["empty-port", "port-unset", "ipv6-no-brackets", "ampersand-for-question"],
 )
-def test_accepted_gap_a_netloc_that_is_not_a_host_and_a_port(db_url, raw):
+def test_accepted_gap_a_netloc_that_is_not_a_host_and_a_port(db_url, raw, target):
     """
-    **Accepted** (#566): with no userinfo, these read as a password that opens
-    with a ``/`` or a ``:``, so the text behind the ``@`` is logged as the host.
+    **Accepted** (#566): with no userinfo and no query begun at the ``@``, these
+    read as a password that opens with a ``/`` or a ``:``, so the text behind the
+    ``@`` is logged as the host, and Alembic goes on with it.
     """
     db_url(raw)
-    assert safe_target() == "ss:None/None"
+    assert safe_target() == target
+    assert engine_module.refuse_untrusted_url(raw) is None
 
 
 @pytest.mark.parametrize(

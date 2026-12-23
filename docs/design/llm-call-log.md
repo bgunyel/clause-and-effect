@@ -1585,8 +1585,11 @@ the drivers are not handed is stripped too. Letter case is not relaxed.
 **An untrusted `DB_URL` is not described and not quoted around**
 ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)). A non-empty
 one is untrusted when `make_url` rejects it, when it holds more than one literal
-`@`, or when a userinfo was read out of text that reads as a host, perhaps with
-a port in digits, and a `/` or a `?` behind it. `safe_target()` then returns
+`@`, or when a userinfo was read and either of two signs says there may be
+none: the text reads as a host, perhaps with a port in digits, and a `/` or a
+`?` behind it; or a query had already begun at the `@`, a `?` with a `=` between
+it and the `@`, or with a `&` behind the `@` and no new `?` before that.
+`safe_target()` then returns
 `<unparseable DB_URL>`, `redact()` withholds the whole message as `<message
 withheld: DB_URL may not be read as written, so it cannot be redacted; a
 literal @ in it must be written %40, and a / or ? in its username or password
@@ -1594,7 +1597,7 @@ literal @ in it must be written %40, and a / or ? in its username or password
 One helper, `_trusted_url` in `src/db/engine.py`, holds the rule for all three.
 Whether the call log connects is not changed: the engines still try the URL.
 
-The three conditions are there because each misses what the next catches. A
+The conditions are there because each misses what the others catch. A
 rejected URL's parse error quotes a part of the password
 (`postgresql://user:hunter2`, the host missing). An unescaped `@` in the
 password can parse, with the password's tail read as the host, and that host
@@ -1603,10 +1606,16 @@ enough where there is no userinfo: `make_url` lets a password run on over a `/`
 and a `?`, so it takes the host and the port for a username and a password, and
 what follows the `@` for the host. Of
 `h:5432/db?application_name=a@b&password=secret` the host read is
-`b&password=secret`. The third condition asks about that misreading and not
-about what the query names. Asking for a `password` named there, as the rule
-first did, logs the tail of an `sslpassword` and lets a migration use the wrong
-host (review of [#586](https://github.com/bgunyel/clause-and-effect/pull/586)).
+`b&password=secret`. The two signs ask about that misreading and not about what
+the query names: asking for a `password` named there, as the rule first did,
+logs the tail of an `sslpassword` and lets a migration use the wrong host.
+**Neither sign does without the other.** `h:5432/d@b` has no query to have
+begun. `h:${PORT}/db?password=p@ss`, the port never substituted, has no netloc
+that reads well, and the sign of the netloc alone logged `ss` there, and the
+whole password with an `@` in an earlier parameter (both from the review of
+[#586](https://github.com/bgunyel/clause-and-effect/pull/586)). The `&` is for
+an `@` typed for a `=`: of `h:${PORT}/db?sslmode@require&password=secret` the
+host read is `require&password=secret`.
 
 **What that gives up**, each a URL that parses as meant and is untrusted all the
 same, and each trusted once that character is percent-encoded:
@@ -1617,7 +1626,10 @@ same, and each trusted once that character is percent-encoded:
 - a password that opens with digits and then a `/` or a `?`:
   `usr:12/secret@h/db` is also how a host `usr`, a port `12` and a database
   `secret@h/db` are written;
-- a username holding a `?`, which is also how a query starts.
+- a username holding a `?`, which is also how a query starts;
+- a password holding a `?` with a `=` after it, `usr:a?x=b@h/db`, or with a `&`
+  behind the `@` and no `?` before it, `usr:a?b@h/p&q`, which is how a query
+  goes on.
 
 The call log still connects with these and loses the target and the message from
 its lines. **Alembic refuses them, so there the rule stops a URL that works.**
@@ -1634,10 +1646,11 @@ a URL that means what it reads as:
   `postgresql://user:hun@ter2` reads as password `hun`, host `ter2`, so the
   password's tail is logged as the target;
 - with no userinfo and one `@`, a netloc other than a host, or a host and a port
-  in digits, such as one with an empty port or an IPv6 address with no brackets:
-  `h:/db?password=p@ss` reads as username `h`, password `/db?password=p`, host
-  `ss`, so the password's tail is logged as the target. It is also how a
-  password that opens with a `/` is written;
+  in digits (an empty port, a `${PORT}` never substituted, a list of hosts, an
+  IPv6 address with no brackets), and no query begun at the `@`: `h:/d@b` reads
+  as host `b`, so what follows the `@` is logged as the target and Alembic goes
+  on with that host. In a database name that is no password. It is one where a
+  `&` was typed for the `?`: `h:/db&password=p@ss` logs `ss`;
 - an unescaped `&` ends a query's password early, and what follows is read as
   another parameter. Of `?password=ab&cd` the password read is `ab`; `cd`,
   having no `=`, is dropped, so no driver is handed it, and it stays where a

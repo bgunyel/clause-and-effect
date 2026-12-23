@@ -258,6 +258,9 @@ def raw_url() -> str:
 # The start of a URL that reads as a netloc, a host and perhaps a port in
 # digits, with a path or a query behind it. See _trusted_url().
 _NETLOC_AND_BEYOND = re.compile(r"[\w+]+://(?:\[[^\]]*\]|[^:@]*)(?::\d+)?[/?]")
+# A query that had already begun at the `@`: a `=` stands between its `?` and
+# the `@`, or it runs on behind the `@` to a `&` with no new `?` before that.
+_QUERY_OVER_THE_AT = re.compile(r"\?[^@]*(?:=[^@]*@|@[^?]*&)")
 
 
 def _trusted_url(raw: str) -> URL | None:
@@ -276,16 +279,25 @@ def _trusted_url(raw: str) -> URL | None:
       ends the password early, and the rest of it is read as the host. Asking
       whether the parsed host holds an ``@``, as #566 first proposed, is too
       narrow: of ``user:hun@ter2/x@host`` the host read is ``ter2``.
-    - :func:`make_url` read a userinfo out of text that reads as a netloc with
-      a path or a query behind it. Its pattern lets a password run on over a
-      ``/`` and a ``?``, so where there is no userinfo, one ``@`` in the query
-      or the database name makes it take the host and the port for a username
-      and a password, and what follows the ``@`` for the host: of
-      ``h:5432/db?application_name=a@b&password=secret`` the host read is
-      ``b&password=secret``. **The clause asks about that misreading, not about
-      what the query names**: an ``sslpassword`` holding an ``@`` puts its tail
-      in the host the same way, and ``h:5432/d@b``, with no query at all,
-      sends a migration to host ``b``.
+    - :func:`make_url` read a userinfo where the text says there may be none.
+      Its pattern lets a password run on over a ``/`` and a ``?``, so with no
+      userinfo, one ``@`` in the query or the database name makes it take the
+      host and the port for a username and a password, and what follows the
+      ``@`` for the host: of ``h:5432/db?application_name=a@b&password=secret``
+      the host read is ``b&password=secret``. **The clauses ask about that
+      misreading, not about what the query names**: an ``sslpassword`` holding
+      an ``@`` puts its tail in the host the same way. Two signs are asked for,
+      because each misses what the other catches:
+
+      - the text reads as a netloc, a host and perhaps a port in digits, with a
+        path or a query behind it. ``h:5432/d@b``, with no query at all, sends
+        a migration to host ``b``;
+      - a query had already begun at the ``@``: a ``=`` stands before it, or a
+        ``&`` behind it with no new ``?``. This needs no netloc that reads
+        well: of ``h:${PORT}/db?password=p@ss``, the port never substituted,
+        the host read is ``ss``, and of
+        ``h:${PORT}/db?sslmode@require&password=secret`` it is
+        ``require&password=secret``.
     """
     if raw.count("@") > 1:
         return None
@@ -293,7 +305,9 @@ def _trusted_url(raw: str) -> URL | None:
         url = make_url(raw)
     except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
         return None
-    if url.username is not None and _NETLOC_AND_BEYOND.match(raw):
+    if url.username is not None and (
+        _NETLOC_AND_BEYOND.match(raw) or _QUERY_OVER_THE_AT.search(raw)
+    ):
         return None
     return url
 
@@ -493,8 +507,10 @@ def redact(message: object) -> str:
     password. :func:`safe_target` then names nothing either, and
     :func:`refuse_untrusted_url` stops a migration. A non-empty ``DB_URL`` is
     untrusted when :func:`make_url` rejects it, when it holds more than one
-    literal ``@``, or when a userinfo was read out of text that reads as a host,
-    perhaps with a port in digits, and a ``/`` or a ``?`` behind it
+    literal ``@``, or when a userinfo was read and either the text reads as a
+    host, perhaps with a port in digits, and a ``/`` or a ``?`` behind it, or a
+    query had already begun at the ``@``: a ``?`` with a ``=`` between it and
+    the ``@``, or with a ``&`` behind the ``@`` and no new ``?`` before that
     (:func:`_trusted_url` says why each). Whether the call log connects is not
     changed: the engines still try the URL.
 
@@ -506,7 +522,10 @@ def redact(message: object) -> str:
     - a password that opens with digits and then a ``/`` or a ``?``:
       ``usr:12/secret@h/db`` is also how a host ``usr``, a port ``12`` and a
       database ``secret@h/db`` are written;
-    - a username holding a ``?``, which is also how a query starts.
+    - a username holding a ``?``, which is also how a query starts;
+    - a password holding a ``?`` with a ``=`` after it (``usr:a?x=b@h/db``), or
+      with a ``&`` behind the ``@`` and no ``?`` before it (``usr:a?b@h/p&q``),
+      which is how a query goes on.
 
     The call log loses the target and the message from its lines, and Alembic
     refuses the URL, so there this stops one that works.
@@ -523,10 +542,12 @@ def redact(message: object) -> str:
       ``postgresql://user:hun@ter2`` reads as password ``hun``, host ``ter2``,
       so the password's tail is logged as the target;
     - with no userinfo and one ``@``, a netloc other than a host, or a host and
-      a port in digits, such as one with an empty port or an IPv6 address with
-      no brackets: ``h:/db?password=p@ss`` reads as username ``h``, password
-      ``/db?password=p``, host ``ss``, so the password's tail is logged as the
-      target. It is also how a password that opens with a ``/`` is written;
+      a port in digits (an empty port, a ``${PORT}`` never substituted, a list
+      of hosts, an IPv6 address with no brackets), and no query begun at the
+      ``@``: ``h:/d@b`` reads as host ``b``, so what follows the ``@`` is logged
+      as the target and Alembic goes on with that host. In a database name that
+      is no password. It is one where a ``&`` was typed for the ``?``:
+      ``h:/db&password=p@ss`` logs ``ss``;
     - an unescaped ``&`` ends a query's password early, and what follows is
       read as another parameter. Of ``?password=ab&cd`` the password read is
       ``ab``; ``cd``, having no ``=``, is dropped, so no driver is handed it,
