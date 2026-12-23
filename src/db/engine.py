@@ -255,8 +255,9 @@ def raw_url() -> str:
     return get_settings().DB_URL.get_secret_value().strip()
 
 
-# A `password` named in a URL's query. See _trusted_url().
-_PASSWORD_PARAMETER = re.compile(r"[?&]password=")
+# The start of a URL that reads as a netloc, a host and perhaps a port in
+# digits, with a path or a query behind it. See _trusted_url().
+_NETLOC_AND_BEYOND = re.compile(r"[\w+]+://(?:\[[^\]]*\]|[^:@]*)(?::\d+)?[/?]")
 
 
 def _trusted_url(raw: str) -> URL | None:
@@ -275,23 +276,26 @@ def _trusted_url(raw: str) -> URL | None:
       ends the password early, and the rest of it is read as the host. Asking
       whether the parsed host holds an ``@``, as #566 first proposed, is too
       narrow: of ``user:hun@ter2/x@host`` the host read is ``ter2``.
-    - It holds one, with a ``?`` in front of it, and names a ``password`` in its
-      query (the second comment on #566). With no userinfo and a port,
-      :func:`make_url` takes all that stands before the ``@`` for the username
-      and the password, the ``?`` and the query with it, and what follows for
-      the host: of ``h:5432/db?application_name=a@b&password=secret`` the host
-      read is ``b&password=secret``. Without a ``password`` named, what follows
-      the ``@`` holds none, and the URL is left trusted.
+    - :func:`make_url` read a userinfo out of text that reads as a netloc with
+      a path or a query behind it. Its pattern lets a password run on over a
+      ``/`` and a ``?``, so where there is no userinfo, one ``@`` in the query
+      or the database name makes it take the host and the port for a username
+      and a password, and what follows the ``@`` for the host: of
+      ``h:5432/db?application_name=a@b&password=secret`` the host read is
+      ``b&password=secret``. **The clause asks about that misreading, not about
+      what the query names**: an ``sslpassword`` holding an ``@`` puts its tail
+      in the host the same way, and ``h:5432/d@b``, with no query at all,
+      sends a migration to host ``b``.
     """
-    at = raw.find("@")
-    if raw.count("@") > 1 or (
-        at >= 0 and "?" in raw[:at] and _PASSWORD_PARAMETER.search(raw)
-    ):
+    if raw.count("@") > 1:
         return None
     try:
-        return make_url(raw)
+        url = make_url(raw)
     except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
         return None
+    if url.username is not None and _NETLOC_AND_BEYOND.match(raw):
+        return None
+    return url
 
 
 def refuse_untrusted_url(raw: str) -> None:
@@ -308,8 +312,9 @@ def refuse_untrusted_url(raw: str) -> None:
     if _trusted_url(raw) is None:
         raise SystemExit(
             "DB_URL may not be read as written, so alembic will not use it, and "
-            "nothing of it is shown here. Check that it names a host, and write "
-            "a literal @ in it as %40."
+            "nothing of it is shown here. Check that it names a host, write a "
+            "literal @ in it as %40, and a / or ? in its username or password "
+            "as %2F or %3F."
         )
 
 
@@ -488,20 +493,23 @@ def redact(message: object) -> str:
     password. :func:`safe_target` then names nothing either, and
     :func:`refuse_untrusted_url` stops a migration. A non-empty ``DB_URL`` is
     untrusted when :func:`make_url` rejects it, when it holds more than one
-    literal ``@``, or when it holds one with a ``?`` in front of it and names a
-    ``password`` in its query (:func:`_trusted_url` says why each). That name is
-    looked for as written, so ``sslpassword``, or ``password`` percent-encoded,
-    does not count. Whether the call log connects is not changed: the engines
-    still try the URL.
+    literal ``@``, or when a userinfo was read out of text that reads as a host,
+    perhaps with a port in digits, and a ``/`` or a ``?`` behind it
+    (:func:`_trusted_url` says why each). Whether the call log connects is not
+    changed: the engines still try the URL.
 
     **What that gives up**, each a URL that parses as meant and is untrusted all
-    the same, and each trusted with the ``@``, or the ``?``, percent-encoded: a
-    literal ``@`` in the username (``user@server:pw@host``) or after the host
-    (``…/db?application_name=a@b``); ``h/db?password=p@ss``, which with no port
-    is read right; and ``usr:a?b@h/db?password=x``, where the remedy is ``%3F``
-    and the placeholders, which name only ``%40``, do not say so. The call log
-    loses the target and the message from its lines, and Alembic refuses the
-    URL, so there this stops one that works.
+    the same, and each trusted once that character is percent-encoded:
+
+    - a literal ``@`` in the username (``user@server:pw@host``), or one after
+      the host of a URL with a userinfo (``…/db?application_name=a@b``);
+    - a password that opens with digits and then a ``/`` or a ``?``:
+      ``usr:12/secret@h/db`` is also how a host ``usr``, a port ``12`` and a
+      database ``secret@h/db`` are written;
+    - a username holding a ``?``, which is also how a query starts.
+
+    The call log loses the target and the message from its lines, and Alembic
+    refuses the URL, so there this stops one that works.
 
     **What it does not see**, accepted because nothing in the text tells these
     from a URL that means what it reads as, each pinned by a test:
@@ -514,13 +522,18 @@ def redact(message: object) -> str:
     - with the host missing, a password holding one ``@``:
       ``postgresql://user:hun@ter2`` reads as password ``hun``, host ``ter2``,
       so the password's tail is logged as the target;
+    - with no userinfo and one ``@``, a netloc other than a host, or a host and
+      a port in digits, such as one with an empty port or an IPv6 address with
+      no brackets: ``h:/db?password=p@ss`` reads as username ``h``, password
+      ``/db?password=p``, host ``ss``, so the password's tail is logged as the
+      target. It is also how a password that opens with a ``/`` is written;
     - an unescaped ``&`` ends a query's password early, and what follows is
       read as another parameter. Of ``?password=ab&cd`` the password read is
       ``ab``; ``cd``, having no ``=``, is dropped, so no driver is handed it,
       and it stays where a message quotes the URL rewritten. Of
-      ``?password=ab&cd=1`` the driver is handed ``cd``, and asyncpg names it
-      in the error the warm-up logs. Written ``%26`` the whole of it is
-      stripped.
+      ``?password=ab&cd=1`` the driver is handed ``cd``, and both warm-ups log
+      an error that names it, the sync one where the host resolves. Written
+      ``%26`` the whole of it is stripped.
 
     **One more is open, and this rule does not cover it** (#585): an unescaped
     ``/`` in the username ends the netloc early, so of
@@ -554,7 +567,8 @@ def redact(message: object) -> str:
             if url is None:
                 return (
                     "<message withheld: DB_URL may not be read as written, so it "
-                    "cannot be redacted; a literal @ in it must be written %40>"
+                    "cannot be redacted; a literal @ in it must be written %40, "
+                    "and a / or ? in its username or password %2F or %3F>"
                 )
             secrets = _secrets(raw, url)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
