@@ -100,7 +100,7 @@ the strict standard, in exchange for a share of 6.5 seconds.
 Trap 6: **``DB_URL`` is a secret and contains a password.** It is never logged.
 Every message here names :func:`safe_target` — host, port and database — and
 every exception is passed through :func:`redact` before it reaches a log line,
-because connection errors are fond of quoting the DSN they failed on. The
+because a connection error may quote the DSN it failed on. The
 same function keeps a statement's bound values out of the line (#464), with
 both engines built with ``hide_parameters=True`` as its first half.
 """
@@ -284,7 +284,7 @@ def redact(message: object) -> str:
     Strip the password, the URL carrying it, and the statement's bound values
     out of ``message``.
 
-    Trap 6. Driver-level connection errors quote the DSN they failed on, and a
+    Trap 6. A driver-level connection error may quote the DSN it failed on, and a
     ``SecretStr`` protects the value in *our* code without protecting it in a
     library's exception text. Applied to every exception this module logs, and
     public because the repository layer logs the same class of exception from
@@ -404,14 +404,15 @@ def redact(message: object) -> str:
     are stripped, though the drivers are handed only the query's.
 
     **And in every spelling of it**: each character written as itself or as its
-    percent-encoded UTF-8 bytes, hex digits in either case, in any mixture, and
-    a space also as ``+``. The URL as configured becomes ``<DB_URL>`` and every
+    percent-encoded UTF-8 bytes (an environment variable's undecodable byte as
+    that byte), hex digits in either case, in any mixture, and a space also as
+    ``+``. The URL as configured becomes ``<DB_URL>`` and every
     spelling of a password ``***``; matches that overlap are replaced as one, so
     no piece of one is left. No driver error has been captured quoting the
-    password in any spelling but the decoded one [NEEDS OBSERVATION], which is
-    what SQLAlchemy hands both drivers. Some of the others are what it writes
-    when it renders a URL with its password, which no product, script or
-    migration code here asks of it.
+    password, in any spelling [NEEDS OBSERVATION]. SQLAlchemy hands both drivers
+    the decoded one. Some of the others are what it writes when it renders a URL
+    with its password, which no product, script or migration code here asks of
+    it.
 
     **The accepted over-matching**, each a few characters of a log line: a
     password with a space also strips the same text with ``+``; one that itself
@@ -489,14 +490,19 @@ def _spellings(password: str) -> str:
 
     The encoded form is tried first, so that where ``%`` is a character of the
     password, ``%25`` is read whole and not as a ``%`` with two characters left
-    over. ``surrogatepass``, because an environment variable's undecodable byte
-    arrives as a lone surrogate, which plain UTF-8 refuses to encode.
+    over.
+
+    **An environment variable's undecodable byte arrives as a lone surrogate**,
+    ``0xFF`` as ``U+DCFF``, which plain UTF-8 refuses to encode. It is
+    percent-encoded as the byte it was, ``%FF``, which ``surrogateescape``
+    gives back. Only ``U+DC80`` to ``U+DCFF`` stand for a byte, and
+    ``surrogateescape`` refuses every other lone surrogate: those take
+    ``surrogatepass``, so that the pattern is still built.
     """
     pattern = []
     for char in password:
-        encoded = "".join(
-            f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass")
-        )
+        errors = "surrogateescape" if "\udc80" <= char <= "\udcff" else "surrogatepass"
+        encoded = "".join(f"%{byte:02X}" for byte in char.encode("utf-8", errors))
         written = [f"(?i:{encoded})", re.escape(char)]
         if char == " ":
             written.append(re.escape("+"))

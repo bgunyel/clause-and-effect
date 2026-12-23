@@ -1565,13 +1565,15 @@ the number that matters, and it is never suppressed. Bertan's call,
 **What `redact` strips as a password**
 ([#565](https://github.com/bgunyel/clause-and-effect/issues/565)) is the
 userinfo one and every value of a `password` query parameter, in every
-spelling: each character as itself or as its percent-encoded UTF-8 bytes, hex
-in either case, in any mixture, and a space also as `+`. No driver error has
-been captured quoting the password in any spelling but the decoded one
-`[NEEDS OBSERVATION]`. It over-matches, by a few characters of a line: a
-password with a space also strips the same text with `+`, one that itself looks
-encoded is stripped as it reads and as it encodes, and a userinfo password the
-drivers are not handed is stripped too. Letter case is not relaxed.
+spelling: each character as itself or as its percent-encoded UTF-8 bytes (an
+environment variable's undecodable byte as that byte), hex in either case, in
+any mixture, and a space also as `+`. A byte the URL itself percent-encodes and
+that is not UTF-8 is the exception: it is matched as written only inside the URL
+as configured. No driver error has been captured quoting the password, in any
+spelling `[NEEDS OBSERVATION]`. It over-matches, by a few characters of a line:
+a password with a space also strips the same text with `+`, one that itself
+looks encoded is stripped as it reads and as it encodes, and a userinfo password
+the drivers are not handed is stripped too. Letter case is not relaxed.
 
 The model call's own failure path withholds an unrenderable message the same
 way; its `error_message` is otherwise unredacted. See §*Schema*
@@ -3054,8 +3056,8 @@ someone inspects the table and finds fixture data in it, which is why the
 argument that it was already covered was worth checking rather than accepting.
 
 **6. `DB_URL` is a secret** and contains a password. It is a `SecretStr`, and it
-must not reach a log line, an exception message or a committed report. Connection
-errors love to quote the URL; log host and database name only.
+must not reach a log line, an exception message or a committed report. A
+connection error may quote the URL; log host and database name only.
 
 **7. `llm_server`, `requested_provider` and `served_provider` are three columns
 for a reason, and two of them can hold the same word.** Once providers are pinned

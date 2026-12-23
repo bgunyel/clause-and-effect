@@ -773,7 +773,7 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
     """
-    Trap 6. Driver connection errors quote the DSN they failed on, and the
+    Trap 6. A driver's connection error may quote the DSN it failed on, and the
     failure is unrecoverable once written: it is in the log file whether or not
     it is in the code.
     """

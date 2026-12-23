@@ -2307,9 +2307,10 @@ def test_neither_engine_disables_the_prepared_statement_cache(db_url, monkeypatc
 # Every spelling of the password (#565)
 #
 # **SYNTHETIC, every message here: no driver error has been captured quoting the
-# password in any of these spellings but the decoded one.** The spellings are
-# the ones `make_url` and `URL.render_as_string` were measured to produce or to
-# accept (SQLAlchemy 2.1.10), written out. The credentials are made up.
+# password, in any spelling.** The spellings are the ones `make_url` and
+# `URL.render_as_string` were measured to produce or to accept (SQLAlchemy
+# 2.1.10), written out; an undecodable byte's are not, and its test says where
+# they come from. The credentials are made up.
 # --------------------------------------------------------------------------
 
 
@@ -2484,11 +2485,47 @@ def test_redact_reads_a_spelling_as_written(db_url, raw, message, expected):
     assert engine_module.redact(message) == expected
 
 
-def test_redact_strips_a_password_holding_a_byte_that_is_not_utf8(db_url):
+@pytest.mark.parametrize(
+    "raw",
+    [_url_with("se\udcffret"), _url_with_query("password=se\udcffret")],
+    ids=["userinfo", "query"],
+)
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("rejected se\udcffret", "rejected ***"),
+        ("rejected se%FFret", "rejected ***"),
+        ("rejected se%ffret", "rejected ***"),
+        # What is given up: the surrogate's own three bytes spell no byte of it.
+        ("rejected se%ED%B3%BFret", "rejected se%ED%B3%BFret"),
+    ],
+    ids=["as-itself", "upper-hex", "lower-hex", "the-surrogates-bytes"],
+)
+def test_redact_reads_an_undecodable_byte_as_that_byte(db_url, raw, message, expected):
     """
-    An environment variable's undecodable byte arrives as a lone surrogate,
-    which plain UTF-8 cannot encode: the pattern must still be built, or every
-    message is withheld as though the URL could not be read.
+    An environment variable's byte 0xFF arrives as the lone surrogate U+DCFF, and
+    ``quote(..., errors="surrogateescape")`` writes it back as ``%FF``. SQLAlchemy
+    does not: rendering that URL with its password raises.
     """
-    db_url(_url_with("se\udcffret"))
-    assert engine_module.redact("rejected se\udcffret") == "rejected ***"
+    db_url(raw)
+    assert engine_module.redact(message) == expected
+
+
+@pytest.mark.parametrize(
+    "raw,message,expected",
+    [
+        # The first byte a surrogate can stand for; the last is above.
+        (_url_with("se\udc80ret"), "rejected se%80ret", "rejected ***"),
+        # Either side of that range stands for no byte, and the pattern must
+        # still be built, or every message is withheld as though the URL could
+        # not be read.
+        (_url_with("se\udc7fret"), "rejected se\udc7fret, seret", "rejected ***, seret"),
+        (_url_with("se\udd00ret"), "rejected se\udd00ret, seret", "rejected ***, seret"),
+    ],
+    ids=["first-byte", "below-the-range", "above-the-range"],
+)
+def test_redact_strips_a_password_holding_a_lone_surrogate(
+    db_url, raw, message, expected
+):
+    db_url(raw)
+    assert engine_module.redact(message) == expected
