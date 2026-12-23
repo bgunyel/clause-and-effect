@@ -1558,12 +1558,13 @@ defect is also what makes the gate raise, and its count asked for both
 that cannot be rendered, from an exception whose `__str__` raises, is withheld
 too: `redact` does not raise on it, so neither does the repository's failure
 path or the warm-up
-([#493](https://github.com/bgunyel/clause-and-effect/issues/493)). The model
-call's own failure path follows the same rule; see the `error_message` row of
-§*Schema* and the paragraph under the table
-([#563](https://github.com/bgunyel/clause-and-effect/issues/563)). The total is
+([#493](https://github.com/bgunyel/clause-and-effect/issues/493)). The total is
 the number that matters, and it is never suppressed. Bertan's call,
 2026-08-26.
+
+The model call's own failure path withholds an unrenderable message the same
+way; its `error_message` is otherwise unredacted. See §*Schema*
+([#563](https://github.com/bgunyel/clause-and-effect/issues/563)).
 
 **Every failed read is a warning with its own message**
 ([#546](https://github.com/bgunyel/clause-and-effect/issues/546)). One exception

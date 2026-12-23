@@ -1004,10 +1004,11 @@ def test_a_failure_that_cannot_be_rendered_comes_out_itself_and_has_its_row(
     wrapper, monkeypatch, handler
 ):
     """
-    A bare ``str(exc)`` in the handler raised out of it before the ``raise``
-    below was reached, so the caller got the renderer's ``ValueError`` and the
-    call had no row. The row's text is the placeholder: null is what an ``OK``
-    row holds, and an empty string is what an exception with no message stores.
+    A bare ``str(exc)`` raised out of the wrapper's handler before the
+    handler's ``raise`` was reached, so the caller got the renderer's
+    ``ValueError`` and the call had no row. The row's text is the placeholder:
+    null is what an ``OK`` row holds, and an empty string is what an exception
+    with no message stores.
     """
     inject, status, error_type = UNPRINTABLE_FAILURES[handler]
     runnable, raised = inject(monkeypatch)
