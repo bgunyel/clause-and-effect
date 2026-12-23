@@ -756,10 +756,10 @@ def test_a_short_pass_is_the_last(flavour):
 @pytest.mark.parametrize(
     ("unconfirmed", "reason"),
     [
-        (False, "a pass's writes did not land"),
+        (False, "a pass failed on both its tries and is counted as not written"),
         (True, "a pass's commit was not confirmed, so the pass may have landed"),
     ],
-    ids=["rolled-back", "commit-unconfirmed"],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
 )
 def test_a_pass_reported_lost_ends_the_sweep_and_says_which_way(
     flavour, caplog, unconfirmed, reason
@@ -770,7 +770,9 @@ def test_a_pass_reported_lost_ends_the_sweep_and_says_which_way(
     the same way; the sweep stops and says so. A pass whose commit was not
     confirmed (#465) stops it too, though its next pass may well land. Both
     report 0 written, and until #511 both got one reason; the line now names
-    which. The counts are of what was committed, so neither counts an outcome.
+    which. The first does not say *rolled back*: a retry whose commit lost its
+    acknowledgement gets it too, and may have landed. The counts are of what
+    was committed, so neither counts an outcome.
     """
     first = full_pass("a")
     endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})
@@ -1627,9 +1629,16 @@ def losing_command(monkeypatch):
     LEDGER.reset()
 
 
-@pytest.mark.parametrize("unconfirmed", [False, True], ids=["rolled-back", "commit-unconfirmed"])
+@pytest.mark.parametrize(
+    ("unconfirmed", "reason"),
+    [
+        (False, "a pass failed on both its tries and is counted as not written"),
+        (True, "a pass's commit was not confirmed, so the pass may have landed"),
+    ],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
+)
 def test_a_pass_the_sweep_stopped_on_is_not_reported_again_as_unaccounted(
-    losing_command, caplog, unconfirmed
+    losing_command, caplog, unconfirmed, reason
 ):
     """
     #511: the lost pass's failure is in the ledger and the sweep's ``Stopped:``
@@ -1639,7 +1648,7 @@ def test_a_pass_the_sweep_stopped_on_is_not_reported_again_as_unaccounted(
     with caplog.at_level(logging.INFO):
         assert losing_command(unconfirmed=unconfirmed, unnamed=False) == 1
 
-    assert "Stopped: a pass's" in caplog.text
+    assert f"Stopped: {reason}." in caplog.text
     assert "does not account for" not in caplog.text
 
 

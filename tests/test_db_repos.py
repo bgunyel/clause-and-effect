@@ -1016,13 +1016,14 @@ def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
 
     **The other half of the trade** (#511). A ``COMMIT`` the server itself
     refused gets the same answer: *may have landed*, one failure, no retry,
-    the pass stopped and its rows pending, though nothing applied and a retry
-    would have been safe. No test drives it apart, because nothing tells it
-    apart: routing on SQLSTATE was not taken. The case is practically
-    unreachable here (default isolation level, no deferred constraints),
-    nothing under ``src/`` classifies an exception by SQLSTATE, and an error
-    that carries one can still leave the outcome unknown (class 08, or
-    ``57P01`` in answer to the ``COMMIT``; reasoned, **not measured**).
+    the pass stopped and its rows pending, even where the refusal proves that
+    nothing applied and a retry would have been safe. No test drives it apart,
+    because nothing tells it apart: routing on SQLSTATE was not taken. The
+    case is practically unreachable here (default isolation level, no deferred
+    constraints; read from the code, not measured), nothing under ``src/``
+    classifies an exception by SQLSTATE, and an error that carries one can
+    still leave the outcome unknown (class 08, or ``57P01`` in answer to the
+    ``COMMIT``; reasoned, **not measured**).
     """
     calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
 
@@ -1092,12 +1093,13 @@ def test_a_retry_whose_commit_fails_is_one_failure_and_is_not_said_to_be_unconfi
     enabled_log, monkeypatch, caplog
 ):
     """
-    #511: the retry's own commit loses its acknowledgement, which
-    ``_commit_failed`` and ``enrich_attempts`` both made claims about and no
-    test drove. It is counted once, as a lost pass, with no third try, and
-    neither the line nor the mark that say *it may have landed* (rev-agent-465
-    measured a retry that said it, at PR #510's ``636d9d1``, surviving the
-    suite). It may have landed all the same: ``_commit_failed`` records that.
+    #511: the retry's own commit loses its acknowledgement. It is counted once,
+    as a lost pass, with no third try, and gets neither the line nor the mark
+    that say *it may have landed*. The count was driven already
+    (``test_the_same_failures_that_are_not_interrupts_still_return``); the
+    line was not, and rev-agent-465 measured a retry that said it surviving
+    the suite, at PR #510's ``636d9d1``. It may have landed all the same:
+    ``_commit_failed`` records that.
     """
     calls = transaction(enabled_log, monkeypatch, fail_at={2}, commit_fails_at={2})
 

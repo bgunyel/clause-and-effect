@@ -26,8 +26,10 @@ fetch, or three failed ones, writing nothing wrongly,
 since a stop defers and never stamps. The exception is a pass whose commit
 was not confirmed (#465), which the sweep's line names as one that may have
 landed (#511): a lost acknowledgement need not recur, so the exit's pass may
-well run normally. Its line is the exit's last sweep line, so read the
-command's own line above it for why the command stopped.
+well run normally. A retry whose own commit failed is named as a pass that
+failed on both tries, and need not recur either. The exit's line is the last
+sweep line, so read the command's own line above it for why the command
+stopped.
 
 Exit code 0 when the sweep ran to the end of its working set or its passes,
 1 when the call log is not connected, when the sweep stopped early — no key, an

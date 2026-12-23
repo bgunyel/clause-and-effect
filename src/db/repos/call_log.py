@@ -221,7 +221,8 @@ def _commit_failed(exc: BaseException) -> None:
     apart was not taken:
 
     - the case is practically unreachable here: the sweep runs at the default
-      isolation level and the call log has no deferred constraints;
+      isolation level and the call log has no deferred constraints (read from
+      the code, not measured);
     - nothing under ``src/`` classifies an exception by SQLSTATE today;
     - an error that carries a SQLSTATE can still leave a commit's outcome
       unknown, such as a class-08 connection exception, or ``57P01``
@@ -234,7 +235,9 @@ def _commit_failed(exc: BaseException) -> None:
     the commit apart would need ``all_executed`` a second time for a pass
     already reported lost either way (#465 put it out of scope, and #511 kept
     it so). **What that gives up:** such a pass may have landed, and its
-    ``Stopped:`` line says its writes did not.
+    ``Stopped:`` line does not say so. It says the pass failed on both tries,
+    which claims no rollback, and so a pass that did roll back is not called
+    one either.
 
     Counted in a ``finally``, so that a Ctrl-C during the log write does not
     leave the failure it announces uncounted (#526).
@@ -461,10 +464,11 @@ class AsyncCallLog:
         counted as one failure and not retried, so the pass stops and its rows
         stay pending, though the refusal may have proved that nothing applied.
         Routing on SQLSTATE was not taken: the case is practically unreachable
-        here (default isolation level, no deferred constraints), nothing under
-        ``src/`` classifies an exception by SQLSTATE, and an error that carries
-        one can still leave the outcome unknown (class 08, or ``57P01`` in
-        answer to the ``COMMIT``; reasoned, **not measured**).
+        here (default isolation level, no deferred constraints; read from the
+        code, not measured), nothing under ``src/`` classifies an exception by
+        SQLSTATE, and an error that carries one can still leave the outcome
+        unknown (class 08, or ``57P01`` in answer to the ``COMMIT``; reasoned,
+        **not measured**).
 
         **A pass interrupted in either transaction is one failure too, and
         propagates** (#526): never retried. At the first try's commit it is
@@ -847,10 +851,10 @@ class SyncCallLog:
         so the pass stops and its rows stay pending, though the refusal may
         have proved that nothing applied. Routing on SQLSTATE was not taken:
         the case is practically unreachable here (default isolation level, no
-        deferred constraints), nothing under ``src/`` classifies an exception
-        by SQLSTATE, and an error that carries one can still leave the outcome
-        unknown (class 08, or ``57P01`` in answer to the ``COMMIT``; reasoned,
-        **not measured**).
+        deferred constraints; read from the code, not measured), nothing under
+        ``src/`` classifies an exception by SQLSTATE, and an error that carries
+        one can still leave the outcome unknown (class 08, or ``57P01`` in
+        answer to the ``COMMIT``; reasoned, **not measured**).
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)

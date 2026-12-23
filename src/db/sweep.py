@@ -152,16 +152,17 @@ and wins any dispute with a promoted column (#18).
 
 **One transaction per pass, all or nothing** (``enrich_attempts``). A pass
 the repository reports as landing nothing ends the sweep, and ``stopped`` says
-which of two it was (#511). One whose writes did not land: with every refusal
-of one row's write set aside, what is left is the database itself, and the
-next pass would fail alike. And one whose commit was not confirmed (#465): its
-acknowledgement was lost, which need not recur, so the next pass may well
-land; it stops the sweep all the same, and its line says the pass may have
-landed. The retry's own failed commit is named the first way, though it may
-have landed too (``_commit_failed``). Interrupted before its commit — a Ctrl-C
-at exit — the open transaction is never committed, and the sweep degrades to
-*run it again*, never to a biased sample: the sweep is exhaustive, and a row it
-did not finish is one it did not touch. Interrupted at the commit, it is the
+which of two it was (#511). One that failed on both its tries: with every
+refusal of one row's write set aside, what is left is the database itself, and
+the next pass would fail alike. And one whose first commit was not confirmed
+(#465): its acknowledgement was lost, which need not recur, so the next pass
+may well land; it stops the sweep all the same, and its line says the pass may
+have landed. The first line does not say *rolled back*, because it covers the
+retry's own failed commit too, which may have landed (``_commit_failed``).
+Interrupted before its commit — a Ctrl-C at exit — the open transaction is
+never committed, and the sweep degrades to *run it again*, never to a biased
+sample: the sweep is exhaustive, and a row it did not finish is one it did not
+touch. Interrupted at the commit, it is the
 unconfirmed case above, except that the interrupt goes on. Either is counted
 once, in the repository (#526), whose docstring says which interrupts around a
 pass are not (#550). The report's counts are of what was committed, so a pass
@@ -689,7 +690,7 @@ def _after_pass(rows: list, done: _Pass, landed: EnrichmentLanded, report: Sweep
         report.stopped = (
             "a pass's commit was not confirmed, so the pass may have landed"
             if landed.unconfirmed
-            else "a pass's writes did not land"
+            else "a pass failed on both its tries and is counted as not written"
         )
         return False
     _tally(done.writes, landed.set_aside, report)
