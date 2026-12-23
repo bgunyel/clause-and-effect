@@ -210,13 +210,34 @@ def _commit_failed(exc: BaseException) -> None:
     second time, each deferral adding a look that never happened to
     ``enrich_attempts``. Said apart from the ledger's line because that line
     cannot tell a reader that the pass may have landed. By the exception's
-    type only, for :func:`_first_try_failed`'s reason.
+    type only, for :func:`_first_try_failed`'s reason. The caller marks the
+    pass ``unconfirmed``, so the sweep's ``Stopped:`` line says it too (#511).
 
-    The retry's own commit can lose its acknowledgement too, and that is
-    counted by :func:`_sweep_failed` alone, without this line: there the
+    **A ``COMMIT`` the server itself refused is taken the same way** (#511).
+    An error the server returns in answer to the ``COMMIT`` can prove that
+    nothing applied, and then a retry would have been safe. It is still said
+    as *may have landed*, counted as one failure and not retried, so the pass
+    stops and its rows stay pending. Reading the SQLSTATE to tell the two
+    apart was not taken:
+
+    - the case is practically unreachable here: the sweep runs at the default
+      isolation level and the call log has no deferred constraints (read from
+      the code, not measured);
+    - nothing under ``src/`` classifies an exception by SQLSTATE today;
+    - an error that carries a SQLSTATE can still leave a commit's outcome
+      unknown, such as a class-08 connection exception, or ``57P01``
+      admin_shutdown arriving in answer to the ``COMMIT``. **This last point
+      is reasoning and has not been measured.**
+
+    The retry's own commit can fail too, and that is counted by
+    :func:`_sweep_failed` alone, without this line or the mark: there the
     failure may as well be any write of the second transaction, and telling
-    the commit apart would need this flag a second time for a pass already
-    reported lost either way (#465 puts it out of scope; #511 holds it).
+    the commit apart would need ``all_executed`` a second time for a pass
+    already reported lost either way (#465 put it out of scope, and #511 kept
+    it so). **What that gives up:** such a pass may have landed, and its
+    ``Stopped:`` line does not say so. It says the pass failed on both tries,
+    which claims no rollback, and so a pass that did roll back is not called
+    one either.
 
     Counted in a ``finally``, so that a Ctrl-C during the log write does not
     leave the failure it announces uncounted (#526).
@@ -428,14 +449,26 @@ class AsyncCallLog:
         nothing: the one known shape it exists for, a ``\\u0000`` JSONB
         refuses, fails at the execute, never at the commit. The pass is said,
         counted as **one failure** with nothing written, and reported lost —
-        ``written`` 0, *stop* — **whether or not it landed**, and that is the
-        trade, taken on purpose: when the commit did apply, the ledger reports
-        a failure for a pass that landed, because an outcome nobody can confirm
-        must not read clean. When it truly failed nothing was stamped, and its
-        rows are left pending for a later sweep, unless an overlapping one
-        stamped them first (#463). A lost acknowledgement on the
-        retry's commit is already one failure with ``written`` 0, and there is
-        no third try.
+        ``written`` 0 and marked ``unconfirmed`` (#511), *stop* — **whether or
+        not it landed**, and that is the trade, taken on purpose: when the
+        commit did apply, the ledger reports a failure for a pass that landed,
+        because an outcome nobody can confirm must not read clean. When it
+        truly failed nothing was stamped, and its rows are left pending for a
+        later sweep, unless an overlapping one stamped them first (#463). A
+        lost acknowledgement on the retry's commit is already one failure with
+        ``written`` 0, and there is no third try; it is not marked
+        ``unconfirmed`` (:func:`_commit_failed`).
+
+        **The other half of that trade** (#511): a ``COMMIT`` the server itself
+        refused is taken the same way. It is reported as *may have landed*,
+        counted as one failure and not retried, so the pass stops and its rows
+        stay pending, though the refusal may have proved that nothing applied.
+        Routing on SQLSTATE was not taken: the case is practically unreachable
+        here (default isolation level, no deferred constraints; read from the
+        code, not measured), nothing under ``src/`` classifies an exception by
+        SQLSTATE, and an error that carries one can still leave the outcome
+        unknown (class 08, or ``57P01`` in answer to the ``COMMIT``; reasoned,
+        **not measured**).
 
         **A pass interrupted in either transaction is one failure too, and
         propagates** (#526): never retried. At the first try's commit it is
@@ -456,7 +489,7 @@ class AsyncCallLog:
         except Exception as exc:
             if all_executed:
                 _commit_failed(exc)
-                return statements.EnrichmentLanded(0)
+                return statements.EnrichmentLanded(0, unconfirmed=True)
             first_failure = type(exc)
         except BaseException as interrupt:
             _pass_interrupted(interrupt, at_commit=all_executed)
@@ -812,6 +845,16 @@ class SyncCallLog:
         See :meth:`AsyncCallLog.enrich_attempts`: one transaction, all or
         none, and once more with savepoints after a failure before the commit,
         never after one at it (#465).
+
+        That holds for a ``COMMIT`` the server itself refused too (#511): it is
+        reported as *may have landed*, counted as one failure and not retried,
+        so the pass stops and its rows stay pending, though the refusal may
+        have proved that nothing applied. Routing on SQLSTATE was not taken:
+        the case is practically unreachable here (default isolation level, no
+        deferred constraints; read from the code, not measured), nothing under
+        ``src/`` classifies an exception by SQLSTATE, and an error that carries
+        one can still leave the outcome unknown (class 08, or ``57P01`` in
+        answer to the ``COMMIT``; reasoned, **not measured**).
         """
         if not engine_module.is_enabled() or not writes:
             return statements.EnrichmentLanded(0)
@@ -824,7 +867,7 @@ class SyncCallLog:
         except Exception as exc:
             if all_executed:
                 _commit_failed(exc)
-                return statements.EnrichmentLanded(0)
+                return statements.EnrichmentLanded(0, unconfirmed=True)
             first_failure = type(exc)
         except BaseException as interrupt:
             _pass_interrupted(interrupt, at_commit=all_executed)

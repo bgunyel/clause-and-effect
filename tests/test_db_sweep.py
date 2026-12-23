@@ -97,14 +97,19 @@ class RecordingLog:
     """
     The repository, as the sweep sees it: a working set served pass by pass,
     and every pass's writes recorded. ``lands`` false makes every pass roll
-    back, as :meth:`enrich_attempts` reports a lost transaction: 0 written.
+    back, as :meth:`enrich_attempts` reports a lost transaction: 0 written;
+    ``unconfirmed`` marks that 0 as a commit nobody confirmed (#511).
     ``set_aside`` names rows whose write the database refused and the
     repository committed as a deferral instead.
     """
 
-    def __init__(self, *passes: list, lands: bool = True, set_aside=frozenset(), newest=None):
+    def __init__(
+        self, *passes: list, lands: bool = True, unconfirmed: bool = False,
+        set_aside=frozenset(), newest=None,
+    ):
         self.passes = list(passes)
         self.lands = lands
+        self.unconfirmed = unconfirmed
         self.set_aside = frozenset(set_aside)
         self.newest = newest
         self.newest_asked = 0
@@ -122,7 +127,7 @@ class RecordingLog:
     def enrich_attempts(self, writes):
         self.written.append(list(writes))
         if not self.lands:
-            return EnrichmentLanded(0)
+            return EnrichmentLanded(0, unconfirmed=self.unconfirmed)
         return EnrichmentLanded(len(writes), self.set_aside & {w.attempt_id for w in writes})
 
 
@@ -139,30 +144,44 @@ class AsyncRecordingLog(RecordingLog):
 
 def run_sweep(
     flavour: str, log_rows, endpoint: Endpoint, *, passes=1, lands=True, set_aside=(),
-    newest=None, **budgeted,
+    newest=None, unconfirmed=False, **budgeted,
 ):
     """
     One sweep through the flavour under test, over the endpoint given.
     ``budgeted`` is ``budget`` and ``clock``, passed through when given (#468).
+
+    With ``lands``, every call here is held to **no lost pass** (#511). The
+    command subtracts ``lost_passes`` from the failures that set its exit code,
+    so one counted too many hides a real failure. Held here rather than test by
+    test, so that it reaches every way a sweep in this file ends through this
+    helper.
     """
     transport = httpx.MockTransport(endpoint)
     if flavour == "sync":
-        log = RecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+        log = RecordingLog(
+            *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside, newest=newest
+        )
         with httpx.Client(transport=transport) as client:
             report = sweep.sweep_sync(
                 log, passes=passes, client=client, api_key=KEY, **budgeted
             )
-        return log, report
+    else:
+        log = AsyncRecordingLog(
+            *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside,
+            newest=newest,
+        )
 
-    log = AsyncRecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+        async def go():
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await sweep.sweep_async(
+                    log, passes=passes, client=client, api_key=KEY, **budgeted
+                )
 
-    async def go():
-        async with httpx.AsyncClient(transport=transport) as client:
-            return await sweep.sweep_async(
-                log, passes=passes, client=client, api_key=KEY, **budgeted
-            )
+        report = asyncio.run(go())
 
-    return log, asyncio.run(go())
+    if lands:
+        assert report.lost_passes == 0
+    return log, report
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -744,43 +763,58 @@ def test_a_short_pass_is_the_last(flavour):
     assert len(log.written) == 1
 
 
-def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
+@pytest.mark.parametrize(
+    ("unconfirmed", "reason"),
+    [
+        (False, "a pass failed on both its tries and is counted as not written"),
+        (True, "a pass's commit was not confirmed, so the pass may have landed"),
+    ],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
+)
+def test_a_pass_reported_lost_ends_the_sweep_and_says_which_way(
+    flavour, caplog, unconfirmed, reason
+):
     """
     With every refusal of one row's write set aside by the repository, a pass
     that still did not land is the database's, and the next pass would fail
-    the same way; the sweep stops and says so. Its counts are of what was
-    committed, so it counts no outcome. A pass whose commit was not confirmed
-    (#465) reports the same ``EnrichmentLanded(0)`` and stops the sweep too,
-    though its next pass may well land: the sweep cannot tell the two apart
-    (#511), so the reason names both — a rollback, or a commit whose
-    acknowledgement was lost and may have applied — and claims neither.
+    the same way; the sweep stops and says so. A pass whose commit was not
+    confirmed (#465) stops it too, though its next pass may well land. Both
+    report 0 written, and until #511 both got one reason; the line now names
+    which. The first does not say *rolled back*: a retry whose commit lost its
+    acknowledgement gets it too, and may have landed. The counts are of what
+    was committed, so neither counts an outcome.
     """
     first = full_pass("a")
     endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})
 
     with caplog.at_level(logging.INFO):
-        log, report = run_sweep(flavour, [first, full_pass("b")], endpoint, passes=5, lands=False)
+        log, report = run_sweep(
+            flavour, [first, full_pass("b")], endpoint, passes=5, lands=False,
+            unconfirmed=unconfirmed,
+        )
 
     assert len(log.written) == 1
-    assert report.written == 0
+    assert (report.written, report.lost_passes) == (0, 1)
     assert (report.found, report.absent, report.unreachable, report.deferred) == (0, 0, 0, 0)
-    assert report.stopped == "a pass's writes did not land, or their commit was not confirmed"
-    assert (
-        "Stopped: a pass's writes did not land, or their commit was not confirmed."
-        in caplog.text
-    )
+    assert report.stopped == reason
+    assert f"Stopped: {reason}." in caplog.text
 
 
 def test_no_key_skips_the_sweep_and_says_so(flavour, caplog, monkeypatch):
     """No fetch can succeed without the key; the sweep reads no rows."""
     monkeypatch.setattr(sweep, "_api_key", lambda: "")
-    log = RecordingLog([(OLD_404, "gen-1", True)])
+    rows = [(OLD_404, "gen-1", True)]
+    log = RecordingLog(rows) if flavour == "sync" else AsyncRecordingLog(rows)
 
     with caplog.at_level(logging.INFO):
-        report = sweep.sweep_sync(log, passes=1, client=None)
+        if flavour == "sync":
+            report = sweep.sweep_sync(log, passes=1, client=None)
+        else:
+            report = asyncio.run(sweep.sweep_async(log, passes=1, client=None))
 
     assert log.asked == []
     assert report.stopped == "no OPENROUTER_API_KEY"
+    assert report.lost_passes == 0
     assert "Enrichment sweep skipped: no OPENROUTER_API_KEY" in caplog.text
 
 
@@ -1561,6 +1595,93 @@ def test_a_set_aside_row_does_not_fail_the_command(command):
 def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, caplog):
     module, _, state = command
     state["set_aside"] = 2
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main(module.parse_args([])) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
+class LosingLog(RecordingLog):
+    """
+    Loses its pass as the repository does (``_sweep_failed``): one failure in
+    the ledger and nothing written. ``unnamed`` adds a failed read behind it,
+    which the sweep's line says nothing about.
+    """
+
+    def __init__(self, *passes, unconfirmed: bool, unnamed: bool):
+        super().__init__(*passes, lands=False, unconfirmed=unconfirmed)
+        self.unnamed = unnamed
+
+    def enrich_attempts(self, writes):
+        LEDGER.record_failed(OSError("lost"), what="t", where="t")
+        if self.unnamed:
+            LEDGER.record_read_failed(OSError("could not connect"), what="t", where="t")
+        return super().enrich_attempts(writes)
+
+
+@pytest.fixture
+def losing_command(monkeypatch):
+    """The command over the **real** sweep, whose one pass the log then loses."""
+    from src.scripts import enrichment_sweep
+
+    real = sweep.sweep_sync
+    endpoint = Endpoint({"gen-1": NOT_FOUND})
+
+    def run(*, unconfirmed: bool, unnamed: bool) -> int:
+        log = LosingLog([(OLD_404, "gen-1", True)], unconfirmed=unconfirmed, unnamed=unnamed)
+
+        def sweep_sync(_, *, passes):
+            with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+                return real(log, passes=passes, client=client, api_key=KEY)
+
+        monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+        return enrichment_sweep.main(enrichment_sweep.parse_args([]))
+
+    LEDGER.reset()
+    yield run
+    LEDGER.reset()
+
+
+@pytest.mark.parametrize(
+    ("unconfirmed", "reason"),
+    [
+        (False, "a pass failed on both its tries and is counted as not written"),
+        (True, "a pass's commit was not confirmed, so the pass may have landed"),
+    ],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
+)
+def test_a_pass_the_sweep_stopped_on_is_not_reported_again_as_unaccounted(
+    losing_command, caplog, unconfirmed, reason
+):
+    """
+    #511: the lost pass's failure is in the ledger and the sweep's ``Stopped:``
+    line has named it. Subtracting only the set-aside refusals left it over,
+    and the command warned that it could not account for it.
+    """
+    with caplog.at_level(logging.INFO):
+        assert losing_command(unconfirmed=unconfirmed, unnamed=False) == 1
+
+    assert f"Stopped: {reason}." in caplog.text
+    assert "does not account for" not in caplog.text
+
+
+def test_a_failure_beside_a_lost_pass_is_still_reported_as_unaccounted(losing_command, caplog):
+    with caplog.at_level(logging.INFO):
+        assert losing_command(unconfirmed=False, unnamed=True) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
+def test_a_stop_that_lost_no_pass_subtracts_nothing(command, caplog):
+    """
+    #511: the subtraction is of passes lost, not of sweeps stopped. A sweep
+    stopped for another reason has put no lost pass in the ledger, so a failure
+    beside it is one nobody named.
+    """
+    module, _, state = command
+    state["stopped"] = "the generation endpoint refused the sweep (401)"
     state["log_failed"] = True
 
     with caplog.at_level(logging.WARNING):

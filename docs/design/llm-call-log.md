@@ -2349,9 +2349,12 @@ none. Before, one row the database could not take rolled back every pass it
 was in, for good. A deferral binds only the row's id, so a refused deferral is
 the database's fault, not the row's, and loses the pass; a pass that did not
 land ends the sweep, since the next would fail alike. So does one whose commit
-was not confirmed, below, though its next pass may well land: both report
-`written` 0, and the sweep cannot tell them apart (#511). The savepoints cost
-two round trips a write, paid only after a failure.
+was not confirmed, below, though its next pass may well land. Both report
+`written` 0; the repository marks the unconfirmed one, and the sweep's
+*Stopped:* line says which of the two it was (#511). The standalone command
+takes the failure behind either as accounted for, and does not warn of it a
+second time. The savepoints cost two round trips a write, paid only after a
+failure.
 
 **A pass whose commit fails is not tried again** (#465). The retry above starts
 only on a failure before every write has executed — a write's execute, or its
@@ -2366,6 +2369,19 @@ commit did apply, the ledger reports a failure for a pass that landed, on
 purpose, because an outcome nobody can confirm must not read clean. When it
 truly failed, nothing was stamped, and its rows are left pending for a later
 sweep — unless an overlapping sweep stamped them first (#463).
+
+Two limits of that, both taken knowingly (#511). **A `COMMIT` the server itself
+refused is reported the same way**, *may have landed*, though its refusal may
+have proved that nothing applied: it costs one stopped sweep, with the rows
+left pending. Routing on SQLSTATE was not taken. The case is practically
+unreachable here (default isolation level, no deferred constraints; read from
+the code, not measured), nothing under `src/` classifies an exception by
+SQLSTATE, and an error that carries one can still leave the outcome unknown — a
+class-08 connection exception, or `57P01` in answer to the `COMMIT`; that last
+point is reasoned and **not measured**. **And the retry's own failed commit is
+not marked unconfirmed**: it is counted as a lost pass, and its *Stopped:* line
+says the pass failed on both tries. That claims no rollback, and does not say it
+may have landed, though it may have.
 
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives

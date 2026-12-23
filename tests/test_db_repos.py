@@ -1013,6 +1013,17 @@ def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
     call log may read clean on an outcome it does not know; had the commit
     truly failed, nothing was stamped, and its rows are left pending for a
     later sweep, unless an overlapping one stamped them first (#463).
+
+    **The other half of the trade** (#511). A ``COMMIT`` the server itself
+    refused gets the same answer: *may have landed*, one failure, no retry,
+    the pass stopped and its rows pending, even where the refusal proves that
+    nothing applied and a retry would have been safe. No test drives it apart,
+    because nothing tells it apart: routing on SQLSTATE was not taken. The
+    case is practically unreachable here (default isolation level, no deferred
+    constraints; read from the code, not measured), nothing under ``src/``
+    classifies an exception by SQLSTATE, and an error that carries one can
+    still leave the outcome unknown (class 08, or ``57P01`` in answer to the
+    ``COMMIT``; reasoned, **not measured**).
     """
     calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
 
@@ -1054,6 +1065,82 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
         " — OSError: message withheld: it may quote a bound value. "
         "Further failures of this kind are counted, not logged."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failing", "writes", "written", "unconfirmed"),
+    [
+        ({"commit_fails_at": {1}}, PASS, 0, True),
+        ({"fail_at": {1, 2, 3}}, PASS, 0, False),
+        ({"fail_at": {2}, "commit_fails_at": {2}}, PASS, 0, False),
+        ({}, PASS, 3, False),
+        ({"fail_at": {2}}, PASS, 3, False),
+        ({}, [], 0, False),
+    ],
+    ids=[
+        "a-failed-commit", "a-refused-deferral", "a-failed-retry-commit",
+        "committed", "committed-on-the-retry", "nothing-to-write",
+    ],
+)
+def test_only_a_failed_first_commit_marks_the_pass_unconfirmed(
+    enabled_log, monkeypatch, failing, writes, written, unconfirmed
+):
+    """
+    #511: a failed first commit and a lost retry both report nothing written,
+    and until then nothing in the answer told them apart, so the sweep's
+    ``Stopped:`` line could not either. Every other answer is here too, because
+    the mark must be absent from each: it is left out of
+    ``EnrichmentLanded``'s equality, so it is read by name, and
+    ``== EnrichmentLanded(3)`` passes with it either way.
+    """
+    transaction(enabled_log, monkeypatch, **failing)
+
+    landed = resolve(enabled_log.enrich_attempts(writes))
+
+    assert (landed.written, landed.unconfirmed) == (written, unconfirmed)
+
+
+def test_a_pass_on_a_log_that_is_off_is_not_marked_unconfirmed(enabled_log, monkeypatch):
+    calls = transaction(enabled_log, monkeypatch)
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+
+    landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert (landed.written, landed.unconfirmed, calls) == (0, False, [])
+
+
+def test_a_retry_whose_commit_fails_is_one_failure_and_is_not_said_to_be_unconfirmed(
+    enabled_log, monkeypatch, caplog
+):
+    """
+    #511: the retry's own commit loses its acknowledgement. It is counted once,
+    as a lost pass, with no third try, and gets neither the line nor the mark
+    that say *it may have landed*. The count was driven already
+    (``test_the_same_failures_that_are_not_interrupts_still_return``); the
+    line was not, and rev-agent-465 measured a retry that said it surviving
+    the suite, at PR #510's ``636d9d1``. It may have landed all the same:
+    ``_commit_failed`` records that.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={2}, commit_fails_at={2})
+
+    with caplog.at_level(logging.WARNING):
+        landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert calls == [
+        "begin", STAMP, "execute raised", "rollback",
+        "begin",
+        "savepoint", STAMP, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit", "commit raised",
+    ]
+    assert landed == statements.EnrichmentLanded(0)
+    assert landed.unconfirmed is False
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert sweep_lines(caplog) == [
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
     ]
 
 
