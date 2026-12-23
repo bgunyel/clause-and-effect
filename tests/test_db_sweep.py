@@ -149,6 +149,12 @@ def run_sweep(
     """
     One sweep through the flavour under test, over the endpoint given.
     ``budgeted`` is ``budget`` and ``clock``, passed through when given (#468).
+
+    With ``lands``, every call here is held to **no lost pass** (#511). The
+    command subtracts ``lost_passes`` from the failures that set its exit code,
+    so one counted too many hides a real failure. Held here rather than test by
+    test, so that it reaches every way a sweep in this file ends through this
+    helper.
     """
     transport = httpx.MockTransport(endpoint)
     if flavour == "sync":
@@ -159,19 +165,23 @@ def run_sweep(
             report = sweep.sweep_sync(
                 log, passes=passes, client=client, api_key=KEY, **budgeted
             )
-        return log, report
+    else:
+        log = AsyncRecordingLog(
+            *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside,
+            newest=newest,
+        )
 
-    log = AsyncRecordingLog(
-        *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside, newest=newest
-    )
+        async def go():
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await sweep.sweep_async(
+                    log, passes=passes, client=client, api_key=KEY, **budgeted
+                )
 
-    async def go():
-        async with httpx.AsyncClient(transport=transport) as client:
-            return await sweep.sweep_async(
-                log, passes=passes, client=client, api_key=KEY, **budgeted
-            )
+        report = asyncio.run(go())
 
-    return log, asyncio.run(go())
+    if lands:
+        assert report.lost_passes == 0
+    return log, report
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -793,13 +803,18 @@ def test_a_pass_reported_lost_ends_the_sweep_and_says_which_way(
 def test_no_key_skips_the_sweep_and_says_so(flavour, caplog, monkeypatch):
     """No fetch can succeed without the key; the sweep reads no rows."""
     monkeypatch.setattr(sweep, "_api_key", lambda: "")
-    log = RecordingLog([(OLD_404, "gen-1", True)])
+    rows = [(OLD_404, "gen-1", True)]
+    log = RecordingLog(rows) if flavour == "sync" else AsyncRecordingLog(rows)
 
     with caplog.at_level(logging.INFO):
-        report = sweep.sweep_sync(log, passes=1, client=None)
+        if flavour == "sync":
+            report = sweep.sweep_sync(log, passes=1, client=None)
+        else:
+            report = asyncio.run(sweep.sweep_async(log, passes=1, client=None))
 
     assert log.asked == []
     assert report.stopped == "no OPENROUTER_API_KEY"
+    assert report.lost_passes == 0
     assert "Enrichment sweep skipped: no OPENROUTER_API_KEY" in caplog.text
 
 
@@ -1655,6 +1670,22 @@ def test_a_pass_the_sweep_stopped_on_is_not_reported_again_as_unaccounted(
 def test_a_failure_beside_a_lost_pass_is_still_reported_as_unaccounted(losing_command, caplog):
     with caplog.at_level(logging.INFO):
         assert losing_command(unconfirmed=False, unnamed=True) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
+def test_a_stop_that_lost_no_pass_subtracts_nothing(command, caplog):
+    """
+    #511: the subtraction is of passes lost, not of sweeps stopped. A sweep
+    stopped for another reason has put no lost pass in the ledger, so a failure
+    beside it is one nobody named.
+    """
+    module, _, state = command
+    state["stopped"] = "the generation endpoint refused the sweep (401)"
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main(module.parse_args([])) == 1
 
     assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
 

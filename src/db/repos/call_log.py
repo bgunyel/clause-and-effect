@@ -450,14 +450,14 @@ class AsyncCallLog:
         refuses, fails at the execute, never at the commit. The pass is said,
         counted as **one failure** with nothing written, and reported lost —
         ``written`` 0 and marked ``unconfirmed`` (#511), *stop* — **whether or
-        not it landed**, and that is the
-        trade, taken on purpose: when the commit did apply, the ledger reports
-        a failure for a pass that landed, because an outcome nobody can confirm
-        must not read clean. When it truly failed nothing was stamped, and its
-        rows are left pending for a later sweep, unless an overlapping one
-        stamped them first (#463). A lost acknowledgement on the
-        retry's commit is already one failure with ``written`` 0, and there is
-        no third try; it is not marked ``unconfirmed`` (:func:`_commit_failed`).
+        not it landed**, and that is the trade, taken on purpose: when the
+        commit did apply, the ledger reports a failure for a pass that landed,
+        because an outcome nobody can confirm must not read clean. When it
+        truly failed nothing was stamped, and its rows are left pending for a
+        later sweep, unless an overlapping one stamped them first (#463). A
+        lost acknowledgement on the retry's commit is already one failure with
+        ``written`` 0, and there is no third try; it is not marked
+        ``unconfirmed`` (:func:`_commit_failed`).
 
         **The other half of that trade** (#511): a ``COMMIT`` the server itself
         refused is taken the same way. It is reported as *may have landed*,

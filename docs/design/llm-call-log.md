@@ -2375,13 +2375,13 @@ refused is reported the same way**, *may have landed*, though its refusal may
 have proved that nothing applied: it costs one stopped sweep, with the rows
 left pending. Routing on SQLSTATE was not taken. The case is practically
 unreachable here (default isolation level, no deferred constraints; read from
-the code, not measured), nothing under `src/` classifies an exception by SQLSTATE, and an error that carries one
-can still leave the outcome unknown — a class-08 connection exception, or
-`57P01` in answer to the `COMMIT`; that last point is reasoned and **not
-measured**. **And the retry's own failed commit is not marked unconfirmed**: it
-is counted as a lost pass, and its *Stopped:* line says the pass failed on both
-tries. That claims no rollback, and does not say it may have landed, though it
-may have.
+the code, not measured), nothing under `src/` classifies an exception by
+SQLSTATE, and an error that carries one can still leave the outcome unknown — a
+class-08 connection exception, or `57P01` in answer to the `COMMIT`; that last
+point is reasoned and **not measured**. **And the retry's own failed commit is
+not marked unconfirmed**: it is counted as a lost pass, and its *Stopped:* line
+says the pass failed on both tries. That claims no rollback, and does not say it
+may have landed, though it may have.
 
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives

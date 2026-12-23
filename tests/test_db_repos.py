@@ -1069,24 +1069,45 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
 
 
 @pytest.mark.parametrize(
-    ("failing", "unconfirmed"),
-    [({"commit_fails_at": {1}}, True), ({"fail_at": {1, 2, 3}}, False)],
-    ids=["a-failed-commit", "a-refused-deferral"],
+    ("failing", "writes", "written", "unconfirmed"),
+    [
+        ({"commit_fails_at": {1}}, PASS, 0, True),
+        ({"fail_at": {1, 2, 3}}, PASS, 0, False),
+        ({"fail_at": {2}, "commit_fails_at": {2}}, PASS, 0, False),
+        ({}, PASS, 3, False),
+        ({"fail_at": {2}}, PASS, 3, False),
+        ({}, [], 0, False),
+    ],
+    ids=[
+        "a-failed-commit", "a-refused-deferral", "a-failed-retry-commit",
+        "committed", "committed-on-the-retry", "nothing-to-write",
+    ],
 )
-def test_only_a_failed_commit_marks_the_lost_pass_unconfirmed(
-    enabled_log, monkeypatch, failing, unconfirmed
+def test_only_a_failed_first_commit_marks_the_pass_unconfirmed(
+    enabled_log, monkeypatch, failing, writes, written, unconfirmed
 ):
     """
-    #511: both passes report nothing written, and until then nothing in the
-    answer told them apart, so the sweep's ``Stopped:`` line could not either.
-    The mark is left out of ``EnrichmentLanded``'s equality, so it is read by
-    name here: ``== EnrichmentLanded(0)`` passes with it either way.
+    #511: a failed first commit and a lost retry both report nothing written,
+    and until then nothing in the answer told them apart, so the sweep's
+    ``Stopped:`` line could not either. Every other answer is here too, because
+    the mark must be absent from each: it is left out of
+    ``EnrichmentLanded``'s equality, so it is read by name, and
+    ``== EnrichmentLanded(3)`` passes with it either way.
     """
     transaction(enabled_log, monkeypatch, **failing)
 
+    landed = resolve(enabled_log.enrich_attempts(writes))
+
+    assert (landed.written, landed.unconfirmed) == (written, unconfirmed)
+
+
+def test_a_pass_on_a_log_that_is_off_is_not_marked_unconfirmed(enabled_log, monkeypatch):
+    calls = transaction(enabled_log, monkeypatch)
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+
     landed = resolve(enabled_log.enrich_attempts(PASS))
 
-    assert (landed.written, landed.unconfirmed) == (0, unconfirmed)
+    assert (landed.written, landed.unconfirmed, calls) == (0, False, [])
 
 
 def test_a_retry_whose_commit_fails_is_one_failure_and_is_not_said_to_be_unconfirmed(

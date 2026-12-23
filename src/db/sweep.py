@@ -162,16 +162,16 @@ retry's own failed commit too, which may have landed (``_commit_failed``).
 Interrupted before its commit — a Ctrl-C at exit — the open transaction is
 never committed, and the sweep degrades to *run it again*, never to a biased
 sample: the sweep is exhaustive, and a row it did not finish is one it did not
-touch. Interrupted at the commit, it is the
-unconfirmed case above, except that the interrupt goes on. Either is counted
-once, in the repository (#526), whose docstring says which interrupts around a
-pass are not (#550). The report's counts are of what was committed, so a pass
-that rolled back counts no outcome. Nor does one whose commit failed (#465), though
-a commit whose acknowledgement was lost may have landed: the repository does
-not retry it, counts it as a failure, and reports it lost, so for such a pass
-the report falls short of what the database holds. That is no bound the other
-way: the counts are of statements committed, not of rows they changed, and a
-stamp that an overlapping sweep's stamp made a no-op still counts (#463).
+touch. Interrupted at the commit, it is the unconfirmed case above, except
+that the interrupt goes on. Either is counted once, in the repository (#526),
+whose docstring says which interrupts around a pass are not (#550). The
+report's counts are of what was committed, so a pass that rolled back counts
+no outcome. Nor does one whose commit failed (#465), though a commit whose
+acknowledgement was lost may have landed: the repository does not retry it,
+counts it as a failure, and reports it lost, so for such a pass the report
+falls short of what the database holds. That is no bound the other way: the
+counts are of statements committed, not of rows they changed, and a stamp that
+an overlapping sweep's stamp made a no-op still counts (#463).
 
 **The phase-2 provider reading** — the successful entry's ``provider_name``
 inside the chain — is archived in ``routing_chain`` and ``generation_record``
