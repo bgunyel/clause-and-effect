@@ -1562,6 +1562,10 @@ path or the warm-up
 the number that matters, and it is never suppressed. Bertan's call,
 2026-08-26.
 
+The model call's own failure path withholds an unrenderable message the same
+way; its `error_message` is otherwise unredacted. See §*Schema*
+([#563](https://github.com/bgunyel/clause-and-effect/issues/563)).
+
 **Every failed read is a warning with its own message**
 ([#546](https://github.com/bgunyel/clause-and-effect/issues/546)). One exception
 type covers unlike causes. A pin read whose git does not know a commit and one
@@ -1776,13 +1780,33 @@ NOTHING`), so no entry point has to remember to open one.
 | `prompt_sha256` | wrapper | see *what is not stored* |
 | `raw_output` | wrapper | failures only, **in full** |
 | `error_type` | wrapper | the raised exception's qualified class name, verbatim, by `llm_attempt.error_type`'s rule; null on an `OK` call. A row written before 2026-12-22 holds the bare class name ([#383](https://github.com/bgunyel/clause-and-effect/issues/383)). `failure_kind` reads either |
-| `error_message` | wrapper | |
+| `error_message` | wrapper | on a failed call, `str()` of the raised exception, unredacted; `<message withheld: it could not be rendered as text>` where that raises; null on an `OK` call ([#563](https://github.com/bgunyel/clause-and-effect/issues/563)) |
 | `metadata` | call site | JSONB, for whatever a site knows that has no column |
 | `seam_matched` | the socket, through the call's context | `NOT NULL` — requests matched while this call was active; 0 is a real zero, and `llm_server = 'openrouter' AND seam_matched = 0` is headerless ([#34](https://github.com/bgunyel/clause-and-effect/issues/34)) |
 | `outer_deadline_seconds` | `deadline_in_force` | the declared outer bound; null when declared none or undeclared, never 0 ([#385](https://github.com/bgunyel/clause-and-effect/issues/385)) |
 | `outer_deadline_declared` | `deadline_in_force` | `NOT NULL` — `False` is *undeclared*, so a forgotten declaration never reads as *no deadline* |
 | `request_timeouts` | the socket, through the call's context | JSONB `NOT NULL` — the distinct `request.extensions["timeout"]` values across the call's matched attempts; `[]` means no matched request |
 | `created_at`, `updated_at` | the database | **departure 4** |
+
+**Rendering a failure cannot replace it**
+([#563](https://github.com/bgunyel/clause-and-effect/issues/563)). An
+exception's `__str__` and `__repr__` are its own code, run here in a failure
+path. `llm_call` and `llm_call_sync` render `error_message` inside a guard and
+only when the log is on, so the exception that comes out is the one that was
+raised and the failed call still has its row. That exception's message may not
+render, so a caller that does a bare `str(exc)` on it raises in its own handler
+([#581](https://github.com/bgunyel/clause-and-effect/issues/581)). The text for
+a message that cannot be rendered is `redact`'s, restated in `src/llm/call.py` because the wrappers
+have to work when the storage layer does not import (#491): null would read as
+an `OK` row and an empty string as an exception with no message.
+`require_payload` quotes `parsing_error` in the message of the
+`LlmResponseError` it is about to raise, so that rendering is not conditional on
+the log; where its `repr` raises, the placeholder stands in its place and the
+error is raised with the call's cost, generation id and reasoning tokens. The
+two failure lines that name a module out of an `ImportError`, `_failed` and the
+seam check in `src/llm/structured.py`, leave the module out where its name
+cannot be read, truth-tested or formatted. All these guards catch `Exception`,
+so an interrupt still propagates.
 
 **Decision — Bertan, 2026-09-05: `stage` names the call site, not a position in
 the judge's protocol** ([#8](https://github.com/bgunyel/clause-and-effect/issues/8)).

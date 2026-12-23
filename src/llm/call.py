@@ -77,6 +77,7 @@ from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generic,
     Iterable,
@@ -111,6 +112,11 @@ _EXCERPT_CHARS = 300
 # What the warning says could not be done when the storage layer cannot be
 # reached (#491).
 _SET_UP_STEP = "setting up a model call's row"
+
+# What stands for text that cannot be rendered. `redact`'s own words, restated
+# rather than imported: the storage layer's import is deferred for cost, and the
+# wrappers have to work when it is broken (#491).
+_UNRENDERABLE = "<message withheld: it could not be rendered as text>"
 
 # The members of `CallStatus`, by name. The wrappers' handlers say how a call
 # ended without asking whether the log is on, and when the storage layer did
@@ -344,6 +350,21 @@ def _record_of(raw: Any) -> CallRecord:
     )
 
 
+def _rendered(render: Callable[[object], str], value: object) -> str:
+    """
+    ``render(value)``, or the placeholder when that raises (#563).
+
+    For text built in a failure path out of an object this module does not own.
+    Its ``__str__`` or ``__repr__`` is its own code, and unguarded, what that
+    raises replaces the failure being reported. ``Exception`` only: an
+    interrupt propagates.
+    """
+    try:
+        return render(value)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see above
+        return _UNRENDERABLE
+
+
 def _audit_note(cost: float | None, generation_id: str | None) -> str:
     """
     Where to find this call at the provider, appended to a failure's message.
@@ -397,6 +418,14 @@ def require_payload(
     different repairs, and before ``include_raw`` both collapsed into the same
     bare ``None``.
 
+    **A** ``parsing_error`` **that cannot be rendered costs its text and nothing
+    else** (#563). Its ``repr`` is code this module does not own, and the message
+    quoting it is built before the :class:`LlmResponseError` is: unguarded, a
+    ``repr`` that raised came out in the error's place, and the cost and
+    generation id went with it. The placeholder stands where the text would, and
+    the error is raised with its record, excerpt and audit note. This message is
+    the exception's own, so it is built whether or not the call log is on.
+
     Note what is *not* retried. ``with_structured_output(include_raw=True)``
     catches a coercion failure and reports it in the payload instead of raising,
     so ``.with_retry`` never sees one and never retries it. That was equally
@@ -427,7 +456,7 @@ def require_payload(
         record = _record_of(payload.get("raw"))
         raise LlmResponseError(
             f"the model's output would not coerce into its schema "
-            f"({payload.get('parsing_error')!r}). It returned: "
+            f"({_rendered(repr, payload.get('parsing_error'))}). It returned: "
             f"{_excerpt(payload.get('raw'))}. "
             f"{_audit_note(record.cost, record.generation_id)}",
             call=record,
@@ -477,6 +506,19 @@ async def llm_call(
     logged: the caller gets the interrupt, with the failure as its
     ``__context__``. During the write the recorder counts it as a failed write
     (#393); a Ctrl-C before that, while the row is built, is counted nowhere.
+
+    **Rendering the failure cannot replace it** (#563). The row's
+    ``error_message`` is ``str()`` of the exception, its own code, so it is run
+    inside a guard, and only when the log is on: a bare ``str(exc)`` at the
+    call raised out of the handler before its ``raise`` was reached, with the log
+    on or off. A message that cannot be rendered is written as
+    ``<message withheld: it could not be rendered as text>``, ``redact``'s words
+    for the same case. Not null, which is what an ``OK`` row holds, and not an
+    empty string, which is what an exception with no message stores. The guard
+    catches ``Exception``, so an interrupt raised by the rendering is an
+    interrupt while the failure is being logged, as above. What a caller catches
+    is the raised exception itself, whose message may not render: a handler that
+    does a bare ``str(exc)`` on it raises there (#581).
 
     **A storage layer that does not import, or a gate that raises, costs the row
     and not the call** (#491): one warning, then the call runs as with the log
@@ -539,7 +581,7 @@ async def llm_call(
         if enabled else None
     )
 
-    async def record(status: _Status, *, raw=None, error=None, error_message=None) -> None:
+    async def record(status: _Status, *, raw=None, error=None) -> None:
         if not enabled:
             return
         await recorder.record_call(
@@ -552,7 +594,9 @@ async def llm_call(
                 call_seconds=call_seconds,
                 raw=raw,
                 error=error,
-                error_message=error_message,
+                # Rendered here, past the gate: with the log off the
+                # exception's `__str__` is not run at all (#563).
+                error_message=None if error is None else _rendered(str, error),
                 metadata=metadata,
             )
         )
@@ -570,7 +614,7 @@ async def llm_call(
         call_seconds = time.perf_counter() - started
         # One status for every raise, whatever its type (#383); see the
         # docstring for why the timeout question is left to a read.
-        await record("TRANSPORT_PROBLEM", error=exc, error_message=str(exc))
+        await record("TRANSPORT_PROBLEM", error=exc)
         raise
     call_seconds = time.perf_counter() - started
 
@@ -584,7 +628,7 @@ async def llm_call(
         # `error_message` carries the full text a human would see — including
         # the audit note naming the generation. `raw_output` stores the model's
         # own words separately and, unlike that message, unshortened.
-        await record("STRUCTURE_PROBLEM", raw=raw, error=exc, error_message=str(exc))
+        await record("STRUCTURE_PROBLEM", raw=raw, error=exc)
         raise
 
     await record("OK", raw=raw)
@@ -610,7 +654,11 @@ def llm_call_sync(
     whatever is wrong with the source, and one such sentence did (#454 review
     round 3). The timer stops before the write. A failed call is written and
     then re-raised unchanged, unless a Ctrl-C lands while it is being logged,
-    which propagates instead and is counted if the write had begun (#393). Every
+    which propagates instead and is counted if the write had begun (#393). The
+    exception's message is rendered only when the log is on and inside a guard,
+    a placeholder standing for one that cannot be (#563). The exception that
+    comes out may therefore not render, and a caller's bare ``str(exc)`` raises
+    on it (#581). Every
     raise is written as ``TRANSPORT_PROBLEM`` with its class's full name, and
     neither body asks whether it was a timeout (#383). With the log off nothing is
     built or written, though the storage layer's import is still tried; when it
@@ -660,7 +708,7 @@ def llm_call_sync(
         if enabled else None
     )
 
-    def record(status: _Status, *, raw=None, error=None, error_message=None) -> None:
+    def record(status: _Status, *, raw=None, error=None) -> None:
         if not enabled:
             return
         recorder.record_call_sync(
@@ -673,7 +721,9 @@ def llm_call_sync(
                 call_seconds=call_seconds,
                 raw=raw,
                 error=error,
-                error_message=error_message,
+                # Rendered here, past the gate: with the log off the
+                # exception's `__str__` is not run at all (#563).
+                error_message=None if error is None else _rendered(str, error),
                 metadata=metadata,
             )
         )
@@ -685,7 +735,7 @@ def llm_call_sync(
             payload = runnable.invoke(prompt)
     except BaseException as exc:  # noqa: BLE001 — re-raised below, unchanged
         call_seconds = time.perf_counter() - started
-        record("TRANSPORT_PROBLEM", error=exc, error_message=str(exc))
+        record("TRANSPORT_PROBLEM", error=exc)
         raise
     call_seconds = time.perf_counter() - started
 
@@ -693,7 +743,7 @@ def llm_call_sync(
     try:
         response = require_payload(payload)
     except LlmResponseError as exc:
-        record("STRUCTURE_PROBLEM", raw=raw, error=exc, error_message=str(exc))
+        record("STRUCTURE_PROBLEM", raw=raw, error=exc)
         raise
 
     record("OK", raw=raw)
