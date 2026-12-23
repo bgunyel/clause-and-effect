@@ -6,7 +6,7 @@ Does a stalled name lookup hold an exit past the sweep's budget? (#518)
 (#468). Reading the installed connect paths says name resolution escapes both:
 the sync one calls ``getaddrinfo`` inside ``socket.create_connection``, which
 takes no timeout, and the async one runs it on the loop's default executor,
-whose thread a cancelled await leaves running until the interpreter joins it.
+whose thread a cancelled await leaves running until the process joins it.
 This measures that.
 
 **What is run.** One child process per path. It calls ``sweep_sync``, or
@@ -15,8 +15,8 @@ pass, ``EXIT_BUDGET``, the client the sweep builds itself — with a fake log
 that serves ``--rows`` askable pending rows and a dummy key. **The parent times
 the child's exit**, on the same monotonic clock the child stamps its events
 with, so the time includes whatever the child does after its ``main`` returns,
-the interpreter's atexit joins included. Every time printed is in seconds from
-the sweep's start.
+the joins the interpreter makes as it shuts down included. Every time printed is
+in seconds from the sweep's start.
 
 **Two resolvers, and they are not the same evidence.**
 
@@ -67,7 +67,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from src.call_log_run import call_log_run_sync
+from src.call_log_run import call_log_run, call_log_run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -171,27 +171,44 @@ def fake_log(rows: int, asynchronous: bool) -> Any:
     return Async() if asynchronous else Sync()
 
 
-def child(args: argparse.Namespace) -> None:
+def measured(args: argparse.Namespace) -> tuple[Any, Dict[str, Any]]:
+    """The fake log and the arguments of one child's sweep, the lookup instrumented."""
     from src.db import sweep
 
     instrument(args.resolver, args.stall)
     log = fake_log(args.rows, asynchronous=args.child == "async")
-    kwargs: Dict[str, Any] = {"passes": 1, "api_key": DUMMY_KEY, "budget": sweep.EXIT_BUDGET}
+    return log, {"passes": 1, "api_key": DUMMY_KEY, "budget": sweep.EXIT_BUDGET}
 
-    def returned(report: Any) -> None:
-        emit("sweep_returned", fetched=report.fetched, stopped=report.stopped)
 
-    if args.child == "sync":
-        emit("sweep_start", budget=sweep.EXIT_BUDGET, fetch_timeout=sweep.FETCH_TIMEOUT)
-        returned(sweep.sweep_sync(log, **kwargs))
-        return
+def emit_start() -> None:
+    from src.db import sweep
 
-    async def run() -> None:
-        emit("sweep_start", budget=sweep.EXIT_BUDGET, fetch_timeout=sweep.FETCH_TIMEOUT)
-        returned(await sweep.sweep_async(log, **kwargs))
+    emit("sweep_start", budget=sweep.EXIT_BUDGET, fetch_timeout=sweep.FETCH_TIMEOUT)
 
-    asyncio.run(run())
-    emit("asyncio_run_returned")
+
+def emit_return(report: Any) -> None:
+    emit("sweep_returned", fetched=report.fetched, stopped=report.stopped)
+
+
+def child_sync(args: argparse.Namespace) -> None:
+    from src.db import sweep
+
+    log, kwargs = measured(args)
+    emit_start()
+    emit_return(sweep.sweep_sync(log, **kwargs))
+
+
+async def sweep_once_async(args: argparse.Namespace) -> None:
+    from src.db import sweep
+
+    log, kwargs = measured(args)
+    emit_start()
+    emit_return(await sweep.sweep_async(log, **kwargs))
+
+
+async def child_async(args: argparse.Namespace) -> None:
+    async with call_log_run(capture_attempts=False):
+        await sweep_once_async(args)
 
 
 # --- the parent --------------------------------------------------------------
@@ -321,10 +338,15 @@ if __name__ == "__main__":
     # Parsed, and the call log refused, before the seam (#462); the seam sets up
     # logging.
     arguments = parse_args()
+    if arguments.child == "async":
+        asyncio.run(child_async(arguments))
+        # Stamped out here: what `asyncio.run` joins before returning is timed.
+        emit("asyncio_run_returned")
+        sys.exit(0)
     with call_log_run_sync(capture_attempts=False):
-        if arguments.child is None:
-            code = main(arguments)
-        else:
-            child(arguments)
+        if arguments.child == "sync":
+            child_sync(arguments)
             code = 0
+        else:
+            code = main(arguments)
     sys.exit(code)

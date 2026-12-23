@@ -124,3 +124,23 @@ docker run --rm --network none --dns 127.0.0.1 \
 
 Each run writes one JSON file beside this one, with every lookup's start and end
 and, for the stub, every query it received.
+
+## Corrections after review, 2026-12-23
+
+A review of the branch found these. The measurements and their files are
+unchanged.
+
+- **Bold in the table.** It marks only some of the times past 45 s. The
+  `asyncio.run` returns of 60.06 s, 310.17 s and 120.19 s are past it too.
+- **The join with no timeout is not an `atexit` handler.** `concurrent.futures`
+  registers it with `threading._register_atexit`, which CPython uses instead of
+  `atexit.register`. It runs as the interpreter shuts down, as measured.
+- **The one-row async runs did not record the exception.** That the await was
+  abandoned by the connect timeout is read from its 10 s and from the run not
+  being stopped by the budget. The three-row runs did record `ConnectTimeout`.
+- **The client is one per sweep, not per pass.** "Kept for the rest of the
+  pass" under *What this does not show* should say the rest of the sweep. An
+  exit sweep is one pass, so no figure here changes.
+- **Two sentences, said plainly.** "Under the budget each, they add up" means
+  that lookups each shorter than the budget add up to more than it. "The one-row
+  runs stopped for no reason at all" means their report had no `stopped` reason.

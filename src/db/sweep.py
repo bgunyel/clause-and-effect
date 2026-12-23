@@ -238,24 +238,26 @@ resolver, not the budget. **Sync:** ``socket.create_connection`` calls it with
 no timeout, so the sweep is held for as long as it takes. **Async:** it runs on
 the loop's default executor. The await is abandoned, by the connect timeout or
 by the budget, and the sweep returns, but the thread runs on. ``asyncio.run``
-joins it for up to 300 s, and when that gives up the interpreter's atexit join
-waits for it with **no timeout**: the process exits when the lookup ends, so
-300 s is no cap. Measured on 2026-12-23
+joins it for up to 300 s, and when that gives up ``concurrent.futures`` joins
+it again as the interpreter shuts down (registered with
+``threading._register_atexit``), with **no timeout**: the process exits when
+the lookup ends, so 300 s is no cap. Measured on 2026-12-23
 (``docs/eval-reports/2026-12-23-sweep-name-resolution``): against glibc's
-resolver asking a server that never answered, one lookup took 120 s and held
-the exit that long on each path; against a patched ``getaddrinfo``, a 330 s one
-held an async exit 330 s. **Why it is narrow:** a client is one per pass with
-keep-alive, so a healthy pass looks up once, and once more per reconnect; and
-where the resolver caches, as the development machine's local stub does, an
-exit just after the run's own calls to the host should be answered from the
-cache — expected, not measured, and not so for an exit that made no such call.
-No stall at a real exit has been observed. **A lookup that fails is not paid
-once:** it leaves no connection to keep, so every fetch looks up again, three
-in an outage before the control ends the pass. With glibc's default options and
-a resolver that never answers that is 20 s each and 60 s for a sync sweep, past
-the budget with no single lookup near it
+resolver set to ``timeout:30 attempts:2``, not its default, asking a server
+that never answered, one lookup took 120 s and held the exit that long on each
+path; against a patched ``getaddrinfo``, a 330 s one held an async exit 330 s.
+**Why it is narrow:** a client is one per sweep with keep-alive, so a healthy
+sweep looks up once, and once more per reconnect; and the development machine
+resolves through ``systemd-resolved``, which caches by default, so an exit just
+after the run's own calls to the host should be answered from the cache —
+expected, not measured, and not so for an exit that made no such call. No stall
+at a real exit has been observed. **A lookup that fails is not paid once:** it
+leaves no connection to keep, so every fetch looks up again, three in an outage
+before the control ends the pass. With glibc's default options and a resolver
+that never answers that is 20 s each and 60 s for a sync sweep, past the budget
+with no single lookup near it
 (``test_the_sync_trade_a_name_lookup_that_outruns_the_budget_holds_the_sweep``,
-``test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_the_exit``).
+``test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_asyncio_run``).
 
 The fetches go through ``httpx``, so the socket patch sees them and
 passes them through; the exit report states them apart from the run's own, and

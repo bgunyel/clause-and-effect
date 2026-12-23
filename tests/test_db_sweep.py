@@ -2413,7 +2413,7 @@ def test_the_sync_trade_a_name_lookup_that_outruns_the_budget_holds_the_sweep(mo
     assert report.stopped == SHORT_BUDGET_SPENT
 
 
-def test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_the_exit(
+def test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_asyncio_run(
     monkeypatch,
 ):
     """
