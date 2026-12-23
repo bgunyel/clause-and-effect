@@ -516,7 +516,9 @@ async def llm_call(
     for the same case. Not null, which is what an ``OK`` row holds, and not an
     empty string, which is what an exception with no message stores. The guard
     catches ``Exception``, so an interrupt raised by the rendering is an
-    interrupt while the failure is being logged, as above.
+    interrupt while the failure is being logged, as above. What a caller catches
+    is the raised exception itself, whose message may not render: a handler that
+    does a bare ``str(exc)`` on it raises there (#581).
 
     **A storage layer that does not import, or a gate that raises, costs the row
     and not the call** (#491): one warning, then the call runs as with the log
@@ -654,7 +656,9 @@ def llm_call_sync(
     then re-raised unchanged, unless a Ctrl-C lands while it is being logged,
     which propagates instead and is counted if the write had begun (#393). The
     exception's message is rendered only when the log is on and inside a guard,
-    a placeholder standing for one that cannot be (#563). Every
+    a placeholder standing for one that cannot be (#563). The exception that
+    comes out may therefore not render, and a caller's bare ``str(exc)`` raises
+    on it (#581). Every
     raise is written as ``TRANSPORT_PROBLEM`` with its class's full name, and
     neither body asks whether it was a timeout (#383). With the log off nothing is
     built or written, though the storage layer's import is still tried; when it

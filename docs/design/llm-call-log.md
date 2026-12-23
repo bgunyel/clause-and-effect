@@ -1793,8 +1793,10 @@ NOTHING`), so no entry point has to remember to open one.
 exception's `__str__` and `__repr__` are its own code, run here in a failure
 path. `llm_call` and `llm_call_sync` render `error_message` inside a guard and
 only when the log is on, so the exception that comes out is the one that was
-raised and the failed call still has its row. The text for a message that cannot
-be rendered is `redact`'s, restated in `src/llm/call.py` because the wrappers
+raised and the failed call still has its row. That exception's message may not
+render, so a caller that does a bare `str(exc)` on it raises in its own handler
+([#581](https://github.com/bgunyel/clause-and-effect/issues/581)). The text for
+a message that cannot be rendered is `redact`'s, restated in `src/llm/call.py` because the wrappers
 have to work when the storage layer does not import (#491): null would read as
 an `OK` row and an empty string as an exception with no message.
 `require_payload` quotes `parsing_error` in the message of the
