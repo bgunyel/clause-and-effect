@@ -135,10 +135,10 @@ class WriteLedger:
         Its message is redacted, not withheld. The sweep withholds because its
         writes bind a generation record, and with it ``workspace_id``; no read
         binds one. A read does bind values — run ids, generation ids, candidate
-        sets — and a driver's message can quote them. #464 answered that for the reads with the writes: the engines
-        hide parameters and :func:`~src.db.engine.redact` cuts what the
-        driver's text holds after its main line, leaving a value that line
-        quotes (#509).
+        sets — and a driver's message can quote them. #464 answered that for the
+        reads with the writes: the engines hide parameters and
+        :func:`~src.db.engine.redact` cuts what the driver's text holds after
+        its main line, leaving a value that line quotes (#509).
         """
         kind = type(exc).__name__
         with self._lock:

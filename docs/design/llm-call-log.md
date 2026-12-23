@@ -1576,9 +1576,27 @@ not use up a write's first warning. Counting and the report line did not change.
 Bertan's call, 2026-12-23. **What it gives up:**
 
 - With the database down, a script that runs all ten acceptance reads logs ten
-  similar warnings where it logged one.
+  similar warnings where it logged one. A warning is not one line: the message
+  `redact` returns keeps SQLAlchemy's statement and background link. Over the
+  seven descriptive reads and the sweep's two, a statement refused over a fake
+  engine logged 5 to 8 lines each; the identity floor's refused connection, on a
+  closed port, logged 3 (2026-12-23).
+- Both open gaps in withholding the password are reached by every failed read,
+  not only the first of a type. A percent-encoded password quoted other than in
+  the URL exactly as configured is not matched
+  ([#565](https://github.com/bgunyel/clause-and-effect/issues/565)); no driver
+  error has been captured quoting it so. A `DB_URL` with no host, or with an
+  unescaped `@` in its password, can put password text in the line
+  ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)): in the
+  message where `make_url` cannot parse it, and in the `at <target>` where it
+  parses with the password's tail in the host, whatever the error says. Run on
+  real reads with made-up URLs of both sorts, 2026-12-23, three failed reads
+  logged it three times, where they had logged it once. A value the main error
+  line quotes is repeated the same way (*Known gaps*).
 - The exit report still says only the type and its count. The warnings above it
-  tell two causes apart; the report does not.
+  tell two causes apart only where what `redact` keeps differs: two errors that
+  differ after the driver's main line read the same, and an interrupted read's
+  message is usually empty.
 - The sweep can repeat itself. A failed `pending_enrichment` ends the sweep, so
   that is one line. A failed `newest_pending` is read again at the next need.
   Measured over a fake log in which that read always fails and an endpoint that
