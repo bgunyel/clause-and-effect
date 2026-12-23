@@ -63,6 +63,7 @@ from src.db.engine import (
     SYNC_DRIVER,
     engine_url,
     raw_url,
+    refuse_untrusted_url,
     safe_target,
 )
 from src.db.models import Base
@@ -153,7 +154,9 @@ def run_migrations_online() -> None:
 
 def _migration_url():
     """
-    ``DB_URL`` on the psycopg driver, or a refusal naming the missing setting.
+    ``DB_URL`` on the psycopg driver, or a refusal naming the setting: it is
+    missing, or it is untrusted (:func:`refuse_untrusted_url`, #566). Both modes
+    take their URL from here.
 
     Absent ``DB_URL`` means *do not write* everywhere else in this project — the
     call log's gate, and the reason a fresh clone runs without infrastructure.
@@ -167,6 +170,7 @@ def _migration_url():
             "DB_URL is not set — alembic has no database to migrate. "
             "Set it in .env, or in the environment for a one-off target."
         )
+    refuse_untrusted_url(raw)
     return engine_url(raw, SYNC_DRIVER)
 
 

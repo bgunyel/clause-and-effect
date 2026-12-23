@@ -26,9 +26,12 @@ the way the code does passes for any value both agree on, including a wrong
 one — three such tests were found by mutation in one week of this project.
 """
 import asyncio
+import socket
 import sys
 from types import SimpleNamespace
 
+import asyncpg
+import psycopg
 import pytest
 from asyncpg.exceptions import PostgresError
 from pydantic import SecretStr
@@ -239,11 +242,9 @@ def test_redact_withholds_a_message_that_cannot_be_rendered(db_url):
 
 def test_redact_survives_a_url_it_cannot_parse(db_url, monkeypatch):
     """
-    #493's review: no test drove the guard around ``make_url``. **The expected
-    line pins a known gap, not safe behaviour**: with the URL unparsed only the
-    URL as quoted is stripped, and a message that quotes part of the password
-    some other way keeps it, as ``make_url``'s own parse error can (#566, open).
-    A fix that withholds such a message changes this line.
+    #493's review: no test drove the guard around ``make_url``. With the URL
+    unparsed there is no password to strip, and ``make_url``'s own parse error
+    quotes a part of it, so nothing of the message is let through (#566).
     """
     db_url()
 
@@ -252,7 +253,9 @@ def test_redact_survives_a_url_it_cannot_parse(db_url, monkeypatch):
 
     monkeypatch.setattr(engine_module, "make_url", unparseable)
     assert engine_module.redact(f"could not connect to {FAKE_URL}") == (
-        "could not connect to <DB_URL>"
+        "<message withheld: DB_URL may not be read as written, so it cannot be "
+        "redacted; a literal @ in it must be written %40, and a / or ? in its "
+        "username or password %2F or %3F>"
     )
 
 
@@ -2529,3 +2532,516 @@ def test_redact_strips_a_password_holding_a_lone_surrogate(
 ):
     db_url(raw)
     assert engine_module.redact(message) == expected
+
+
+# --------------------------------------------------------------------------
+# A DB_URL that does not parse, or parses wrongly (#566)
+#
+# The credentials are made up and no host resolves. `make_url`'s errors and
+# parses named here were measured on SQLAlchemy 2.1.10.
+# --------------------------------------------------------------------------
+
+# The five rows of #566, in its order.
+_ROW_URLS = [
+    # `make_url` rejects these two, quoting 'w0rd@db.invalid:5432' and 'hunter2'.
+    "postgresql://user:p@ss:w0rd@db.invalid:5432/postgres",
+    "postgresql://user:hunter2",
+    # It accepts these three, and the host it reads holds the password's tail.
+    # The last two hosts hold no `@`.
+    "postgresql://user:hun@ter2@db.invalid:5432/postgres",
+    "postgresql://user:hun@ter2/x@db.invalid:5432/postgres",
+    "postgresql://user:hun@ter2?x@db.invalid:5432/postgres",
+]
+_ROW_IDS = ["two-at-colon", "no-host", "two-at", "two-at-slash", "two-at-query"]
+
+
+@pytest.mark.parametrize("raw", _ROW_URLS, ids=_ROW_IDS)
+def test_safe_target_names_nothing_of_an_untrusted_url(db_url, raw):
+    db_url(raw)
+    assert safe_target() == "<unparseable DB_URL>"
+
+
+_UNTRUSTED_WITHHELD = (
+    "<message withheld: DB_URL may not be read as written, so it cannot be "
+    "redacted; a literal @ in it must be written %40, and a / or ? in its "
+    "username or password %2F or %3F>"
+)
+
+
+@pytest.mark.parametrize("raw", _ROW_URLS, ids=_ROW_IDS)
+@pytest.mark.parametrize("form", [str, RuntimeError], ids=["text", "exception"])
+def test_redact_withholds_the_message_for_an_untrusted_url(db_url, raw, form):
+    """
+    Nothing of it, the lines that hold no password included: with the URL not
+    trusted there is no telling which words are the password's.
+    """
+    db_url(raw)
+    assert engine_module.redact(form("connection timed out")) == _UNTRUSTED_WITHHELD
+
+
+@pytest.fixture
+def refused_connect(monkeypatch):
+    """
+    Let the warm-ups past the pytest gate, and put each driver's ``connect``
+    where it raises instead of opening a socket. The real engine is built from
+    the URL, so ``make_url``'s own errors come out as they do in a run.
+    """
+    monkeypatch.setattr(engine_module, "is_enabled", lambda: True)
+
+    def _refuse(host, errno, reason):
+        def _sync(*args, **kwargs):
+            raise psycopg.OperationalError(
+                f"failed to resolve host '{host}': [Errno {errno}] {reason}"
+            )
+
+        async def _async(*args, **kwargs):
+            raise socket.gaierror(errno, reason)
+
+        monkeypatch.setattr(psycopg, "connect", _sync)
+        monkeypatch.setattr(asyncpg, "connect", _async)
+
+    return _refuse
+
+
+_NOT_FOUND = (-2, "Name or service not known")
+_TEMPORARY = (-3, "Temporary failure in name resolution")
+
+# Each row: the URL, what the drivers were measured to raise for it (the sync
+# one quotes the host `make_url` read; the first two rows reach no driver), and
+# the type each warm-up then names, sync and async.
+_ROW_FAILURES = [
+    ("ter2@db.invalid", _NOT_FOUND, "ValueError", "ValueError"),
+    ("ter2", _TEMPORARY, "ValueError", "ValueError"),
+    ("ter2@db.invalid", _NOT_FOUND, "OperationalError", "gaierror"),
+    ("ter2", _TEMPORARY, "OperationalError", "gaierror"),
+    ("ter2", _TEMPORARY, "OperationalError", "gaierror"),
+]
+
+
+def _unreachable_line(error_type):
+    return (
+        "Call log unreachable at <unparseable DB_URL> — writes will be skipped "
+        f"({error_type}: {_UNTRUSTED_WITHHELD})"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw,failure",
+    list(zip(_ROW_URLS, _ROW_FAILURES, strict=True)),
+    ids=_ROW_IDS,
+)
+@pytest.mark.parametrize("path", ["sync", "async"])
+def test_a_warm_up_logs_no_password_text_for_an_untrusted_url(
+    db_url, refused_connect, caplog, raw, failure, path
+):
+    host, reason, sync_type, async_type = failure
+    db_url(raw)
+    refused_connect(host, *reason)
+
+    if path == "sync":
+        assert warm_up_sync() is False
+    else:
+        assert asyncio.run(warm_up_async()) is False
+
+    error_type = sync_type if path == "sync" else async_type
+    assert [record.getMessage() for record in caplog.records] == [
+        _unreachable_line(error_type)
+    ]
+
+
+# A URL with no userinfo and one `@`, in its query or its database name:
+# `make_url` accepts it, taking all that stands before the `@` for a username and
+# a password and what follows it for the host. So `safe_target` named what
+# followed. The first is from the review of #582; `sslpassword`, the encoded
+# name, the database name and the netlocs that do not read are from the reviews
+# of #586.
+_AT_WITHOUT_A_USERINFO_URLS = [
+    "postgresql://h:5432/db?user=usr&password=p@ss",
+    "postgresql://h:5432/db?password=p@ss",
+    # The host read is `b&password=secret`: the whole password.
+    "postgresql://h:5432/db?application_name=a@b&password=secret",
+    "postgresql://h:5432/db?password=secret&application_name=a@b",
+    "postgresql://[::1]:5432/db?password=p@ss",
+    "postgresql://h:5432?password=p@ss",
+    # With no port and no database, the query is read into the username.
+    "postgresql://h?password=p@ss",
+    # An empty host, which is read as an empty username.
+    "postgresql://:5432/db?password=p@ss",
+    "postgresql://h:5432/db?sslpassword=p@ss",
+    "postgresql://h:5432/db?user=u&passwor%64=p@ss",
+    # No password to log, and the host read is `b` all the same.
+    "postgresql://h:5432/db?application_name=a@b",
+    "postgresql://h:5432/d@b",
+    # No query has begun in these: the netloc alone says so.
+    "postgresql+psycopg://h:5432/d@b",
+    "postgresql://[::1]/d@b",
+    "postgresql://h:5432?a@b",
+    "postgresql://h?a@b",
+    "postgresql://:5432/d@b",
+    # The netloc does not read in these: the query alone says so.
+    "postgresql://h:${PORT}/db?password=p@ss",
+    "postgresql://h:${PORT}/db?application_name=a@b&password=secret",
+    "postgresql://h:5432,h2:5433/db?password=p@ss",
+    "postgresql://h:/db?application_name=a@b&password=secret",
+    "postgresql://h:+5432/db?password=p@ss",
+    "postgresql://::1/db?password=p@ss",
+    # A password that opens with the `@`, so nothing stands between it and `=`.
+    "postgresql://h:${PORT}/db?password=@ss",
+    # An `@` typed for a `=`: the host read is `require&password=secret`.
+    "postgresql://h:${PORT}/db?sslmode@require&password=secret",
+    # And with nothing on either side of the `@`.
+    "postgresql://h:${PORT}/db?@&password=secret",
+]
+_AT_WITHOUT_A_USERINFO_IDS = [
+    "user-too",
+    "password",
+    "password-after",
+    "password-before",
+    "ipv6",
+    "no-db",
+    "no-port",
+    "no-host",
+    "sslpassword",
+    "encoded-name",
+    "no-secret",
+    "in-database",
+    "driver-in-scheme",
+    "ipv6-in-database",
+    "bare-flag",
+    "bare-flag-no-port",
+    "no-host-in-database",
+    "port-unset",
+    "port-unset-password-after",
+    "host-list",
+    "empty-port",
+    "signed-port",
+    "ipv6-no-brackets",
+    "password-opens-with-at",
+    "at-for-equals",
+    "at-alone",
+]
+
+
+@pytest.mark.parametrize(
+    "raw", _AT_WITHOUT_A_USERINFO_URLS, ids=_AT_WITHOUT_A_USERINFO_IDS
+)
+def test_an_at_read_as_ending_a_userinfo_that_is_not_one_is_untrusted(db_url, raw):
+    db_url(raw)
+    assert safe_target() == "<unparseable DB_URL>"
+    assert engine_module.redact("rejected ss") == _UNTRUSTED_WITHHELD
+
+
+# The controls: URLs that are read as meant keep their target and their message.
+# Each row: the URL, its target, a message quoting its password, what is left.
+_TRUSTED = [
+    (_url_with("hunter2"), "host.example:5432/db", "no hunter2", "no ***"),
+    (_url_with("p%40ss"), "host.example:5432/db", "no p@ss", "no ***"),
+    (_url_with("a:b"), "host.example:5432/db", "no a:b", "no ***"),
+    (_url_with("a/b:c"), "host.example:5432/db", "no a/b:c", "no ***"),
+    (_url_with("a?b"), "host.example:5432/db", "no a?b", "no ***"),
+    (_url_with("a#b"), "host.example:5432/db", "no a#b", "no ***"),
+    # The userinfo's `@` comes before the query's `?`, and holds no password.
+    (_url_with_query("password=hunter2"), "host.example:5432/db", "no hunter2", "no ***"),
+    # A password opening with a `/` or a `?`, or digits with nothing but digits.
+    (_url_with("/ab"), "host.example:5432/db", "no /ab", "no ***"),
+    (_url_with("?ab"), "host.example:5432/db", "no ?ab", "no ***"),
+    (_url_with("12345"), "host.example:5432/db", "no 12345", "no ***"),
+    # A netloc has one port, so a second number is a password's.
+    (_url_with("1:2/x"), "host.example:5432/db", "no 1:2/x", "no ***"),
+    # A `=` with no `?` in front of it begins no query.
+    (_url_with("a=b"), "host.example:5432/db", "no a=b", "no ***"),
+    # What reads as a netloc and a path is asked at the URL's start only.
+    (_url_with("a://b/c"), "host.example:5432/db", "no a://b/c", "no ***"),
+    # No userinfo was read, so a netloc with a path behind it is just that.
+    ("postgresql://h.example:5432/db", "h.example:5432/db", "no pw", "no pw"),
+    ("postgresql://h/db?password=p@ss", "h:None/db", "no p@ss", "no ***"),
+    # A `?` in a password, not behind digits, with no `=` before the `@` and a
+    # query of its own behind it.
+    (
+        "postgresql://usr:a?b@host.example:5432/db?password=x&sslmode=require",
+        "host.example:5432/db",
+        "no a?b",
+        "no ***",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "raw,target,message,expected",
+    _TRUSTED,
+    ids=[
+        "plain",
+        "encoded-at",
+        "colon",
+        "slash",
+        "question",
+        "hash",
+        "query-form",
+        "opens-with-slash",
+        "opens-with-question",
+        "digits",
+        "two-numbers",
+        "equals",
+        "holds-a-scheme",
+        "no-userinfo",
+        "query-no-port",
+        "both-forms",
+    ],
+)
+def test_a_url_read_as_meant_keeps_its_target_and_its_message(
+    db_url, raw, target, message, expected
+):
+    db_url(raw)
+    assert safe_target() == target
+    assert engine_module.redact(message) == expected
+
+
+# Each row: a URL that parses as meant and is untrusted all the same, the same
+# URL percent-encoded, and the target that one is given.
+_ACCEPTED_COSTS = [
+    (
+        "postgresql://user@server:pw@db.invalid:5432/postgres",
+        "postgresql://user%40server:pw@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://user:pw@db.invalid:5432/postgres?application_name=a@b",
+        "postgresql://user:pw@db.invalid:5432/postgres?application_name=a%40b",
+        "db.invalid:5432/postgres",
+    ),
+    # Each is also how a port or a query is written.
+    (
+        "postgresql://usr:12/pw@db.invalid:5432/postgres",
+        "postgresql://usr:12%2Fpw@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://usr:12?pw@db.invalid:5432/postgres",
+        "postgresql://usr:12%3Fpw@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://us?er:pw@db.invalid:5432/postgres",
+        "postgresql://us%3Fer:pw@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://usr:a?x=b@db.invalid:5432/postgres",
+        "postgresql://usr:a%3Fx=b@db.invalid:5432/postgres",
+        "db.invalid:5432/postgres",
+    ),
+    (
+        "postgresql://usr:a?b@db.invalid:5432/p&q",
+        "postgresql://usr:a%3Fb@db.invalid:5432/p&q",
+        "db.invalid:5432/p&q",
+    ),
+]
+_ACCEPTED_COST_IDS = [
+    "at-in-username",
+    "at-after-host",
+    "digits-slash",
+    "digits-question",
+    "question-in-username",
+    "question-then-equals",
+    "question-then-ampersand",
+]
+
+
+@pytest.mark.parametrize(
+    "raw,encoded,target", _ACCEPTED_COSTS, ids=_ACCEPTED_COST_IDS
+)
+def test_accepted_cost_a_url_that_parses_is_untrusted_until_encoded(
+    db_url, raw, encoded, target
+):
+    """
+    **Accepted** (#566): the rule reads the text, so these lose their target and
+    their message, and Alembic refuses them, although each parses as meant. The
+    percent-encoded spelling is the remedy.
+    """
+    db_url(raw)
+    assert safe_target() == "<unparseable DB_URL>"
+    assert engine_module.redact("connection timed out") == _UNTRUSTED_WITHHELD
+
+    db_url(encoded)
+    assert safe_target() == target
+    assert engine_module.redact("connection timed out") == "connection timed out"
+
+
+@pytest.mark.parametrize(
+    "password,target",
+    [
+        # All digits: logged as the port.
+        ("12345", "user:12345/None"),
+        # Digits up to a `/`: what follows is the database, so all of it is
+        # logged.
+        ("12/secret", "user:12/secret"),
+        # `int` reads more than digits: this too is a port and a database.
+        ("1_2/secret", "user:12/secret"),
+        # Digits up to a `?`: what follows is read as the query and not logged.
+        ("12?secret", "user:12/None"),
+    ],
+    ids=["all-digits", "slash", "underscore", "question"],
+)
+def test_accepted_gap_a_password_opening_with_digits_and_no_host(
+    db_url, password, target
+):
+    """
+    **Accepted** (#566): with the host missing the text reads as host ``user``
+    and a port, and nothing in it tells it from a URL that means that.
+    """
+    db_url(f"postgresql://user:{password}")
+    assert safe_target() == target
+
+
+@pytest.mark.parametrize(
+    "password,target",
+    [("hun@ter2", "ter2:None/None"), ("hun@ter2/x", "ter2:None/x")],
+    ids=["host", "database"],
+)
+def test_accepted_gap_an_at_in_a_password_with_no_host_logs_its_tail(
+    db_url, password, target
+):
+    """
+    **Accepted** (#566): with the host missing the text reads as password
+    ``hun`` and a host, and nothing in it tells it from a URL that means that.
+    """
+    db_url(f"postgresql://user:{password}")
+    assert safe_target() == target
+
+
+@pytest.mark.parametrize(
+    "raw,target",
+    [
+        ("postgresql://h:/d@b", "b:None/None"),
+        ("postgresql://h:${PORT}/d@b", "b:None/None"),
+        ("postgresql://::1/d@b", "b:None/None"),
+        # A second slip, and the text logged is the password's: a `&` typed for
+        # the `?`, or an `@` for the `=` of the last parameter.
+        ("postgresql://h:/db&password=p@ss", "ss:None/None"),
+        ("postgresql://h:${PORT}/db?password@secret", "secret:None/None"),
+    ],
+    ids=[
+        "empty-port",
+        "port-unset",
+        "ipv6-no-brackets",
+        "ampersand-for-question",
+        "at-for-the-last-equals",
+    ],
+)
+def test_accepted_gap_a_netloc_that_is_not_a_host_and_a_port(db_url, raw, target):
+    """
+    **Accepted** (#566): with no userinfo, these show neither sign of it, so the
+    text behind the ``@`` is logged as the host, and Alembic goes on with it.
+    """
+    db_url(raw)
+    assert safe_target() == target
+    assert engine_module.refuse_untrusted_url(raw) is None
+
+
+@pytest.mark.parametrize(
+    "password,expected",
+    [
+        (
+            "ab&cd",
+            "bad dsn postgresql+psycopg://usr@host.example:5432/db?password=***&cd",
+        ),
+        (
+            "ab%26cd",
+            "bad dsn postgresql+psycopg://usr@host.example:5432/db?password=***",
+        ),
+    ],
+    ids=["gap", "encoded"],
+)
+def test_accepted_gap_an_unescaped_ampersand_ends_a_query_password(
+    db_url, password, expected
+):
+    """
+    **Accepted** (#566): ``&`` separates one parameter from the next, so the
+    password read is ``ab``, and ``cd`` stays where a message quotes the URL
+    rewritten. Written ``%26`` it is stripped whole. The message is SYNTHETIC:
+    ``cd`` has no ``=``, so no driver is handed it.
+    """
+    db_url(_url_with_query(f"password={password}"))
+    assert engine_module.redact(
+        "bad dsn postgresql+psycopg://usr@host.example:5432/db?password=" + password
+    ) == expected
+
+
+# The refusal migrations/env.py calls, online and offline. Alembic is not
+# installed for `make test`, so it is driven here without it.
+
+_REFUSAL = (
+    "DB_URL may not be read as written, so alembic will not use it, and nothing "
+    "of it is shown here. Check that it names a host, write a literal @ in it "
+    "as %40, and a / or ? in its username or password as %2F or %3F."
+)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    _ROW_URLS + _AT_WITHOUT_A_USERINFO_URLS,
+    ids=_ROW_IDS + _AT_WITHOUT_A_USERINFO_IDS,
+)
+def test_an_untrusted_url_is_refused_without_quoting_it(raw):
+    """
+    The whole text is pinned, so nothing of the URL is in it. **And the error
+    that rejected it is neither its cause nor its context**: whatever renders
+    the chain would print what that error quotes.
+    """
+    with pytest.raises(SystemExit) as refusal:
+        engine_module.refuse_untrusted_url(raw)
+    assert refusal.value.code == _REFUSAL
+    assert refusal.value.__cause__ is None
+    assert refusal.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "raw", [raw for raw, *_ in _ACCEPTED_COSTS], ids=_ACCEPTED_COST_IDS
+)
+def test_accepted_cost_a_url_that_parses_is_refused(raw):
+    """**Accepted** (#566): each would connect, and Alembic refuses it."""
+    with pytest.raises(SystemExit):
+        engine_module.refuse_untrusted_url(raw)
+
+
+@pytest.mark.parametrize("raw", [raw for raw, *_ in _TRUSTED] + [FAKE_URL])
+def test_a_url_read_as_meant_is_not_refused(raw):
+    assert engine_module.refuse_untrusted_url(raw) is None
+
+
+def test_accepted_gap_a_parameter_cut_from_a_query_password_is_named_by_the_driver(
+    db_url, monkeypatch, caplog
+):
+    """
+    **Accepted** (#566): with an ``=`` behind the unescaped ``&``, what follows
+    is a parameter the driver is handed. asyncpg refuses one it does not know by
+    name, before it opens anything, so this runs the real ``connect``.
+    """
+    monkeypatch.setattr(engine_module, "is_enabled", lambda: True)
+    db_url(_url_with_query("password=ab&cd=1"))
+
+    assert asyncio.run(warm_up_async()) is False
+    assert [record.getMessage() for record in caplog.records] == [
+        "Call log unreachable at host.example:5432/db — writes will be skipped "
+        "(TypeError: connect() got an unexpected keyword argument 'cd')"
+    ]
+
+
+def test_accepted_gap_the_sync_driver_names_the_cut_off_parameter_too(
+    db_url, monkeypatch, caplog
+):
+    """
+    **Accepted** (#566): psycopg refuses it by name as asyncpg does. **The host
+    is an address**, because psycopg looks a name up before it checks the
+    parameters; nothing is opened, so this too runs the real ``connect``.
+    """
+    monkeypatch.setattr(engine_module, "is_enabled", lambda: True)
+    db_url("postgresql://usr@192.0.2.1:5432/db?password=ab&cd=1")
+
+    assert warm_up_sync() is False
+    assert [record.getMessage() for record in caplog.records] == [
+        "Call log unreachable at 192.0.2.1:5432/db — writes will be skipped "
+        '(ProgrammingError: (psycopg.ProgrammingError) invalid connection option "cd"'
+        "\n[text after the main line withheld (#464)]"
+        "\n(Background on this error at: https://sqlalche.me/e/21/f405))"
+    ]

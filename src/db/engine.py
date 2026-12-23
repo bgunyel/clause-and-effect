@@ -18,7 +18,8 @@ The alternative — one engine on a dedicated background loop, with synchronous
 callers blocking on ``run_coroutine_threadsafe`` — was considered and not taken.
 It saves a dependency and costs a thread whose shutdown has to be right.
 
-**Nothing here decides whether a failure is fatal.** These functions build,
+**Nothing here decides whether a failure is fatal**, save
+:func:`refuse_untrusted_url`, which stops a migration. These functions build,
 connect and report; the failure policy of design §Failure policy — catch, never
 raise into a judged call, never fail silently — belongs to the repository layer
 above. What this module guarantees is that the failure arrives *fast*, which is
@@ -254,9 +255,88 @@ def raw_url() -> str:
     return get_settings().DB_URL.get_secret_value().strip()
 
 
+# The start of a URL that reads as a netloc, a host and perhaps a port in
+# digits, with a path or a query behind it. See _trusted_url().
+_NETLOC_AND_BEYOND = re.compile(r"[\w+]+://(?:\[[^\]]*\]|[^:@]*)(?::\d+)?[/?]")
+# A query that had already begun at the `@`: a `=` stands between its `?` and
+# the `@`, or it runs on behind the `@` to a `&` with no new `?` before that.
+_QUERY_OVER_THE_AT = re.compile(r"\?[^@]*(?:=[^@]*@|@[^?]*&)")
+
+
+def _trusted_url(raw: str) -> URL | None:
+    """
+    :func:`make_url` of ``raw``, or ``None`` where ``raw`` is **untrusted**: it
+    cannot be taken to have been read as its writer meant, so nothing read from
+    it, or said about it, may be printed (#566). :func:`safe_target`,
+    :func:`redact` and :func:`refuse_untrusted_url` all ask here, so the three
+    cannot drift. :func:`redact` states what this gives up and what it does not
+    see; this says why each clause is there:
+
+    - :func:`make_url` rejects it. Its error quotes a part of the password:
+      ``postgresql://user:hunter2``, the host missing, gives ``invalid literal
+      for int() with base 10: 'hunter2'``.
+    - It holds more than one literal ``@``. An unescaped one in the password
+      ends the password early, and the rest of it is read as the host. Asking
+      whether the parsed host holds an ``@``, as #566 first proposed, is too
+      narrow: of ``user:hun@ter2/x@host`` the host read is ``ter2``.
+    - :func:`make_url` read a userinfo where the text says there may be none.
+      Its pattern lets a password run on over a ``/`` and a ``?``, so with no
+      userinfo, one ``@`` in the query or the database name makes it take the
+      host and the port for a username and a password, and what follows the
+      ``@`` for the host: of ``h:5432/db?application_name=a@b&password=secret``
+      the host read is ``b&password=secret``. **The clauses ask about that
+      misreading, not about what the query names**: an ``sslpassword`` holding
+      an ``@`` puts its tail in the host the same way. Two signs are asked for,
+      because each misses what the other catches:
+
+      - the text reads as a netloc, a host and perhaps a port in digits, with a
+        path or a query behind it. ``h:5432/d@b``, with no query at all, sends
+        a migration to host ``b``;
+      - a query had already begun at the ``@``: a ``=`` stands before it, or a
+        ``&`` behind it with no new ``?``. This needs no netloc that reads
+        well: of ``h:${PORT}/db?password=p@ss``, the port never substituted,
+        the host read is ``ss``, and of
+        ``h:${PORT}/db?sslmode@require&password=secret`` it is
+        ``require&password=secret``.
+    """
+    if raw.count("@") > 1:
+        return None
+    try:
+        url = make_url(raw)
+    except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
+        return None
+    if url.username is not None and (
+        _NETLOC_AND_BEYOND.match(raw) or _QUERY_OVER_THE_AT.search(raw)
+    ):
+        return None
+    return url
+
+
+def refuse_untrusted_url(raw: str) -> None:
+    """
+    Stop a migration before it uses an untrusted ``raw`` (#566): an error that
+    reaches the command's traceback can quote a part of the password. The
+    migration environment calls this, online and offline, and it is here so
+    that a test can drive it without Alembic installed.
+
+    ``SystemExit``, so that the command reports the setting and no traceback.
+    **Raised outside any handler**, the parse's being in :func:`_trusted_url`,
+    so it carries no cause and no context for whatever renders the chain.
+    """
+    if _trusted_url(raw) is None:
+        raise SystemExit(
+            "DB_URL may not be read as written, so alembic will not use it, and "
+            "nothing of it is shown here. Check that it names a host, write a "
+            "literal @ in it as %40, and a / or ? in its username or password "
+            "as %2F or %3F."
+        )
+
+
 def safe_target() -> str:
     """
-    ``host:port/database`` — the only form of the URL that may be logged.
+    ``host:port/database`` — the only form of the URL that may be logged, and
+    ``<unparseable DB_URL>`` for every untrusted one (:func:`_trusted_url`),
+    though some of those parse (#566).
 
     Returns a placeholder rather than raising when there is nothing to describe,
     since this is called from failure paths and a logging helper that throws
@@ -272,9 +352,8 @@ def safe_target() -> str:
         return "<DB_URL unreadable>"
     if not raw:
         return "<no DB_URL>"
-    try:
-        url = make_url(raw)
-    except Exception:
+    url = _trusted_url(raw)
+    if url is None:
         return "<unparseable DB_URL>"
     return f"{url.host}:{url.port}/{url.database}"
 
@@ -423,10 +502,71 @@ def redact(message: object) -> str:
     :func:`make_url`'s password as U+FFFD, so how the URL spelled it is matched
     only inside the URL as configured.
 
-    **One gap in stripping the password is open, and it can log it or part of
-    it.** When :func:`make_url` raises, only that exact URL is stripped, and an
-    unescaped ``@`` in the password makes it raise or end the password early
-    (#566).
+    **An untrusted URL withholds the message** (#566): what would be stripped
+    was not read as written, and ``make_url``'s own error quotes a part of the
+    password. :func:`safe_target` then names nothing either, and
+    :func:`refuse_untrusted_url` stops a migration. A non-empty ``DB_URL`` is
+    untrusted when :func:`make_url` rejects it, when it holds more than one
+    literal ``@``, or when a userinfo was read and either the text reads as a
+    host, perhaps with a port in digits, and a ``/`` or a ``?`` behind it, or a
+    query had already begun at the ``@``: a ``?`` with a ``=`` between it and
+    the ``@``, or with a ``&`` behind the ``@`` and no new ``?`` before that
+    (:func:`_trusted_url` says why each). Whether the call log connects is not
+    changed: the engines still try the URL.
+
+    **What that gives up**, each a URL that parses as meant and is untrusted all
+    the same, and each trusted once that character is percent-encoded:
+
+    - more than one literal ``@``, as with one in the username
+      (``user@server:pw@host``) or one after the host of a URL with a userinfo
+      (``…/db?application_name=a@b``);
+    - a password that opens with digits and then a ``/`` or a ``?``:
+      ``usr:12/secret@h/db`` is also how a host ``usr``, a port ``12`` and a
+      database ``secret@h/db`` are written;
+    - a username holding a ``?``, which is also how a query starts;
+    - a password holding a ``?`` with a ``=`` after it (``usr:a?x=b@h/db``), or
+      with a ``&`` behind the ``@`` and no ``?`` before it (``usr:a?b@h/p&q``),
+      which is how a query goes on.
+
+    The call log loses the target and the message from its lines, and Alembic
+    refuses the URL, so there this stops one that works.
+
+    **What it does not see**, accepted because nothing in the text tells these
+    from a URL that means what it reads as, each pinned by a test:
+
+    - with the host missing, a password with no ``@`` whose part before its
+      first ``/`` or ``?`` is a number as :class:`int` reads one, so digits,
+      and also ``+12``
+      or ``1_2``: ``postgresql://user:12345`` reads as host ``user``, port
+      ``12345``, and ``postgresql://user:12/secret`` as port ``12``, database
+      ``secret``, so :func:`safe_target` logs it;
+    - with the host missing, a password holding one ``@`` and neither sign:
+      ``postgresql://user:hun@ter2`` reads as password ``hun``, host ``ter2``,
+      so the password's tail is logged as the target;
+    - with no userinfo and one ``@``, a URL that shows neither sign: it does not
+      read as a host, perhaps with a port in digits, and a ``/`` or a ``?`` (an
+      empty port, a ``${PORT}`` never substituted, a list of hosts, an IPv6
+      address with no brackets), and no ``=`` or ``&`` stands where the second
+      sign looks for one. What follows the ``@`` is read as the host, so it is
+      logged as the target and Alembic goes on with it. Of ``h:/d@b`` that is
+      ``b``, no password. It is password text where a second slip puts some
+      behind the ``@``: ``h:/db&password=p@ss``, a ``&`` typed for the ``?``,
+      logs ``ss``, and ``h:/db?password@secret``, an ``@`` typed for the ``=``
+      of the last parameter, logs ``secret``;
+    - an unescaped ``&`` ends a query's password early, and what follows is
+      read as another parameter. Of ``?password=ab&cd`` the password read is
+      ``ab``; ``cd``, having no ``=``, is dropped, so no driver is handed it,
+      and it stays where a message quotes the URL rewritten. Of
+      ``?password=ab&cd=1`` the driver is handed ``cd``, and both warm-ups log
+      an error that names it, the sync one where the host resolves. Written
+      ``%26`` the whole of it is stripped.
+
+    **One more is open, and this rule does not cover it** (#585): an unescaped
+    ``/`` in the username ends the netloc early, so of
+    ``postgresql://corp/usr:pw@h/db`` the database read holds the password, and
+    :func:`safe_target` logs it. Reported there too, and with no ``@`` at all: a
+    ``&`` typed for the ``?``, ``usr:pw@h/db&password=secret``, leaves the
+    parameter in the database name.
 
     **Settings that cannot be read withhold the message** (#449): without the
     URL there is nothing to strip, and a message that may quote it cannot be
@@ -448,7 +588,17 @@ def redact(message: object) -> str:
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: it could not be rendered as text>"
     try:
-        secrets = _secrets(raw_url())
+        raw = raw_url()
+        secrets: list[_Secret] = []
+        if raw:
+            url = _trusted_url(raw)
+            if url is None:
+                return (
+                    "<message withheld: DB_URL may not be read as written, so it "
+                    "cannot be redacted; a literal @ in it must be written %40, "
+                    "and a / or ? in its username or password %2F or %3F>"
+                )
+            secrets = _secrets(raw, url)
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
         return "<message withheld: DB_URL unreadable, so it cannot be redacted>"
     try:
@@ -461,20 +611,14 @@ def redact(message: object) -> str:
     return _strip_secrets(text_out, secrets)
 
 
-def _secrets(raw: str) -> list[_Secret]:
+def _secrets(raw: str, url: URL) -> list[_Secret]:
     """
     What :func:`redact` strips out of a message, each as a pattern with what
     stands for it: the URL ``raw``, matched as it is, then every spelling of
-    each password it carries, the userinfo one and each ``password`` query
-    value. Empty with no URL configured.
+    each password ``url``, its parse, carries, the userinfo one and each
+    ``password`` query value.
     """
-    if not raw:
-        return []
-    try:
-        url = make_url(raw)
-        userinfo, query = url.password, url.query.get("password", ())
-    except Exception:  # noqa: BLE001 — a failure path's helper; see redact()
-        userinfo, query = None, ()
+    userinfo, query = url.password, url.query.get("password", ())
     # A parameter given once is a string, and given twice a tuple of them.
     passwords = (userinfo, *((query,) if isinstance(query, str) else query))
     patterns = [(re.escape(raw), "<DB_URL>")]
