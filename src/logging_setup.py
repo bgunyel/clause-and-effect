@@ -26,7 +26,7 @@ Output goes to **stdout** by default, not the `StreamHandler` default of stderr.
 For the callers that take the default the report *is* the product rather than a
 diagnostic sidecar, and it was on stdout when it was `print`; moving it would
 silently change what a redirect captures. Every entry point but one takes it,
-through the call-log seam (:mod:`src.call_log_run`, #433), which calls this on
+through the call-log seam (:mod:`src.call_log.run`, #433), which calls this on
 entry because logging is the only channel its exit report has;
 `migrations/env.py` calls it directly.
 
@@ -97,14 +97,14 @@ def quiet_httpx() -> Iterator[None]:
 
     For the enrichment sweep's fetches. ``httpx`` logs one ``HTTP Request:``
     line at INFO per request, and the sweep makes one per fetch — how many a
-    pass may make is :mod:`src.db.sweep`'s to say, and its module docstring
+    pass may make is :mod:`src.call_log.sweep`'s to say, and its module docstring
     says it. Under :func:`setup_logging` a pass
     over 100 pending rows printed **101 lines**, measured at triage with a fake
     log and a ``MockTransport``: 100 request lines and the sweep's own report.
     At an entry point's exit those land between the entry point's output and
     the seam's exit report, for entry points that make no OpenRouter call too,
     since the working set is global. The sweep's own records — its report line
-    and its warnings — come from ``src.db.sweep``'s logger and are untouched,
+    and its warnings — come from ``src.call_log.sweep``'s logger and are untouched,
     and so is an ``httpx`` WARNING.
 
     **By logger name, not per client.** ``httpx`` logs through the one
@@ -122,7 +122,7 @@ def quiet_httpx() -> Iterator[None]:
     is; NOTSET — what ``httpx`` has when nothing configured it — becomes
     WARNING and comes back as NOTSET, so it inherits the root's level again.
 
-    It lives here and not in ``src.db.sweep`` because setting a level is
+    It lives here and not in ``src.call_log.sweep`` because setting a level is
     configuring logging, which this module does and a library does not.
     """
     logger = logging.getLogger("httpx")

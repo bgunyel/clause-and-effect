@@ -36,7 +36,7 @@ The repository rules hold here as they do for writes. Core constructs are used,
 and no ``text()``: nothing here needed #24's interval literal. Every enum is
 written with ``.value``. Nothing is bound to a ``NUMERIC`` column, since these
 are reads. A cost read *back* passes through
-:func:`~src.db.repos.statements.to_money`, so a driver that hands over a float
+:func:`~src.call_log.repos.statements.to_money`, so a driver that hands over a float
 cannot put representation error into a total.
 """
 from __future__ import annotations
@@ -50,8 +50,8 @@ from typing import Any
 
 from sqlalchemy import Select, and_, func, select
 
-from src.db.models import LlmAttempt, LlmCall, LlmRun, MetadataHeader
-from src.db.repos.statements import to_money
+from src.call_log.models import LlmAttempt, LlmCall, LlmRun, MetadataHeader
+from src.call_log.repos.statements import to_money
 
 
 # *Header carried*: the request, as sent, asked for routing metadata (#34). A
@@ -446,7 +446,7 @@ class Bypass:
     **There are two causes, and the rows cannot tell them apart.** Either the
     request was made outside any wrapper's context, which a plain thread started
     inside a wrapper is too, or it was made inside one whose own
-    set-up failed, which makes the call unlogged (#491, :mod:`src.llm.call`).
+    set-up failed, which makes the call unlogged (#491, :mod:`src.call_log.call`).
     The second logs one warning per call, *setting up a model call's row
     failed*, so look for it in the run's output before looking for a caller
     that skipped the wrapper.

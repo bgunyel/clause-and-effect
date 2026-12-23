@@ -113,7 +113,7 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
         ap.error("--out-dir is required")
     # Before the seam, so that a refusal does not exit-sweep the log it names
     # (`probe_generation_fetch_timing`, #516's review).
-    from src.db.engine import is_enabled
+    from src.call_log.engine import is_enabled
 
     if is_enabled():
         ap.error("the call log is enabled: rerun with DB_URL= so that no exit sweep "
@@ -156,7 +156,7 @@ def instrument(resolver: str, stall: float | None) -> None:
 
 def fake_log(rows: int, asynchronous: bool) -> Any:
     """A repository that serves ``rows`` pending rows and takes any writes."""
-    from src.db.repos.statements import EnrichmentLanded
+    from src.call_log.repos.statements import EnrichmentLanded
 
     pending = [(uuid.UUID(int=i + 1), f"gen-probe518-{i}", False) for i in range(rows)]
 
@@ -189,7 +189,7 @@ def fake_log(rows: int, asynchronous: bool) -> Any:
 
 def measured(args: argparse.Namespace) -> tuple[Any, Dict[str, Any]]:
     """The fake log and the arguments of one child's sweep, the lookup instrumented."""
-    from src.db import sweep
+    from src.call_log import sweep
 
     instrument(args.resolver, args.stall)
     log = fake_log(args.rows, asynchronous=args.child == "async")
@@ -197,7 +197,7 @@ def measured(args: argparse.Namespace) -> tuple[Any, Dict[str, Any]]:
 
 
 def emit_start() -> None:
-    from src.db import sweep
+    from src.call_log import sweep
 
     emit("sweep_start", budget=sweep.EXIT_BUDGET, fetch_timeout=sweep.FETCH_TIMEOUT)
 
@@ -207,7 +207,7 @@ def emit_return(report: Any) -> None:
 
 
 def child_sync(args: argparse.Namespace) -> None:
-    from src.db import sweep
+    from src.call_log import sweep
 
     log, kwargs = measured(args)
     emit_start()
@@ -215,7 +215,7 @@ def child_sync(args: argparse.Namespace) -> None:
 
 
 async def sweep_once_async(args: argparse.Namespace) -> None:
-    from src.db import sweep
+    from src.call_log import sweep
 
     log, kwargs = measured(args)
     emit_start()

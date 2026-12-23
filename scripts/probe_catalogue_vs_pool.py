@@ -26,7 +26,7 @@ that lost none.
 **Read-only and unbilled.** `GET /api/v1/models/{author}/{slug}/endpoints` is a
 catalogue read, not a generation, so nothing here is a call in the sense the
 acceptance queries count. It is deliberately *not* wired through
-`src/llm/call.py`: this makes no model call and must not appear in the call log.
+`src/call_log/call.py`: this makes no model call and must not appear in the call log.
 
 Run:
 

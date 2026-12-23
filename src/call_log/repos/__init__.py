@@ -13,8 +13,8 @@ neither of which a caller reading a float off a JSON body would do unprompted.
 what did not land. The analysis of the rows is a caller, in
 :mod:`src.log_analysis` (#587).
 """
-from src.db.repos.call_log import AsyncCallLog, SyncCallLog
-from src.db.repos.ledger import LEDGER, WriteLedger, reset_ledger
+from src.call_log.repos.call_log import AsyncCallLog, SyncCallLog
+from src.call_log.repos.ledger import LEDGER, WriteLedger, reset_ledger
 
 __all__ = [
     "LEDGER",

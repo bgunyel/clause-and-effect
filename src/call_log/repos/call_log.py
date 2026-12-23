@@ -5,7 +5,7 @@ The repository the rest of the code talks to. Two flavours, one set of rules.
 because an asyncpg connection is bound to the event loop that opened it and only
 one of the two engines is ever built in a given process — save the socket
 patch's accepted exception, a process sending through both ``httpx`` clients
-(see :mod:`src.db.engine`). The two classes are deliberately parallel and the
+(see :mod:`src.call_log.engine`). The two classes are deliberately parallel and the
 duplication is deliberate: the bodies differ only by ``await``, save two
 stated differences. ``AsyncCallLog.read``'s ``off_loop`` shapes a read in a
 worker thread and has no sync counterpart because there is no event
@@ -20,7 +20,7 @@ the other.
 interrupt is not swallowed (below). Design §Failure policy: a
 logging failure must never fail a judged call, and must never be silent. Every
 write method returns whether the write landed, counts itself in
-:data:`~src.db.repos.ledger.LEDGER`, and logs the first failure of each kind. A
+:data:`~src.call_log.repos.ledger.LEDGER`, and logs the first failure of each kind. A
 caller that wants to know can read the return value; a caller that does not may
 ignore it, which is the common case and the reason the return type is a plain
 ``bool``.
@@ -33,8 +33,8 @@ serve other projects, and what one of them asks of its rows is its own.
 
 A read returns its shaped result, or ``None`` when it
 did not run, and counts itself in the same ledger **as a read**: a read
-that ran through :meth:`~src.db.repos.ledger.WriteLedger.record_read`, one that
-failed through :meth:`~src.db.repos.ledger.WriteLedger.record_read_failed`,
+that ran through :meth:`~src.call_log.repos.ledger.WriteLedger.record_read`, one that
+failed through :meth:`~src.call_log.repos.ledger.WriteLedger.record_read_failed`,
 which warns of every failed read and says *read* (#546). So do the sweep's two
 working-set reads, :meth:`pending_enrichment` and :meth:`newest_pending`. Until
 #440 a failed read was booked as a failed write, and a process that only read
@@ -53,9 +53,9 @@ arrives as it left. **Where it is counted
 depends on the statement**, so that nothing is counted twice: every read and
 every sweep pass here; a single-row write not here but by its caller, since
 :meth:`_write` still catches ``Exception`` only. The attempt row, and the run
-row opened before it, are counted in :mod:`src.db.capture.socket_patch`; the
-run's finish at the seam, :mod:`src.call_log_run`; the call row, and the run
-row the recorder opens before it, in :mod:`src.db.capture.recorder` (#393).
+row opened before it, are counted in :mod:`src.call_log.capture.socket_patch`; the
+run's finish at the seam, :mod:`src.call_log.run`; the call row, and the run
+row the recorder opens before it, in :mod:`src.call_log.capture.recorder` (#393).
 Counting in :meth:`_write` was rejected (Bertan, 2026-12-15): it would count every
 interrupted attempt twice unless the socket's handlers went, and every test
 that fakes at this module's boundary would bypass it. The price is that a
@@ -165,11 +165,11 @@ from typing import Any, TypeVar
 
 from sqlalchemy import Executable
 
-from src.db import engine as engine_module
-from src.db.counting import count_guarded
-from src.db.models import LlmAttempt, LlmCall, LlmRun
-from src.db.repos import statements
-from src.db.repos.ledger import LEDGER
+from src.call_log import engine as engine_module
+from src.call_log.counting import count_guarded
+from src.call_log.models import LlmAttempt, LlmCall, LlmRun
+from src.call_log.repos import statements
+from src.call_log.repos.ledger import LEDGER
 
 logger = logging.getLogger(__name__)
 
@@ -259,7 +259,7 @@ def _sweep_failed(exc: BaseException) -> None:
     confirmed (:func:`_commit_failed`, #465), counted and, first of its kind,
     said — by its type only, as :func:`_first_try_failed` is: a sweep write
     binds the whole generation record (#436's review round 6, C10), and the
-    message :func:`~src.db.engine.redact` leaves can still quote a bound
+    message :func:`~src.call_log.engine.redact` leaves can still quote a bound
     value, for the reasons that function gives. It is said once per process,
     so at every entry point's exit while a set-aside row is pending.
     """
@@ -285,7 +285,7 @@ def _first_try_failed(kind: type[Exception]) -> None:
     ``workspace_id``. This line is logged on every pass whose first
     transaction failed before its commit, as :func:`_commit_failed`'s is on
     every one that failed at it, not once per kind like the ledger's for a
-    write. Since #464 :func:`~src.db.engine.redact` would withhold the
+    write. Since #464 :func:`~src.call_log.engine.redact` would withhold the
     parameters and the server's ``CONTEXT:`` here too, but not a value the main
     error line quotes, so the type alone stays.
     """
@@ -470,7 +470,7 @@ class AsyncCallLog:
     async def newest_pending(self, llm_server: str) -> str | None:
         """
         The newest pending attempt's generation id
-        (:func:`~src.db.repos.statements.newest_pending`), or ``None`` when
+        (:func:`~src.call_log.repos.statements.newest_pending`), or ``None`` when
         there is none or the read failed, which the ledger counts as a read.
         An interrupted read is counted the same and propagates (#526).
         """
@@ -511,7 +511,7 @@ class AsyncCallLog:
         (``statements._answerable``, #463).
 
         Each write is a stamp or a deferral
-        (:func:`~src.db.repos.statements.enrichment_write`), **built inside the
+        (:func:`~src.call_log.repos.statements.enrichment_write`), **built inside the
         transaction**, so a write the builder refuses fails the transaction and
         is counted, for :meth:`_write`'s reason. The count is of writes
         executed, not rows changed: a write to a row another sweep stamped

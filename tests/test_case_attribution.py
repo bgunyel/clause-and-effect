@@ -3,7 +3,7 @@ Case attribution and the deadline in force (#435): ``with_case``,
 ``deadline_in_force``, the two forgotten-context registers, and the static net
 that holds both at every call site in scope.
 
-**Observed at the call row.** Each test drives :func:`src.llm.call.llm_call`
+**Observed at the call row.** Each test drives :func:`src.call_log.call.llm_call`
 (or the judge's :func:`~src.eval.sufficiency.llm.stage_call` over it) with a
 fake runnable, and reads what reached the repository boundary, which is a list.
 The log is enabled through the gate's own inputs, as ``test_db_capture``'s
@@ -21,14 +21,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.db import engine as engine_module
-from src.db.capture import context as context_module
-from src.db.capture import recorder
-from src.db.capture.context import (
+from src.call_log import engine as engine_module
+from src.call_log.capture import context as context_module
+from src.call_log.capture import recorder
+from src.call_log.capture.context import (
     deadline_in_force, reset_run, with_case, with_deadline, without_deadline,
 )
-from src.db.models import LlmRun
-from src.llm.call import llm_call, llm_call_sync
+from src.call_log.models import LlmRun
+from src.call_log.call import llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("77777777-7777-4777-8777-777777777777")
 WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -665,7 +665,7 @@ def judged(rows):
     after. Declared ``None`` unless the test says otherwise, as every judged
     entry point is at its root.
     """
-    from src.db.capture.context import reset_forgotten
+    from src.call_log.capture.context import reset_forgotten
     from src.eval.sufficiency.llm import stage_call
 
     reset_forgotten()
@@ -691,7 +691,7 @@ def judge_records(caplog):
 
 
 def test_an_unattributed_stage_call_warns_once_per_stage_and_counts_the_rest(judged, caplog):
-    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
+    from src.call_log.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     async def main():
         for stage in ("A2", "A2", "B", "A2"):
@@ -718,7 +718,7 @@ def test_an_undeclared_stage_call_warns_once_per_stage_and_counts_the_rest(judge
     declares at its root, so an undeclared judge call is a forgotten
     declaration, and the run says so.
     """
-    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
+    from src.call_log.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     async def main():
         for stage in ("C", "A2", "C"):
@@ -742,7 +742,7 @@ def test_an_undeclared_stage_call_warns_once_per_stage_and_counts_the_rest(judge
 
 
 def test_a_case_wrapped_declared_stage_call_is_neither_warned_nor_counted(judged, rows, caplog):
-    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
+    from src.call_log.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     async def main():
         await judged("A2", "gdpr_art5_case1")
@@ -760,7 +760,7 @@ def test_a_case_wrapped_declared_stage_call_is_neither_warned_nor_counted(judged
 
 def test_the_product_path_is_never_counted(judged):
     """``llm_call_sync`` does not pass through the judge's adapter, so it cannot be seen."""
-    from src.db.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
+    from src.call_log.capture.context import UNATTRIBUTED, UNDECLARED_DEADLINES
 
     _call("sync")
     _call("async")
@@ -791,8 +791,8 @@ def test_the_registers_report_lines(register, made, forgotten, line):
     judge call says so rather than that every one was in order (#435 review
     round 2).
     """
-    from src.db.capture import context
-    from src.db.capture.context import reset_forgotten
+    from src.call_log.capture import context
+    from src.call_log.capture.context import reset_forgotten
 
     reset_forgotten()
     for counts, was_forgotten in ((made, False), (forgotten, True)):
@@ -806,7 +806,7 @@ def test_the_registers_report_lines(register, made, forgotten, line):
 
 def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
     """``observe`` counts every call, and answers *first* only for a stage's first forgotten one."""
-    from src.db.capture.context import UNATTRIBUTED, reset_forgotten
+    from src.call_log.capture.context import UNATTRIBUTED, reset_forgotten
 
     reset_forgotten()
     answers = [
@@ -845,7 +845,7 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 # `partial(stage_call, ...)` — which a call-keyed derivation does not read as
 # one (#499 review round 2). The six lookup rules of clause 4 stay in the
 # governed scope: outside it they refuse benign uses (`Model.__table__` in
-# `src/db/repos/`, the capture layer's frame reads), so a stage under `src/`
+# `src/call_log/repos/`, the capture layer's frame reads), so a stage under `src/`
 # but outside `src/eval/` that reaches `stage_call` by a computed name,
 # `getattr(llm, 'stage_call')`, is one phase 1 cannot name, and is open.
 #
@@ -928,7 +928,7 @@ def test_the_first_forgotten_call_of_a_stage_is_counted_as_well_as_logged():
 #     none is used in scope;
 #   - a string literal, str or bytes, that begins with the name of such a
 #     module followed by a separator or nothing — `'asyncio'`,
-#     `'src.llm.call'`, `'asyncio:wait_for'`, and the spellings the resolvers
+#     `'src.call_log.call'`, `'asyncio:wait_for'`, and the spellings the resolvers
 #     also accept, `'asyncio:'`, `'asyncio..wait_for'`, `'.asyncio'`, a
 #     trailing newline (#499 review round 7: matched as a prefix, not against
 #     one spelling of the whole name) — or a path to anything under `src/`
@@ -1104,13 +1104,13 @@ from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 STAGE_CALL = "src.eval.sufficiency.llm.stage_call"
-WITH_CASE = "src.db.capture.context.with_case"
-DEADLINE = "src.db.capture.context.deadline_in_force"
-WITH_DEADLINE = "src.db.capture.context.with_deadline"
-WITHOUT_DEADLINE = "src.db.capture.context.without_deadline"
+WITH_CASE = "src.call_log.capture.context.with_case"
+DEADLINE = "src.call_log.capture.context.deadline_in_force"
+WITH_DEADLINE = "src.call_log.capture.context.with_deadline"
+WITHOUT_DEADLINE = "src.call_log.capture.context.without_deadline"
 # Calls that only create a coroutine, beside an undecorated, unrebound module-level `async def`.
 CREATE_ONLY = {WITH_CASE, WITH_DEADLINE, WITHOUT_DEADLINE}
-WRAPPERS = {"src.llm.call.llm_call", "src.llm.call.llm_call_sync"}
+WRAPPERS = {"src.call_log.call.llm_call", "src.call_log.call.llm_call_sync"}
 JUDGE_ADAPTER = "src/eval/sufficiency/llm.py"
 GOVERNED = ("src/eval/", "scripts/")
 # The outer-deadline primitives, as objects: a name is matched by what it
@@ -1672,7 +1672,7 @@ def _twice_bound(sources: list[_Source]) -> list[str]:
     the governed half left `from asyncio import timeout` beside a deferred
     `from scripts.util import timeout` in a non-governed module read as
     util's (#499 review round 7, class B). Over the whole pool it would
-    refuse 32 benign bindings (loop variables in `src/db/repos/`, measured);
+    refuse 32 benign bindings (loop variables in `src/call_log/repos/`, measured);
     over the hops, none. A hop module that binds the name only by an alias
     the resolver did not record (`b = a` before the `if` that binds `a`) is
     refused there too: the resolution stops at `module.b`, unchecked.
@@ -2245,7 +2245,7 @@ _STAGE_PATH = "src/eval/sufficiency/stage_x.py"
 # A module that re-exports the stage, as `judge.py` and `stage_a_twocall.py` do.
 _REEXPORT = (
     "from src.eval.sufficiency.stage_x import tag_claims\n"
-    "from src.db.capture.context import with_case\n"
+    "from src.call_log.capture.context import with_case\n"
     "async def aggregate(q):\n"
     "    return await with_case('c', tag_claims(q, 'a', {}))\n"
 )
@@ -2253,7 +2253,7 @@ _REEXPORT = (
 
 @pytest.mark.parametrize("probe, expected", [
     ("from src.eval.sufficiency.stage_x import tag_claims\n"
-     "from src.db.capture.context import with_case\n"
+     "from src.call_log.capture.context import with_case\n"
      "async def main():\n"
      "    await with_case('gdpr_art5_case1', tag_claims('q', 'a', {}))\n",
      [("scripts/probe.py:4", True)]),
@@ -2262,34 +2262,34 @@ _REEXPORT = (
      "    await tc('q', 'a', {})\n",
      [("scripts/probe.py:3", False)]),
     ("from src.eval.sufficiency.stage_x import tag_claims\n"
-     "from src.db.capture.context import with_case as wc\n"
+     "from src.call_log.capture.context import with_case as wc\n"
      "async def main():\n"
      "    await wc('c', tag_claims('q', 'a', {}))\n",
      [("scripts/probe.py:4", True)]),
     ("from src.eval.sufficiency import stage_x\n"
-     "from src.db.capture import context\n"
+     "from src.call_log.capture import context\n"
      "async def main():\n"
      "    await context.with_case('c', stage_x.tag_claims('q', 'a', {}))\n",
      [("scripts/probe.py:4", True)]),
     ("from src.eval.sufficiency.stage_x import tag_claims\n"
-     "from src.db.capture.context import with_case\n"
+     "from src.call_log.capture.context import with_case\n"
      "async def main():\n"
      "    with case_context('c'):\n"
      "        await tag_claims('q', 'a', {})\n",
      [("scripts/probe.py:5", False)]),
     ("from src.eval.sufficiency.stage_x import tag_claims, helper\n"
-     "from src.db.capture.context import with_case\n"
+     "from src.call_log.capture.context import with_case\n"
      "async def main():\n"
      "    await with_case('c', helper(tag_claims('q', 'a', {})))\n",
      [("scripts/probe.py:4", False)]),
     # The stage call in the case-id slot is not wrapped (#458).
     ("from src.eval.sufficiency.stage_x import tag_claims\n"
-     "from src.db.capture.context import with_case\n"
+     "from src.call_log.capture.context import with_case\n"
      "async def main(other):\n"
      "    await with_case(tag_claims('q', 'a', {}), other)\n",
      [("scripts/probe.py:4", False)]),
     ("from src.eval.sufficiency.stage_x import tag_claims\n"
-     "from src.db.capture.context import with_case\n"
+     "from src.call_log.capture.context import with_case\n"
      "async def main():\n"
      "    await with_case('c', coro=tag_claims('q', 'a', {}))\n",
      [("scripts/probe.py:4", True)]),
@@ -2405,7 +2405,7 @@ def test_phase_1_names_every_stage_call_in_every_file_it_reads(helper, expected)
 
 
 @pytest.mark.parametrize("probe, expected", [
-    ("from src.llm.call import llm_call\n"
+    ("from src.call_log.call import llm_call\n"
      "async def main():\n"
      "    await llm_call(None, 'p')\n",
      ["scripts/probe.py:3"]),
@@ -2421,8 +2421,8 @@ def test_phase_1_names_every_stage_call_in_every_file_it_reads(helper, expected)
 ])
 def test_clause_3_follows_the_adapter_s_re_export(probe, expected):
     sources = _sources({
-        JUDGE_ADAPTER: "from src.llm.call import llm_call, llm_call_sync\n",
-        "src/llm/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
+        JUDGE_ADAPTER: "from src.call_log.call import llm_call, llm_call_sync\n",
+        "src/call_log/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
         "scripts/probe.py": probe,
     })
 
@@ -2430,7 +2430,7 @@ def test_clause_3_follows_the_adapter_s_re_export(probe, expected):
 
 
 _ADAPTER = (
-    "from src.llm.call import llm_call, llm_call_sync\n"
+    "from src.call_log.call import llm_call, llm_call_sync\n"
     "async def stage_call(r, q, *, model_params, stage):\n"
     "    return await llm_call(r, q)\n"
     "run = llm_call\n"
@@ -2439,7 +2439,7 @@ _ADAPTER = (
 
 @pytest.mark.parametrize("probe, expected", [
     # Called: clause 3's and phase 1's to see, not a reference.
-    ("from src.llm.call import llm_call\n"
+    ("from src.call_log.call import llm_call\n"
      "async def main():\n"
      "    await llm_call(None, 'p')\n",
      []),
@@ -2449,7 +2449,7 @@ _ADAPTER = (
      []),
     # #460 item 6, measured permitted before the fix: by reference.
     ("import functools\n"
-     "from src.llm.call import llm_call\n"
+     "from src.call_log.call import llm_call\n"
      "async def main():\n"
      "    await functools.partial(llm_call, None)()\n",
      ["scripts/probe.py:4"]),
@@ -2473,7 +2473,7 @@ _ADAPTER = (
      "async def tag(q):\n"
      "    return await stage_call.__call__(None, q, model_params={}, stage='A2')\n",
      ["scripts/probe.py:3"]),
-    ("from src.llm.call import llm_call\n"
+    ("from src.call_log.call import llm_call\n"
      "async def main():\n"
      "    await llm_call.__wrapped__(None, 'p')\n",
      ["scripts/probe.py:3"]),
@@ -2487,7 +2487,7 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
     """
     sources = _sources({
         JUDGE_ADAPTER: _ADAPTER,
-        "src/llm/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
+        "src/call_log/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
         "scripts/probe.py": probe,
     })
 
@@ -2508,9 +2508,9 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
      "    await vars(llm)['stage_call'](None, 'q', model_params={}, stage='A2')\n",
      ["scripts/probe.py:3: getattr on src.eval.sufficiency.llm cannot be read",
       "scripts/probe.py:4: vars on src.eval.sufficiency.llm cannot be read"]),
-    ("import src.llm.call as call\n"
+    ("import src.call_log.call as call\n"
      "HANDLERS = [call]\n",
-     ["scripts/probe.py:2: src.llm.call used as a value cannot be read"]),
+     ["scripts/probe.py:2: src.call_log.call used as a value cannot be read"]),
     # Review of #460: the lookup tools themselves, reached other than by a call.
     ("import importlib\n"
      "async def main():\n"
@@ -2540,8 +2540,8 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
     # A6): a module under src/, a lookup module, a `module:attr`, a file path.
     ("import importlib\n"
      "async def main():\n"
-     "    await importlib.import_module('src.llm.call').llm_call(None, 'p')\n",
-     ["scripts/probe.py:3: the string 'src.llm.call' names a module the net reads"]),
+     "    await importlib.import_module('src.call_log.call').llm_call(None, 'p')\n",
+     ["scripts/probe.py:3: the string 'src.call_log.call' names a module the net reads"]),
     ("import sys\n"
      "async def main():\n"
      "    await sys.modules['src.eval.sufficiency.llm'].stage_call(None, 'q', model_params={}, stage='A2')\n",
@@ -2554,9 +2554,9 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
     ("import pkgutil\n"
      "import pydoc\n"
      "async def main():\n"
-     "    await pkgutil.resolve_name('src.llm.call:llm_call')(None, 'p')\n"
+     "    await pkgutil.resolve_name('src.call_log.call:llm_call')(None, 'p')\n"
      "    await pydoc.locate('src.eval.sufficiency.llm.stage_call')(None, 'q', model_params={}, stage='A2')\n",
-     ["scripts/probe.py:4: the string 'src.llm.call:llm_call' names a module the net reads",
+     ["scripts/probe.py:4: the string 'src.call_log.call:llm_call' names a module the net reads",
       "scripts/probe.py:5: the string 'src.eval.sufficiency.llm.stage_call' names a module the net reads"]),
     ("import importlib.util\n"
      "import runpy\n"
@@ -2577,7 +2577,7 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
       "scripts/probe.py:4: importlib.import_module on a relative name cannot be read",
       "scripts/probe.py:5: __import__ on a relative name cannot be read"]),
     # The package above a module the pool reads, which no file defines (A3).
-    ("import src.llm.call\n"
+    ("import src.call_log.call\n"
      "async def main():\n"
      "    await getattr(src, 'llm').call.llm_call(None, 'p')\n",
      ["scripts/probe.py:3: getattr on src cannot be read"]),
@@ -2659,7 +2659,7 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
     # at 72bbb04. A write on anything else is not one.
     ("import asyncio\n"
      "import scripts.util\n"
-     "from src.db.capture import context as ctx\n"
+     "from src.call_log.capture import context as ctx\n"
      "def patch(fake):\n"
      "    asyncio.wait_for = fake\n"
      "    del ctx.with_case\n"
@@ -2667,7 +2667,7 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
      "    asyncio.Timeout.reschedule = fake\n"
      "    fake.attr = 1\n",
      ["scripts/probe.py:5: writing wait_for on asyncio cannot be read",
-      "scripts/probe.py:6: writing with_case on src.db.capture.context cannot be read",
+      "scripts/probe.py:6: writing with_case on src.call_log.capture.context cannot be read",
       "scripts/probe.py:7: writing timeout on scripts.util cannot be read",
       "scripts/probe.py:8: writing reschedule on asyncio.Timeout cannot be read"]),
     # The controls: a module that is not one the net reads, by any of these,
@@ -2677,7 +2677,7 @@ def test_clause_3_refuses_a_wrapper_or_stage_call_used_by_reference(probe, expec
      "import sys\n"
      "def main():\n"
      "    return (pkgutil.resolve_name('json:dumps'), importlib.import_module('json'),\n"
-     "            'asyncio' in sys.modules, 'src' not in sys.modules, 'see src/llm/call.py')\n",
+     "            'asyncio' in sys.modules, 'src' not in sys.modules, 'see src/call_log/call.py')\n",
      []),
 ])
 def test_a_module_the_net_reads_is_reached_only_by_a_dotted_name(probe, expected):
@@ -2688,7 +2688,7 @@ def test_a_module_the_net_reads_is_reached_only_by_a_dotted_name(probe, expected
     """
     sources = _sources({
         JUDGE_ADAPTER: _ADAPTER,
-        "src/llm/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
+        "src/call_log/call.py": "async def llm_call(r, p):\n    pass\ndef llm_call_sync(r, p):\n    pass\n",
         "scripts/probe.py": probe,
     })
 
@@ -2722,14 +2722,14 @@ def test_a_re_export_outside_the_governed_scope_is_followed_and_not_governed():
 def test_the_resolver_reads_all_of_src_and_scripts_from_disk():
     """
     Held to literals, so the pool cannot narrow to the rule's scope unseen: a
-    re-export through ``src/llm/`` or ``src/db/`` would go unfollowed, and no
+    re-export through ``src/llm/`` or ``src/call_log/`` would go unfollowed, and no
     file in today's tree has one to turn a clause red.
     """
     assert set(_on_disk()) >= {
-        "src/llm/call.py",
-        "src/db/capture/context.py",
+        "src/call_log/call.py",
+        "src/call_log/capture/context.py",
         "src/eval/sufficiency/llm.py",
-        "src/call_log_run.py",
+        "src/call_log/run.py",
         "scripts/probe_a2_panel.py",
     }
 
@@ -2816,7 +2816,7 @@ _UTIL = "def timeout(x):\n    return x\ndef dumps(x):\n    return x\n"
     # loop target, a nested `def`, an `except ... as` — left the name read as
     # the import everywhere. `with_case` as a parameter read as the wrapper,
     # and clause 2 reported the site wrapped; measured at 72bbb04.
-    ("from src.db.capture.context import with_case\n"
+    ("from src.call_log.capture.context import with_case\n"
      "from src.eval.sufficiency.stage_x import tag_claims\n"
      "async def cell(c, with_case=lambda cid, x: x):\n"
      "    await with_case(c, tag_claims('q', 'a', {}))\n",
@@ -2841,7 +2841,7 @@ _UTIL = "def timeout(x):\n    return x\ndef dumps(x):\n    return x\n"
     # #499 review round 6: PEP 695 type parameters, a binding kind the sites
     # did not read — `with_case` as one read as the wrapper, and clause 2
     # reported the site wrapped; measured at 2d94d3b. All three kinds.
-    ("from src.db.capture.context import with_case\n"
+    ("from src.call_log.capture.context import with_case\n"
      "from src.eval.sufficiency.stage_x import tag_claims\n"
      "async def cell[with_case](c):\n"
      "    await with_case(c, tag_claims('q', 'a', {}))\n",
@@ -2880,7 +2880,7 @@ def test_a_name_bound_to_two_targets_in_one_governed_file_is_refused(probe, expe
     # measured `[]` at df2b782 by clause 4 and the twice-bound check both.
     ({"scripts/probe.py": (
         "from scripts.util2 import *\n"
-        "from src.db.capture.context import with_case\n"
+        "from src.call_log.capture.context import with_case\n"
         "async def cell(c):\n"
         "    async with timeout(5):\n"
         "        pass\n"
@@ -3054,7 +3054,7 @@ _MATRIX_HEAD = "import asyncio\nimport builtins\nfrom builtins import getattr as
 def test_every_attribute_rule_reads_every_spelling(statement, expected):
     sources = _sources({
         JUDGE_ADAPTER: _ADAPTER,
-        "src/llm/call.py": "async def llm_call(r, p):\n    pass\n",
+        "src/call_log/call.py": "async def llm_call(r, p):\n    pass\n",
         "scripts/util.py": _UTIL,
         "scripts/probe.py": _MATRIX_HEAD + statement,
     })
@@ -3079,7 +3079,7 @@ def test_every_attribute_rule_reads_every_spelling(statement, expected):
     # name: an alias (A4), an import of a module or of a name from one (F1).
     pytest.param("import asyncio\nclass K:\n    m = asyncio\n",
                  ["scripts/probe.py:3: asyncio used as a value cannot be read"], id="class body alias"),
-    pytest.param("class K:\n    import asyncio\n    from asyncio import wait_for\n    from src.llm.call import llm_call\n",
+    pytest.param("class K:\n    import asyncio\n    from asyncio import wait_for\n    from src.call_log.call import llm_call\n",
                  ["scripts/probe.py:2: an import in a class body is reached as K.name, which cannot be read",
                   "scripts/probe.py:3: an import in a class body is reached as K.name, which cannot be read",
                   "scripts/probe.py:4: an import in a class body is reached as K.name, which cannot be read"],
@@ -3113,21 +3113,21 @@ def test_every_attribute_rule_reads_every_spelling(statement, expected):
     # 5599e18. Now a read root followed by a separator or the end, anywhere
     # whitespace and separators are accepted around it.
     pytest.param("import pkgutil, pydoc, site\ndef f():\n"
-                 "    return (pkgutil.resolve_name('asyncio:'), pkgutil.resolve_name('src.llm.call:llm_call\\n'),\n"
+                 "    return (pkgutil.resolve_name('asyncio:'), pkgutil.resolve_name('src.call_log.call:llm_call\\n'),\n"
                  "            pydoc.locate('asyncio..wait_for'), pydoc.locate('.asyncio'), site.addsitedir('src/eval/sufficiency'))\n",
                  ["scripts/probe.py:3: the string 'asyncio:' names a module the net reads",
-                  "scripts/probe.py:3: the string 'src.llm.call:llm_call\\n' names a module the net reads",
+                  "scripts/probe.py:3: the string 'src.call_log.call:llm_call\\n' names a module the net reads",
                   "scripts/probe.py:4: the string 'asyncio..wait_for' names a module the net reads",
                   "scripts/probe.py:4: the string '.asyncio' names a module the net reads",
                   "scripts/probe.py:4: the string 'src/eval/sufficiency' names a module the net reads"],
                  id="the resolvers' other spellings of a name"),
-    pytest.param("def f():\n    return ('asyncio_helper', 'sys is down', 'see src/llm/call.py', 'scripts_dir')\n",
+    pytest.param("def f():\n    return ('asyncio_helper', 'sys is down', 'see src/call_log/call.py', 'scripts_dir')\n",
                  [], id="control: a read root as part of a longer word or of prose"),
 ])
 def test_the_builtins_the_positions_and_the_import_roots_in_every_spelling(probe, expected):
     sources = _sources({
         JUDGE_ADAPTER: _ADAPTER,
-        "src/llm/call.py": "async def llm_call(r, p):\n    pass\n",
+        "src/call_log/call.py": "async def llm_call(r, p):\n    pass\n",
         "scripts/probe.py": probe,
     })
 
@@ -3139,7 +3139,7 @@ def test_the_builtins_the_positions_and_the_import_roots_in_every_spelling(probe
 _PROBE_HEAD = (
     "import asyncio\n"
     "from src.eval.sufficiency.stage_x import tag_claims\n"
-    "from src.db.capture.context import deadline_in_force, with_case, with_deadline, without_deadline\n"
+    "from src.call_log.capture.context import deadline_in_force, with_case, with_deadline, without_deadline\n"
     "T = 240\n"
 )
 
@@ -3324,7 +3324,7 @@ def _deadline_sources(body: str) -> list[_Source]:
      "    with deadline_in_force.__wrapped__(T):\n"
      "        await with_case(c, tag_claims('q', 'a', {}))\n",
      ["scripts/probe.py:6: deadline_in_force named outside the wrappers",
-      "scripts/probe.py:6: __wrapped__ on src.db.capture.context.deadline_in_force cannot be read"]),
+      "scripts/probe.py:6: __wrapped__ on src.call_log.capture.context.deadline_in_force cannot be read"]),
     # #499 review round 3, class D: an alias the resolver never recorded —
     # `b = a` walked before the `if` that binds `a` — was exempt as one it
     # follows; measured `[]` at df2b782, in a function and at module level.

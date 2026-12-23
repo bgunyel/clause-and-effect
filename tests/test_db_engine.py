@@ -45,8 +45,8 @@ from sqlalchemy.exc import (
     StatementError,
 )
 
-from src.db import engine as engine_module
-from src.db.engine import (
+from src.call_log import engine as engine_module
+from src.call_log.engine import (
     engine_url,
     get_async_engine,
     get_sync_engine,

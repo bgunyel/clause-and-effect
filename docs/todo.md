@@ -798,7 +798,7 @@ structurally cannot see.
    what is applied, two corrections marked in place, five departures collected,
    and a `Verified against` line that no longer reads "nothing".
 
-   **The wrapper, and the context the socket will read.** `src/db/capture/`
+   **The wrapper, and the context the socket will read.** `src/call_log/capture/`
    holds three scopes with three lifetimes — the run is the process (built
    lazily, so a script that never calls a model never shells out to git), the
    case is set by whoever iterates cases, and the call is published for the
@@ -2512,9 +2512,9 @@ per the priority order above.
      descriptive acceptance reads*). No command runs it yet, and it has never
      been run against real data. It does not wait on the enrichment sweep:
      the socket writes an attempt's `cost` from the response body as it
-     writes the row (`src/db/capture/socket_patch.py`), and the sweep fills in
+     writes the row (`src/call_log/capture/socket_patch.py`), and the sweep fills in
      the routing chain, latency and generation record, never `cost`
-     (`enrich_attempt` in `src/db/repos/statements.py`).
+     (`enrich_attempt` in `src/call_log/repos/statements.py`).
 
 - [x] **Lift the generic LLM machinery out of `src/eval/sufficiency/llm.py` into
   a shared `src/llm/` tier — Bertan, 2026-08-26. Done 2026-09-04.** Raised on
@@ -2525,7 +2525,7 @@ per the priority order above.
   live inside one of them.
 
   **What was built.** `src/llm/` beside `config.py`, exporting nothing from its
-  `__init__` for the reason `src/db/capture/` does:
+  `__init__` for the reason `src/call_log/capture/` does:
 
   | module | holds |
   |---|---|
@@ -2558,7 +2558,7 @@ per the priority order above.
   new seam, no survivors: dropping the stage prefix (6 failures), swallowing the
   re-wording (13), dropping the failed call's record (4). All fourteen probe
   scripts still import. Import cost re-measured: `src.llm.channels` 0.000s,
-  `src.llm.structured` 0.105s, `src.llm.call` 0.107s, `src.eval.sufficiency.llm`
+  `src.llm.structured` 0.105s, `src.call_log.call` 0.107s, `src.eval.sufficiency.llm`
   0.108s, `src.eval.sufficiency.stage_a2` 0.148s — none of them loading torch,
   transformers, `langchain_core` or `ai_common`.
 
@@ -2570,7 +2570,7 @@ per the priority order above.
 - [ ] **Carrying functionality to `ai-common`: deliberately not now — Bertan,
   2026-08-26**, agreed after discussion. Recorded so the question is not
   reopened from scratch. What would eventually qualify is narrow:
-  `src/db/capture/response.py` (where a provider puts cost, id, finish reason,
+  `src/call_log/capture/response.py` (where a provider puts cost, id, finish reason,
   reasoning tokens), the `include_raw` payload shape, and the channel constants
   — facts about LangChain and OpenRouter rather than about this project.
 

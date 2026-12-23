@@ -333,13 +333,13 @@ ENDPOINT = "openrouter.ai"
 #: `embedding_generator.py` builds an OpenAI client for embeddings at
 #: api.openai.com.
 OTHER_ROUTES = [
+    "src/call_log/capture/socket_patch.py openrouter.ai",
+    "src/call_log/sweep.py OPENROUTER_API_KEY",
+    "src/call_log/sweep.py openrouter.ai",
     "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
     "src/clause_and_effect/retrieval/embedding_generator.py OpenAI",
     "src/clause_and_effect/retrieval/embedding_generator.py openai",
     "src/config.py OPENROUTER_API_KEY",
-    "src/db/capture/socket_patch.py openrouter.ai",
-    "src/db/sweep.py OPENROUTER_API_KEY",
-    "src/db/sweep.py openrouter.ai",
     "src/llm_config.py OPENROUTER_API_KEY",
 ]
 

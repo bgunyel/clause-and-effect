@@ -23,11 +23,11 @@ import httpx
 import pytest
 from sqlalchemy.sql import elements, operators
 
-from src.db import sweep
-from src.db.repos import statements
-from src.db.models import EnrichmentOutcome
-from src.db.repos.ledger import LEDGER
-from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
+from src.call_log import sweep
+from src.call_log.repos import statements
+from src.call_log.models import EnrichmentOutcome
+from src.call_log.repos.ledger import LEDGER
+from src.call_log.repos.statements import EnrichmentLanded, EnrichmentWrite
 
 KEY = "sk-or-test-key"
 OLD_FOUND = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001")
@@ -225,7 +225,7 @@ def test_the_working_set_is_asked_for_openrouter_rows_a_pass_at_a_time(flavour):
 
 def test_the_server_name_is_the_one_the_socket_captures_as():
     """The working set filters on ``llm_server``, which the socket wrote."""
-    from src.db.capture import socket_patch
+    from src.call_log.capture import socket_patch
 
     assert sweep.LLM_SERVER == "openrouter"
     assert socket_patch.CAPTURE[("openrouter.ai", "/api/v1/chat/completions")] == "openrouter"
@@ -656,7 +656,7 @@ def test_a_failure_judged_the_rows_is_said(flavour, caplog):
     endpoint = Endpoint({"gen-bad": (403, {}), "gen-ok": NOT_FOUND})
     rows = [(OLD_404, "gen-bad", True), (YOUNG_404, "gen-ok", False)]
 
-    with caplog.at_level(logging.WARNING, logger="src.db.sweep"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.sweep"):
         run_sweep(flavour, [rows], endpoint)
 
     assert caplog.messages == [
@@ -830,7 +830,7 @@ def test_the_sweep_reports_one_line(flavour, caplog):
         (OLD_404, "gen-old", True),
     ]
 
-    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.sweep"):
         run_sweep(flavour, [rows], endpoint)
 
     assert caplog.messages == [
@@ -847,7 +847,7 @@ def test_a_set_aside_row_is_counted_as_the_deferral_it_became(flavour, caplog):
     endpoint = Endpoint({"gen-found": (200, RECORD), "gen-old": NOT_FOUND})
     rows = [(OLD_FOUND, "gen-found", True), (OLD_404, "gen-old", True)]
 
-    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.sweep"):
         _, report = run_sweep(flavour, [rows], endpoint, set_aside={OLD_FOUND})
 
     assert (report.found, report.absent, report.deferred, report.set_aside) == (0, 1, 1, 1)
@@ -1330,7 +1330,7 @@ class SharedStore:
     only whether it is set is read here. ``refuse`` names rows whose record
     the database refuses (a ``\\u0000`` in it is the known shape), so only a
     ``FOUND`` write is refused. Like ``enrich_attempts``, the fake sets it
-    aside as :func:`~src.db.repos.statements.defer_enrichment`, whose WHERE
+    aside as :func:`~src.call_log.repos.statements.defer_enrichment`, whose WHERE
     then decides. That the repository writes exactly that statement is
     ``test_db_repos.py``'s too.
 
@@ -1735,7 +1735,7 @@ def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypat
     ``SyncCallLog`` and the real sweep. The working set reads ``[]``, nothing
     is fetched and nothing stopped, and the exit code is still 1.
     """
-    from src.db import engine as engine_module
+    from src.call_log import engine as engine_module
     from src.scripts import enrichment_sweep
 
     def no_engine():
@@ -1819,7 +1819,7 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, be
     import io
 
     from src import logging_setup
-    from src.db import repos
+    from src.call_log import repos
     from src.scripts import enrichment_sweep
 
     endpoint = Endpoint({"gen-1": NOT_FOUND, "gen-2": NOT_FOUND})

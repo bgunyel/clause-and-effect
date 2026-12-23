@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.db.capture import response
+from src.call_log.capture import response
 
 REAL_ID = "gen-1787636121-eAEcEp3BID10rZPfqZgv"
 PADDED_ID = " gen-1787636121-eAEcEp3BID10rZPfqZgv "

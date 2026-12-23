@@ -31,8 +31,8 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
-from src.db import engine as engine_module
-from src.db.repos import LEDGER, reset_ledger
+from src.call_log import engine as engine_module
+from src.call_log.repos import LEDGER, reset_ledger
 from src.log_analysis import reads
 from src.log_analysis.queries import AsyncLogAnalysis, SyncLogAnalysis
 

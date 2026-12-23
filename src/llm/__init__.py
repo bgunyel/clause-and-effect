@@ -40,5 +40,5 @@ path::
 
     from src.llm.channels import JSON_SCHEMA
     from src.llm.structured import build_structured_llm
-    from src.llm.call import llm_call, sum_costs
+    from src.call_log.call import llm_call, sum_costs
 """

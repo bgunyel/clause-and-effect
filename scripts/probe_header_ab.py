@@ -62,7 +62,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 import httpx
 from pydantic import BaseModel, Field
 
-from src.db.capture.context import with_deadline
+from src.call_log.capture.context import with_deadline
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
 from src.logging_setup import setup_logging
@@ -623,7 +623,7 @@ async def _run(args: argparse.Namespace) -> None:
     measures whether ``X-OpenRouter-Metadata`` is on the wire and how long the
     send took, and the patch would sit inside that wrapper: it writes the same
     header on the baseline arm and awaits a database write inside the timer
-    (``src/call_log_run.py`` has the measurement).
+    (``src/call_log/run.py`` has the measurement).
     """
     async with call_log_run(capture_attempts=False):
         await main(args)

@@ -92,7 +92,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from src.db.capture.context import with_deadline
+from src.call_log.capture.context import with_deadline
 from src.llm.channels import FUNCTION_CALLING, JSON_SCHEMA
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config, panelist
@@ -873,7 +873,7 @@ async def _run(args: argparse.Namespace) -> None:
     ``main(args)`` inside the call-log seam, which must open inside the loop, with
     the seam's socket patch left off. This probe's own wrapper of ``send`` times
     the wire (``wire_seconds``), and the patch would sit inside that timer and
-    await a database write there (``src/call_log_run.py`` has the measurement).
+    await a database write there (``src/call_log/run.py`` has the measurement).
     """
     async with call_log_run(capture_attempts=False):
         await main(args)

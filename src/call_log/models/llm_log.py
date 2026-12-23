@@ -48,7 +48,7 @@ marked ``DEPARTURE`` at its column so it is easy to reverse:
     cannot supply it: the rows that most need filtering are the ones whose
     ``call_id`` is null.
 4.  Every table carries ``created_at`` and ``updated_at``. The columns are on
-    ``Base``, so the marker is in ``src/db/models/base.py`` rather than here.
+    ``Base``, so the marker is in ``src/call_log/models/base.py`` rather than here.
 6.  ``llm_attempt`` gains ``run_id``. Not join convenience — **3a makes
     ``call_id`` nullable, so an attempt with no call has no path to its run at
     all**, and those are exactly the rows written when no wrapper published a
@@ -57,7 +57,7 @@ marked ``DEPARTURE`` at its column so it is easy to reverse:
 **Five is not missing.** Departure 5 is the failure policy — the first write
 failure of each kind is logged, not every one, while every failed read is
 logged (#546) — which is behaviour rather than a column. It lives in
-``src/db/repos/ledger.py`` and is argued in the design's §Failure policy. The
+``src/call_log/repos/ledger.py`` and is argued in the design's §Failure policy. The
 numbering is design-wide; closing the gap here would re-collide with it.
 
 Every other column added by the second revision (``6c0e1d2a9b47``) is an
@@ -89,7 +89,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from src.db.models.base import Base
+from src.call_log.models.base import Base
 
 
 def _jsonb() -> JSONB:
@@ -140,7 +140,7 @@ class CallStatus(Enum):
     Without the member that read is an ``AttributeError``.
 
     **What retiring it gives up.** The status alone no longer claims to say that
-    a call timed out; ask :func:`src.db.error_types.failure_kind` of the row's
+    a call timed out; ask :func:`src.call_log.error_types.failure_kind` of the row's
     ``error_type``. And the column is text, so a row written before the change
     can still hold ``'TIMEOUT'``, from a bare ``TimeoutError`` raised inside the
     runnable. Such a row is left as it is. A reader comparing strings sees a
@@ -230,7 +230,7 @@ class EnrichmentOutcome(Enum):
     asked for. ``UNREACHABLE`` is a failure past it — a status other than 200,
     404, 401, 402 and 429, a 404 naming no generation, a 200 that is not a
     record, a timeout or a transport failure — that was the row's and not the
-    endpoint's: the endpoint answered a fetch after it (``src.db.sweep``,
+    endpoint's: the endpoint answered a fetch after it (``src.call_log.sweep``,
     #436's review rounds 2 to 4). Never ``ABSENT`` for a row the sweep did not reach
     — that would assert the endpoint answered when it did not.
 

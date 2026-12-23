@@ -12,7 +12,7 @@ through ``llm_call_sync()``, ``ComplianceAgent.ask()``) and gets psycopg.
 the two. One exception is accepted rather than guarded: the socket patch writes
 through the engine that matches the client it intercepts, so a process that
 sends through both an ``httpx.AsyncClient`` and an ``httpx.Client`` builds both.
-:mod:`src.db.capture.socket_patch` says why that is accepted.
+:mod:`src.call_log.capture.socket_patch` says why that is accepted.
 
 The alternative — one engine on a dedicated background loop, with synchronous
 callers blocking on ``run_coroutine_threadsafe`` — was considered and not taken.
@@ -75,7 +75,7 @@ transaction, and the difference between those two is 100 ms per call.
 **The pre-ping row above is superseded.** It was repeated once the repositories
 existed, against the real 23-column ``llm_call`` row with its JSONB and its
 NUMERIC — 20 samples, median. This is the generation of the figure that
-:mod:`src.db.repos.call_log` and design §*The remote figure* carry:
+:mod:`src.call_log.repos.call_log` and design §*The remote figure* carry:
 
 | connection already open, no checkout       | 46.8 ms |
 | checkout + insert, ``pool_pre_ping=False`` | 47.7 ms |
@@ -91,7 +91,7 @@ connection's idle gap before call *N*'s write approximates the duration of call
 unprotected pool would lose the rows of the *slowest* calls by preference —
 thinning the evidence hardest in the retry storms and worst cases this log was
 commissioned to measure. What such a loss costs is bounded: a failed write is
-caught, counted in :data:`~src.db.repos.ledger.LEDGER` and reported, so what
+caught, counted in :data:`~src.call_log.repos.ledger.LEDGER` and reported, so what
 goes missing is *which* row and what was in it, never the fact that something
 went missing. An idle-aware conditional ping — a ``checkin``/``checkout``
 listener pair stamping the return time and pinging only past a threshold — was

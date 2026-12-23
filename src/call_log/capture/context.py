@@ -53,7 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Coroutine, Iterator, TypeVar
 
-# `src/db/capture/context.py` -> capture -> db -> src -> the repository.
+# `src/call_log/capture/context.py` -> capture -> call_log -> src -> the repository.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _T = TypeVar("_T")
@@ -179,7 +179,7 @@ def current_call() -> CallContext | None:
     request made outside any wrapper writes an attempt row with a null
     ``call_id``, which is how a bypassed wrapper reports itself. A wrapper whose
     own set-up failed publishes no call either, so its requests read the same;
-    it logs a warning per call (#491, :mod:`src.llm.call`).
+    it logs a warning per call (#491, :mod:`src.call_log.call`).
     """
     return _current_call.get()
 
@@ -440,7 +440,7 @@ def deadline_in_force(seconds: float | None) -> Iterator[None]:
     Declare the outer deadline every model call underneath this runs under.
 
     **The wrapper cannot see an outer deadline, so the caller says it** (#385).
-    A ``wait_for`` several frames above :func:`~src.llm.call.llm_call` leaves
+    A ``wait_for`` several frames above :func:`~src.call_log.call.llm_call` leaves
     nothing the wrapper can read, and a call that deadline cut short would
     otherwise be a ``TRANSPORT_PROBLEM`` with no bound beside it.
 
@@ -719,7 +719,7 @@ class RunRegistry:
     ``seam_matched`` counts every request the socket captured in this process,
     inside a call or not, and ``seam_unmatched`` every request it saw and passed
     through. They are in-process counts that the entry-point seam
-    (:mod:`src.call_log_run`) writes at ``finish_run`` into the ``llm_run``
+    (:mod:`src.call_log.run`) writes at ``finish_run`` into the ``llm_run``
     columns of the same names. Those *do*
     take a lock — they are plain increments, held for nothing but the
     increment, and the sync client may be on any thread. ``attempts_written``
@@ -739,7 +739,7 @@ class RunRegistry:
     first to insert wins). Measured by rev-agent-432 on #432's pull request:
     two threads behind a barrier and a 50 ms build gave two ``run_id``, 5 runs
     of 5. So :meth:`row` takes ``_build_lock`` on every call and checks under
-    it, with no unlocked fast path, for the reason :mod:`src.db.engine` gives
+    it, with no unlocked fast path, for the reason :mod:`src.call_log.engine` gives
     for its own lazy builds: a double-checked lock makes each check redundant
     alone and so untestable alone. It is a lock of its own because the build
     runs git, and holding the counters' lock across a subprocess would stall
@@ -817,7 +817,7 @@ def _build_run_row():
     a process that logs nothing should pay neither.
     """
     from src.clause_and_effect.chunking.chunk_store import git_state
-    from src.db.models import LlmRun
+    from src.call_log.models import LlmRun
 
     commit, dirty_paths = git_state(_REPO_ROOT)
     return LlmRun(

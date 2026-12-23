@@ -66,7 +66,7 @@ from src.eval.sufficiency.llm import (
     StageResponse,
     require_response,
 )
-from src.db.capture.context import with_deadline
+from src.call_log.capture.context import with_deadline
 from src.llm.structured import build_structured_llm
 from src.llm_config import get_llm_config
 from src.logging_setup import setup_logging
@@ -327,7 +327,7 @@ async def _run() -> None:
     socket patch stays on: this probe's wrapper of ``send`` records the request
     body, which the patch does not change. Its per-call ``seconds`` is a
     whole-call timer and includes the attempt row's write when the log is
-    enabled; that column is informational (``src/call_log_run.py``).
+    enabled; that column is informational (``src/call_log/run.py``).
     """
     async with call_log_run(capture_attempts=True):
         await main()

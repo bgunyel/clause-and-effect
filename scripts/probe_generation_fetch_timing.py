@@ -1,7 +1,7 @@
 """
 How long does one enrichment-sweep fetch take? (#468, step 1)
 
-The exit sweep (:mod:`src.db.sweep`) asks ``GET /api/v1/generation?id=…`` once
+The exit sweep (:mod:`src.call_log.sweep`) asks ``GET /api/v1/generation?id=…`` once
 per pending row, sequentially, on one client, up to ``PASS_LIMIT`` rows and a
 control per pair of failures. #468 gives that pass a wall-clock budget and
 Bertan decided the budget is set from a timed fetch, not guessed. This is the
@@ -92,7 +92,7 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     # a refusal from inside would still run the exit sweep against the live log
     # it names (review round 1 of #516, G4). The patch is off either way
     # (``capture_attempts=False``).
-    from src.db.engine import is_enabled
+    from src.call_log.engine import is_enabled
 
     if is_enabled():
         ap.error("the call log is enabled: rerun with DB_URL= so that no exit sweep "
@@ -131,7 +131,7 @@ def summary(values: List[float]) -> Dict[str, Any]:
 
 
 def main(args: argparse.Namespace) -> int:
-    from src.db import sweep
+    from src.call_log import sweep
 
     key = sweep._resolve_key(None)
     if key is None:

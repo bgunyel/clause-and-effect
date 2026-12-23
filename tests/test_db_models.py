@@ -48,8 +48,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from src.db import models
-from src.db.models import (
+from src.call_log import models
+from src.call_log.models import (
     Base,
     CallStatus,
     EnrichmentOutcome,

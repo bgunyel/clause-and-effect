@@ -7,7 +7,7 @@ What the call log is read for: the acceptance reads and the pin read.
 - ``queries.py`` — ``AsyncLogAnalysis`` and ``SyncLogAnalysis``, one method per
   read, through the log's public ``read``.
 
-**The dependency runs one way only.** This package imports ``src.db``, and
+**The dependency runs one way only.** This package imports ``src.call_log``, and
 nothing of the log imports it or ``src.eval``: the log is to move to
 ``ai-common`` and the analysis stays here (#587).
 ``tests/test_log_boundary.py`` holds that.

@@ -12,7 +12,7 @@ away. Wiring the call log onto that would have recorded a call that should not
 exist. The structured call is the one kept — built by
 :func:`~src.llm.structured.build_structured_llm`, so ``include_raw=True``
 survives and the row has a price — and it goes through
-:func:`~src.llm.call.llm_call_sync` with ``stage='generate'``. The prompt's
+:func:`~src.call_log.call.llm_call_sync` with ``stage='generate'``. The prompt's
 ``"Citations:"`` instruction went with the regex: the schema's ``citations``
 field is the list now, and asking for the same list twice in two places with
 nothing checking they agree was the defect, not a safeguard.
@@ -34,7 +34,7 @@ conflicting-regulation detection, jurisdiction-aware generation.
 from typing import Any, Dict, List
 from pydantic import BaseModel, Field
 
-from src.llm.call import llm_call_sync
+from src.call_log.call import llm_call_sync
 from src.llm.structured import build_structured_llm
 
 

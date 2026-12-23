@@ -48,7 +48,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
 
-from src.db.models import Base, EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
+from src.call_log.models import Base, EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
 
 
 def to_money(value: Any) -> Decimal | None:
@@ -175,7 +175,7 @@ def finish_run(
     the caller saying no count was taken — the socket patch was never installed
     in this run, because the entry point measures the wire or the install
     failed — and it is written as null, never as 0 (#450 review round 2). The
-    one production caller is the entry-point seam, :mod:`src.call_log_run`
+    one production caller is the entry-point seam, :mod:`src.call_log.run`
     (#433).
     """
     return (
@@ -322,7 +322,7 @@ def _answerable(attempt_id: uuid.UUID):
 
     Under :func:`_unstamped` alone the first committed stamp won whatever it
     said. Past the give-up bound a row is stamped ``UNREACHABLE`` from one
-    failed fetch when the endpoint answers the next one (``src.db.sweep``, the
+    failed fetch when the endpoint answers the next one (``src.call_log.sweep``, the
     transient-blip trade). So of two overlapping sweeps, one could get a 502 on
     the row and commit ``UNREACHABLE`` first, and the record the other fetched
     then matched no row and was lost for good, though the endpoint had served
@@ -617,7 +617,7 @@ def newest_pending(llm_server: str) -> Select:
     unknown well-formed id, read live on 2026-12-01, answered exactly
     *Generation <id> not found*, only a malformed one drawing a 400. If
     that newest row is a header-only one answered abnormally, it is the wedge
-    ``src.db.sweep``'s module docstring names: every sweep that meets a head
+    ``src.call_log.sweep``'s module docstring names: every sweep that meets a head
     pair of failures stops until a newer row is written, which any run does.
     """
     attempt = LlmAttempt.__table__.c
@@ -663,7 +663,7 @@ def pending_enrichment(llm_server: str, *, limit: int) -> Select:
     own condition is met after the rows that were waiting longer. A row not
     yet looked at can still come first, and what keeps it — or a block of
     such rows — from holding up the rows behind it is the sweep's control,
-    not this order; ``src.db.sweep`` says what still ends a pass. A row
+    not this order; ``src.call_log.sweep`` says what still ends a pass. A row
     whose own write the database refuses lands a deferral in its place
     (``enrich_attempts`` sets it aside), so the order reaches that row too.
     ``NULLS FIRST`` is spelled, because Postgres sorts nulls last ascending and

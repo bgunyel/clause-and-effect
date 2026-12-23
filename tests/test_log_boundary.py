@@ -15,7 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 #: What moves.
-LOG = ["src/db", "src/call_log_run.py", "src/llm/call.py"]
+LOG = ["src/call_log"]
 #: What stays, and must not be reached from it.
 STAYS = ("src.log_analysis", "src.eval")
 
@@ -63,7 +63,7 @@ def crossings(source: str, package: str) -> set[str]:
 def test_the_call_log_imports_neither_the_analysis_nor_the_eval():
     files = log_files(ROOT)
     # A renamed folder would leave nothing to read, and nothing to find.
-    assert {"engine.py", "call_log.py", "socket_patch.py", "sweep.py", "call_log_run.py", "call.py"} <= {
+    assert {"engine.py", "call_log.py", "socket_patch.py", "sweep.py", "run.py", "call.py"} <= {
         path.name for path in files
     }
 
@@ -88,11 +88,11 @@ def test_the_call_log_imports_neither_the_analysis_nor_the_eval():
         ("def f():\n    from src.log_analysis import reads", {"src.log_analysis", "src.log_analysis.reads"}),
         ("if TYPE_CHECKING:\n    import src.eval", {"src.eval"}),
         ("importlib.import_module('src.eval.pinned')", {"src.eval.pinned"}),
-        ("from src.db import engine", set()),
+        ("from src.call_log import engine", set()),
         ("from src.evaluation import x", set()),
         ("from . import statements", set()),
         ('"""See src.eval."""', set()),
     ],
 )
 def test_what_counts_as_a_crossing(source, crossed):
-    assert crossings(source, "src.db.repos") == crossed
+    assert crossings(source, "src.call_log.repos") == crossed

@@ -57,8 +57,8 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
-from src.db import engine as engine_module
-from src.db.repos import LEDGER, reset_ledger
+from src.call_log import engine as engine_module
+from src.call_log.repos import LEDGER, reset_ledger
 from src.log_analysis import pin_read as pr
 from src.log_analysis.queries import AsyncLogAnalysis, SyncLogAnalysis
 from src.eval import pinned as pinned_module
@@ -2346,7 +2346,7 @@ def test_two_pin_reads_that_fail_alike_each_say_their_own_cause(
     first. The report still counts them as one type; the warnings above it
     are what tell them apart.
     """
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         for message in messages:
             answering(monkeypatch, flavour, [cell(), [], []])
 
@@ -2359,7 +2359,7 @@ def test_two_pin_reads_that_fail_alike_each_say_their_own_cause(
             )) is None
 
     assert [
-        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.db.repos.ledger"
+        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.call_log.repos.ledger"
     ] == [(logging.WARNING, line) for line in lines]
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)

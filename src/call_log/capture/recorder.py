@@ -32,12 +32,12 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from src.db.capture import response as response_reader
-from src.db.capture.context import RUN, CallContext, Deadline
-from src.db.counting import count_failed_write
-from src.db.error_types import qualified_name
-from src.db.models import CallStatus, LlmCall
-from src.db.repos import AsyncCallLog, SyncCallLog
+from src.call_log.capture import response as response_reader
+from src.call_log.capture.context import RUN, CallContext, Deadline
+from src.call_log.counting import count_failed_write
+from src.call_log.error_types import qualified_name
+from src.call_log.models import CallStatus, LlmCall
+from src.call_log.repos import AsyncCallLog, SyncCallLog
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +197,7 @@ async def record_call(row: LlmCall) -> bool:
 
     **A ``BaseException`` during the write is counted here and propagates**
     (#393). The case it was filed on is a second cancellation, or a Ctrl-C,
-    while :func:`~src.llm.call.llm_call` is logging a call the first one
+    while :func:`~src.call_log.call.llm_call` is logging a call the first one
     ended. The repository's ``_write`` catches ``Exception`` only and leaves
     the count to its caller (#526); without one here the report left the write
     out, and said none had been attempted when it was the only one. It is one

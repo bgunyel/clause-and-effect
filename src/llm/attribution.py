@@ -36,7 +36,7 @@ OpenRouter model in the process, which is how the LangChain values got there.
 ``OPENROUTER_APP_*`` set in a shell no longer changes these requests. Changing
 the attribution means changing this file.
 
-**Not** the socket patch (:mod:`src.db.capture.socket_patch`), though it
+**Not** the socket patch (:mod:`src.call_log.capture.socket_patch`), though it
 touches the same requests: it writes only ``X-OpenRouter-Metadata``, and a
 header riding along there unannounced would repeat how these two arrived.
 

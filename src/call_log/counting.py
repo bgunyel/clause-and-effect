@@ -9,7 +9,7 @@ on its way out — and a ``CancelledError`` that arrives above as an ``OSError``
 is a cancellation nobody honours. So the counting runs inside this guard.
 
 One copy, because the socket, the recorder, the repository and the entry-point
-seam all need it. Beside :mod:`src.db.engine` and not in :mod:`src.db.repos`, whose
+seam all need it. Beside :mod:`src.call_log.engine` and not in :mod:`src.call_log.repos`, whose
 ``__init__`` loads SQLAlchemy: the socket patch and the seam import this module
 without paying for storage. Stdlib only.
 """
@@ -55,8 +55,8 @@ def count_failed_write(exc: BaseException, *, what: str, lost: str) -> None:
     inside the guard.
     """
     def count() -> None:
-        from src.db import engine as engine_module
-        from src.db.repos.ledger import LEDGER
+        from src.call_log import engine as engine_module
+        from src.call_log.repos.ledger import LEDGER
 
         LEDGER.record_failed(exc, what=what, where=engine_module.safe_target())
 

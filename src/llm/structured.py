@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 _warned_outside_the_seam = False
 
 # What the seam check's failure line says in place of a message it has no
-# redacted text for. `src.call_log_run._failed`'s words, restated rather than
+# redacted text for. `src.call_log.run._failed`'s words, restated rather than
 # imported: that module's import is the check's first step, so it can be what
 # failed (#452). `test_the_seam_checks_withheld_wording_matches_faileds` holds
 # the two sides to the same literals.
@@ -78,7 +78,7 @@ def _warn_outside_the_seam() -> None:
     Warn, once per process, when a model is built with the call log enabled and
     no entry-point seam open (#12, #433).
 
-    **Here, and not in** :func:`~src.llm.call.llm_call`: the probes under
+    **Here, and not in** :func:`~src.call_log.call.llm_call`: the probes under
     ``scripts/`` that build here call the model themselves and never reach the
     wrapper — ``git grep "build_structured_llm(" scripts/`` lists them; no
     count is given, because the last one written here was wrong by two (#450
@@ -92,7 +92,7 @@ def _warn_outside_the_seam() -> None:
     each also builds through here and is warned on that path — ``main_dev.py``
     through ``generator.py``, which has built here since #434 and was the
     fourth direct site before it. #12 recorded that blind spot; for entry points the static
-    net closes it, and for anything else nothing does. It asks :func:`src.call_log_run.entered` — the seam's own
+    net closes it, and for anything else nothing does. It asks :func:`src.call_log.run.entered` — the seam's own
     flag, not the installer's, because a hand-rolled install would satisfy
     ``installed()`` while skipping the run's finish and its report.
 
@@ -103,7 +103,7 @@ def _warn_outside_the_seam() -> None:
     ``src/`` and ``scripts/`` — as long as it builds its model here.
 
     **The order of the three checks is the cost order.** The flag and
-    :func:`entered` are free; ``is_enabled()`` imports :mod:`src.db.engine`
+    :func:`entered` are free; ``is_enabled()`` imports :mod:`src.call_log.engine`
     (SQLAlchemy, 0.28 s), which the ``get_llm`` import after it dwarfs. Gated on
     ``is_enabled()``, so the suite and a fresh clone stay quiet. The entry point
     is named by ``_entry_point()`` and not by the run row, whose construction
@@ -119,10 +119,10 @@ def _warn_outside_the_seam() -> None:
     to trust on the next build, and the failure line has already said the seam
     was not checked; ``test_a_seam_check_that_failed_once_silences_the_warning_for_good``
     pins it. Its message goes through
-    :func:`~src.db.engine.redact`, as every other call-log failure line's does,
+    :func:`~src.call_log.engine.redact`, as every other call-log failure line's does,
     because a driver's error can quote ``DB_URL``. The redactor is imported and
-    called inside guards, as :func:`src.call_log_run._failed` does it (#451,
-    #493): the failure being handled can be :mod:`src.db.engine` failing to
+    called inside guards, as :func:`src.call_log.run._failed` does it (#451,
+    #493): the failure being handled can be :mod:`src.call_log.engine` failing to
     import, and an unguarded import would raise out of the handler. Where there
     is no redacted text the message is withheld in ``_failed``'s words, which
     say whether the redactor could not be loaded or loaded and raised, naming
@@ -135,15 +135,15 @@ def _warn_outside_the_seam() -> None:
     if _warned_outside_the_seam:
         return
     try:
-        from src.call_log_run import entered
+        from src.call_log.run import entered
 
         if entered():
             return
-        from src.db import engine as engine_module
+        from src.call_log import engine as engine_module
 
         if not engine_module.is_enabled():
             return
-        from src.db.capture.context import _entry_point
+        from src.call_log.capture.context import _entry_point
 
         _warned_outside_the_seam = True
         logger.warning(
@@ -155,7 +155,7 @@ def _warn_outside_the_seam() -> None:
     except Exception as exc:  # noqa: BLE001 — a diagnostic never fails a build
         _warned_outside_the_seam = True
         try:
-            from src.db.engine import redact
+            from src.call_log.engine import redact
         except Exception:  # noqa: BLE001 — a failure path's helper; see above
             # One guard over the read, the truth test and the format, as
             # `_failed` does it (#563).
@@ -212,7 +212,7 @@ def payload_from_tool_call(
     The ``TOOL_CALL_AUTO`` path returns an ``AIMessage`` rather than the
     ``{raw, parsed, parsing_error}`` dict ``with_structured_output(include_raw=
     True)`` produces. Rebuilding that shape here — rather than teaching
-    :func:`src.llm.call.require_payload` a second one — is what keeps every call
+    :func:`src.call_log.call.require_payload` a second one — is what keeps every call
     site, the error reporting and the cost plumbing identical across the two
     paths. ``raw`` is the same message either way, so reading a cost off it
     needs no branch.
@@ -224,8 +224,8 @@ def payload_from_tool_call(
     answer its own question), so if silence were mapped to an empty list the two
     would be indistinguishable — a case nobody judged would be recorded as a case
     judged to have no core content. It is reported as ``parsed: None`` instead,
-    which :func:`src.llm.call.require_payload` turns into an
-    :class:`~src.llm.call.LlmResponseError`.
+    which :func:`src.call_log.call.require_payload` turns into an
+    :class:`~src.call_log.call.LlmResponseError`.
 
     The first tool call is taken. Only one tool is ever bound, so a second would
     mean the model called the same schema twice; that is not a shape any caller
@@ -269,7 +269,7 @@ def build_structured_llm(
     Returns:
         A runnable that yields a :class:`StructuredPayload` — the parsed schema
         *and* the message it was parsed from. Callers pass it to
-        :func:`src.llm.call.llm_call` rather than reading it directly.
+        :func:`src.call_log.call.llm_call` rather than reading it directly.
 
     **``include_raw=True`` is what makes the call auditable.** Without it the
     chain returns the parsed object alone, the ``AIMessage`` is dropped inside

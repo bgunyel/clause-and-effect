@@ -22,18 +22,18 @@ call is written and then re-raised unchanged, unless an interrupt lands while it
 is being logged (:func:`llm_call`).
 
 **What the log being off does not avoid is the storage layer's import.** The
-gate the wrappers ask, :func:`src.db.engine.is_enabled`, lives in a module that
+gate the wrappers ask, :func:`src.call_log.engine.is_enabled`, lives in a module that
 imports SQLAlchemy, so the first call of either wrapper loads the storage layer
-— ``sqlalchemy`` and ``src.db.*`` among it — whether the log is on or off
+— ``sqlalchemy`` and ``src.call_log.*`` among it — whether the log is on or off
 (#454 review round 3, which found this sentence saying the opposite). No module
 count is given: one depends on what the process had loaded before the call, and
 two baselines gave four different figures in review round 4. *Importing* this
 module loads none of it, which is all the deferral below buys. Moving the
 imports behind the gate would buy nothing in a real process: every entry point
-enters :func:`src.call_log_run.call_log_run`, whose enter imports the same
+enters :func:`src.call_log.run.call_log_run`, whose enter imports the same
 engine before any call is made. Measured 2026-12-01 with ``DB_URL`` empty, with
 ``sys.modules`` snapshotted inside ``call_log_run_sync()`` just before the first
-``llm_call_sync``: that call adds one module, ``src.db.capture.recorder``, and
+``llm_call_sync``: that call adds one module, ``src.call_log.capture.recorder``, and
 ``sqlalchemy`` was already loaded. It would buy something only for a process
 that calls a wrapper without entering the seam, which is a test or a bypass.
 
@@ -44,7 +44,7 @@ exception goes to the caller unchanged. Until #491 the failure was raised in pla
 calling the model; since #451 the entry-point seam survives the same failure, so
 it landed at the first model call, after whatever ``main()`` had done.
 
-- **The warning is the seam's own**, :func:`src.call_log_run._failed`, which
+- **The warning is the seam's own**, :func:`src.call_log.run._failed`, which
   redacts and cannot raise when the redactor is what failed to import. The seam
   module imports only the standard library, so importing it here at module level
   costs nothing and a broken storage layer cannot take it down.
@@ -57,7 +57,7 @@ it landed at the first model call, after whatever ``main()`` had done.
   after the first would leave the size of the loss unstated. The trade is a
   line per call on a run whose storage layer is broken throughout.
 - **An attempt row can still be written, and it reads as a bypass.** When only
-  :mod:`src.db.capture.recorder` fails to import, which the seam does not
+  :mod:`src.call_log.capture.recorder` fails to import, which the seam does not
   import on entry, the socket patch goes on, unless the entry point opted out
   of it, and writes the call's requests with a null ``call_id``, there being no
   call context to read. The warning is what tells such a row from a wrapper that
@@ -88,8 +88,8 @@ from typing import (
 
 from pydantic import BaseModel
 
-from src.call_log_run import _failed as _log_step_failed
-from src.db.capture import response as response_reader
+from src.call_log.run import _failed as _log_step_failed
+from src.call_log.capture import response as response_reader
 from src.llm.structured import StructuredPayload
 
 if TYPE_CHECKING:
@@ -279,7 +279,7 @@ def _cost_of(raw: Any) -> float | None:
     LangChain one, and a provider that omits it must yield an unpriced call
     rather than a ``KeyError`` that loses an otherwise valid result.
 
-    Delegated to :mod:`src.db.capture.response`, which the call log reads the
+    Delegated to :mod:`src.call_log.capture.response`, which the call log reads the
     same field with. Two implementations of "where does the provider put the
     price" is one too many: the day OpenRouter moves it, one of them gets fixed
     and the other goes on returning ``None`` — indistinguishable, here, from a
@@ -531,9 +531,9 @@ async def llm_call(
 
     **Whether a raise was a timeout is not decided here** (#383). The row's
     ``error_type`` holds the class's full name, and
-    :func:`src.db.error_types.failure_kind` reads it: a rule applied in a read
+    :func:`src.call_log.error_types.failure_kind` reads it: a rule applied in a read
     can be corrected over rows already written, and one applied here cannot.
-    :class:`~src.db.models.CallStatus` tells what happened when it was.
+    :class:`~src.call_log.models.CallStatus` tells what happened when it was.
 
     **What the row's ``error_message`` holds is this tier's wording**, not a
     caller's. A judge stage re-raises as ``JudgeResponseError`` with the stage
@@ -565,10 +565,10 @@ async def llm_call(
     # those names were never bound.
     enabled = False
     try:
-        from src.db import engine as db_engine
-        from src.db.capture import recorder
-        from src.db.capture.context import call_context, current_case, current_deadline
-        from src.db.models import CallStatus
+        from src.call_log import engine as db_engine
+        from src.call_log.capture import recorder
+        from src.call_log.capture.context import call_context, current_case, current_deadline
+        from src.call_log.models import CallStatus
 
         enabled = db_engine.is_enabled()
     except Exception as exc:  # noqa: BLE001 — the log never fails a call (#491)
@@ -648,7 +648,7 @@ def llm_call_sync(
 
     **The body is** :func:`llm_call`'s **with the** ``await`` **taken out, and
     nothing else differs** — ``runnable.invoke`` for ``ainvoke``,
-    :func:`~src.db.capture.recorder.record_call_sync` for ``record_call``.
+    :func:`~src.call_log.capture.recorder.record_call_sync` for ``record_call``.
     Its properties are named here rather than claimed by reference, because a
     claim of the form "everything that docstring says holds here" inherits
     whatever is wrong with the source, and one such sentence did (#454 review
@@ -664,7 +664,7 @@ def llm_call_sync(
     built or written, though the storage layer's import is still tried; when it
     fails, or the gate raises, the call warns once and runs unlogged (#491,
     module docstring). The row is built by the same
-    :func:`~src.db.capture.recorder.build_call_row`, so a fresh tally is a real
+    :func:`~src.call_log.capture.recorder.build_call_row`, so a fresh tally is a real
     ``seam_matched = 0`` before the socket counts into it, and the deadline and
     timeout columns are written as that function writes them for the async path.
 
@@ -686,7 +686,7 @@ def llm_call_sync(
 
     ``stage`` is ``"generate"`` from :mod:`~src.clause_and_effect.generators`,
     the one call site (design §Schema, decision of 2026-09-05 on #8). The case
-    is whatever :func:`~src.db.capture.context.current_case` holds — nothing on
+    is whatever :func:`~src.call_log.capture.context.current_case` holds — nothing on
     the product path sets one, so ``case_id`` is null, which design §Schema says
     is not a gap.
 
@@ -695,10 +695,10 @@ def llm_call_sync(
     # Deferred and guarded for the reasons `llm_call` gives.
     enabled = False
     try:
-        from src.db import engine as db_engine
-        from src.db.capture import recorder
-        from src.db.capture.context import call_context, current_case, current_deadline
-        from src.db.models import CallStatus
+        from src.call_log import engine as db_engine
+        from src.call_log.capture import recorder
+        from src.call_log.capture.context import call_context, current_case, current_deadline
+        from src.call_log.models import CallStatus
 
         enabled = db_engine.is_enabled()
     except Exception as exc:  # noqa: BLE001 — the log never fails a call (#491)
