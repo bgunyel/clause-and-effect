@@ -43,7 +43,6 @@ import itertools
 import json
 import logging
 import re
-import subprocess
 import tempfile
 import threading
 import uuid
@@ -62,6 +61,7 @@ from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, reset_ledger
 from src.db.repos import pin_read as pr
 from src.eval import pinned as pinned_module
 from src.eval.pinned import PinnedCase, PinnedCases
+from tests._git import git
 
 PREREGISTRATION = (
     Path(__file__).resolve().parent.parent
@@ -249,15 +249,14 @@ def pinned_tree(quotes: dict[str, str]) -> PinnedCases:
             (repo / f"article_{number}_test_cases.json").write_text(
                 json.dumps({"article_number": number, "test_cases": cases}), encoding="utf-8"
             )
-        for args in (["init", "-q"], ["add", "-A"]):
-            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
-        tree = subprocess.run(
-            ["git", "write-tree"], cwd=repo, check=True, capture_output=True, text=True
-        ).stdout.strip()
+        git(repo, "init", "-q", "--object-format=sha1")
+        git(repo, "add", "-f", "-A")
+        tree = git(repo, "write-tree")
         loaded = pinned_module.load_pinned_cases(tree, repo=repo)
     # Held to what it was given (#483 round 1, N2): a tree missing files, as
-    # under a git `core.excludesFile` that ignores *.json (#484), reads back
-    # fewer cases, and every test built on it would fail without naming why.
+    # when git ignores some of them (`tests/_git.py` shuts out the caller's
+    # ways of doing that, #484), reads back fewer cases, and every test built
+    # on it would fail without naming why.
     # The message counts each way it can differ, so the hint about ignored
     # files is offered only beside a missing case (#483 round 2).
     read_back = {c: v.supporting_quote for c, v in loaded.cases.items()}

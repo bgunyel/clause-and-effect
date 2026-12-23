@@ -59,26 +59,20 @@ from src.clause_and_effect.chunking.chunk_store import (
     write_snapshot,
 )
 from src.clause_and_effect.chunking import Chunk, ChunkMetadata, Chunker, Regulation
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args], cwd=repo, capture_output=True, text=True, check=True,
-    )
-    return result.stdout
+from tests._git import git
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A real repository with one commit, so HEAD resolves."""
-    _git(tmp_path, "init", "-q")
-    # Local config only: must not depend on, or touch, the developer's global git.
-    _git(tmp_path, "config", "user.email", "test@example.invalid")
-    _git(tmp_path, "config", "user.name", "Test")
+    git(tmp_path, "init", "-q", "--object-format=sha1")
+    # Local config only: `git` runs with no global or system config (tests/_git.py).
+    git(tmp_path, "config", "user.email", "test@example.invalid")
+    git(tmp_path, "config", "user.name", "Test")
     (tmp_path / "uv.lock").write_text("original\n", encoding="utf-8")
     (tmp_path / "keep.txt").write_text("original\n", encoding="utf-8")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "commit", "-q", "-m", "initial")
+    git(tmp_path, "add", "-f", ".")
+    git(tmp_path, "commit", "-q", "-m", "initial")
     return tmp_path
 
 
@@ -86,7 +80,7 @@ def test_clean_tree_reports_no_dirty_paths(repo: Path) -> None:
     commit, dirty = git_state(repo)
 
     assert dirty == []
-    assert commit == _git(repo, "rev-parse", "HEAD").strip()
+    assert commit == git(repo, "rev-parse", "HEAD")
     # The commit must be usable as an identifier, not carry stray whitespace —
     # `run` no longer strips, so this is the call site's job now.
     assert len(commit) == 40 and commit == commit.strip()
@@ -129,7 +123,7 @@ def test_staged_and_untracked_paths_survive(repo: Path) -> None:
     """
     (repo / "untracked.md").write_text("new\n", encoding="utf-8")
     (repo / "keep.txt").write_text("staged\n", encoding="utf-8")
-    _git(repo, "add", "keep.txt")
+    git(repo, "add", "-f", "keep.txt")
 
     _, dirty = git_state(repo)
 
@@ -165,7 +159,7 @@ def test_awkward_filenames_are_recorded_literally(repo: Path, name: str) -> None
 
 def test_rename_records_both_paths(repo: Path) -> None:
     """A rename is two `-z` records; the old path must not become its own entry."""
-    _git(repo, "mv", "keep.txt", "renamed.txt")
+    git(repo, "mv", "keep.txt", "renamed.txt")
 
     _, dirty = git_state(repo)
 

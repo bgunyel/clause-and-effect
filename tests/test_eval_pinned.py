@@ -15,25 +15,19 @@ import dataclasses
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
 from src.eval import pinned
+from tests._git import git
 
 PREREGISTRATION = (
     Path(__file__).resolve().parent.parent
     / "docs/eval-reports/2026-09-05-provider-acceptance-pre-registration.md"
 ).read_text(encoding="utf-8")
 REPO = Path(__file__).resolve().parent.parent
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
-    ).stdout.strip()
 
 
 def article(number: int | str, quotes: list[str]) -> str:
@@ -51,7 +45,7 @@ def article(number: int | str, quotes: list[str]) -> str:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    git(tmp_path, "init", "-q")
+    git(tmp_path, "init", "-q", "--object-format=sha1")
     git(tmp_path, "config", "user.email", "test@example.invalid")
     git(tmp_path, "config", "user.name", "test")
     return tmp_path
@@ -63,7 +57,7 @@ def commit_tier1(repo: Path, files: dict[str, str]) -> tuple[str, str]:
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in files.items():
         (directory / name).write_text(body, encoding="utf-8")
-    git(repo, "add", "-A")
+    git(repo, "add", "-f", "-A")
     git(repo, "commit", "-q", "-m", "tier-1")
     return git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "HEAD:data/tier-1")
 
