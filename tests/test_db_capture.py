@@ -56,7 +56,7 @@ from src.db.models import CallStatus, LlmCall, LlmRun
 from src.db.repos import LEDGER, WriteLedger, reset_ledger, statements
 from src.db.repos import ledger as ledger_module
 from src.llm import call as call_module
-from src.llm.call import LlmResponseError, llm_call, llm_call_sync
+from src.llm.call import CallRecord, LlmResponseError, llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CALL_ID = uuid.UUID("55555555-5555-4555-8555-555555555555")
@@ -915,6 +915,217 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, 
         call(_FakeRunnable(raises=raised))
     assert caught.value is raised
     assert current_call() is None
+
+
+# --------------------------------------------------------------------------
+# A failure that cannot be rendered (#563): the caller's exception comes out
+# --------------------------------------------------------------------------
+
+
+# `redact`'s words for a message it cannot render, which the wrappers restate
+# because they cannot import the storage layer to get them. One literal, and
+# both sides are held to it.
+UNRENDERABLE = "<message withheld: it could not be rendered as text>"
+
+
+class _Unprintable(RuntimeError):
+    """A provider's exception whose message cannot be rendered."""
+
+    # So that `error_type` is a literal, whatever name pytest imports this
+    # file under.
+    __module__ = "a_provider"
+
+    def __init__(self, broke=ValueError):
+        super().__init__()
+        self.renders = 0
+        self._broke = broke
+
+    def __str__(self):
+        self.renders += 1
+        raise self._broke("str broke")
+
+
+class _UnprintableResponseError(LlmResponseError):
+    """The same, as the failure `require_payload` raises."""
+
+    __module__ = "a_provider"
+
+    def __init__(self):
+        super().__init__(
+            "unused", call=CallRecord(generation_id=None, cost=None, reasoning_tokens=None),
+        )
+        self.renders = 0
+
+    def __str__(self):
+        self.renders += 1
+        raise ValueError("str broke")
+
+
+def _unprintable_from_the_model(monkeypatch):
+    """The first handler's failure: the invocation raises."""
+    raised = _Unprintable()
+    return _FakeRunnable(raises=raised), raised
+
+
+def _unprintable_from_the_unwrapper(monkeypatch):
+    """
+    The second handler's. `require_payload` builds its own message as a string,
+    so it is replaced to raise one that cannot be rendered.
+    """
+    raised = _UnprintableResponseError()
+
+    def broken(payload):
+        raise raised
+
+    monkeypatch.setattr(call_module, "require_payload", broken)
+    return _FakeRunnable(a_payload(parsed=_Parsed())), raised
+
+
+UNPRINTABLE_FAILURES = {
+    "transport": (
+        _unprintable_from_the_model, "TRANSPORT_PROBLEM", "a_provider._Unprintable",
+    ),
+    "structure": (
+        _unprintable_from_the_unwrapper, "STRUCTURE_PROBLEM",
+        "a_provider._UnprintableResponseError",
+    ),
+}
+
+
+@pytest.mark.parametrize("handler", list(UNPRINTABLE_FAILURES))
+def test_a_failure_that_cannot_be_rendered_comes_out_itself_and_has_its_row(
+    wrapper, monkeypatch, handler
+):
+    """
+    A bare ``str(exc)`` in the handler raised out of it before the ``raise``
+    below was reached, so the caller got the renderer's ``ValueError`` and the
+    call had no row. The row's text is the placeholder: null is what an ``OK``
+    row holds, and an empty string is what an exception with no message stores.
+    """
+    inject, status, error_type = UNPRINTABLE_FAILURES[handler]
+    runnable, raised = inject(monkeypatch)
+
+    with pytest.raises(BaseException) as caught:
+        wrapper.call(runnable)
+
+    assert caught.value is raised
+    assert [row.status for row in wrapper.rows] == [status]
+    assert wrapper.rows[0].error_type == error_type
+    assert wrapper.rows[0].error_message == UNRENDERABLE
+
+
+@pytest.mark.parametrize("handler", list(UNPRINTABLE_FAILURES))
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_with_the_log_off_a_failures_message_is_never_rendered(
+    monkeypatch, flavour, handler
+):
+    """
+    There is no row to write the text into, so ``__str__`` is not run at all: it
+    is the exception's own code, in a failure path.
+    """
+    inject, _, _ = UNPRINTABLE_FAILURES[handler]
+    runnable, raised = inject(monkeypatch)
+
+    with pytest.raises(BaseException) as caught:
+        _CALLERS[flavour](runnable)
+
+    assert caught.value is raised
+    assert raised.renders == 0
+
+
+def test_the_redactor_words_an_unrenderable_message_the_same_way():
+    """The other side of the restated literal."""
+    assert engine_module.redact(_Unprintable()) == UNRENDERABLE
+
+
+class _UnreprableError(ValueError):
+    """A parsing error that cannot be rendered into the message quoting it."""
+
+    def __init__(self, broke=ValueError):
+        super().__init__()
+        self._broke = broke
+
+    def __repr__(self):
+        raise self._broke("repr broke")
+
+
+def _a_payload_with_an_unreprable_parsing_error(broke=ValueError):
+    return a_payload(
+        raw=a_message(content="I cannot answer that."),
+        parsing_error=_UnreprableError(broke),
+    )
+
+
+def _assert_the_call_is_accounted_for(error):
+    """
+    The `LlmResponseError` that should have been built: its record read off the
+    raw message, and its message with the placeholder where the parsing error
+    stood, then the excerpt and the audit note.
+    """
+    assert type(error) is LlmResponseError
+    assert error.cost == 3.235e-05
+    assert error.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
+    assert error.reasoning_tokens == 153
+    assert str(error) == (
+        "the model's output would not coerce into its schema "
+        "(<message withheld: it could not be rendered as text>). "
+        "It returned: I cannot answer that.. "
+        "[generation gen-1787636121-eAEcEp3BID10rZPfqZgv; cost $0.000032]"
+    )
+
+
+def test_a_parsing_error_that_cannot_be_rendered_costs_its_text_and_not_the_record():
+    """
+    ``!r`` raised before the ``LlmResponseError`` was built, so the cost and the
+    generation id it was to carry were lost with it.
+    """
+    with pytest.raises(LlmResponseError) as caught:
+        call_module.require_payload(_a_payload_with_an_unreprable_parsing_error())
+
+    _assert_the_call_is_accounted_for(caught.value)
+
+
+def test_a_wrapper_raises_and_logs_an_unrenderable_parsing_error_as_any_other(wrapper):
+    with pytest.raises(LlmResponseError) as caught:
+        wrapper.call(_FakeRunnable(_a_payload_with_an_unreprable_parsing_error()))
+
+    _assert_the_call_is_accounted_for(caught.value)
+    assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
+    assert wrapper.rows[0].error_type == "src.llm.call.LlmResponseError"
+    assert wrapper.rows[0].error_message == str(caught.value)
+    assert wrapper.rows[0].cost == 3.235e-05
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_wrapper_with_the_log_off_raises_an_unrenderable_parsing_error_as_any_other(
+    flavour,
+):
+    """The message is the exception's own, so it is built with the log off too."""
+    with pytest.raises(LlmResponseError) as caught:
+        _CALLERS[flavour](_FakeRunnable(_a_payload_with_an_unreprable_parsing_error()))
+
+    _assert_the_call_is_accounted_for(caught.value)
+
+
+def test_an_interrupt_from_a_parsing_errors_rendering_propagates():
+    with pytest.raises(KeyboardInterrupt):
+        call_module.require_payload(
+            _a_payload_with_an_unreprable_parsing_error(broke=KeyboardInterrupt)
+        )
+
+
+def test_an_interrupt_from_the_rendering_is_not_taken_for_a_failure_to_render(wrapper):
+    """
+    The guard catches ``Exception``: a Ctrl-C while a failure is being logged
+    propagates, as ``llm_call`` says it does (#393).
+    """
+    raised = _Unprintable(broke=KeyboardInterrupt)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wrapper.call(_FakeRunnable(raises=raised))
+
+    assert caught.value.__context__ is raised
+    assert wrapper.rows == []
 
 
 # --------------------------------------------------------------------------

@@ -126,8 +126,10 @@ def _warn_outside_the_seam() -> None:
     import, and an unguarded import would raise out of the handler. Where there
     is no redacted text the message is withheld in ``_failed``'s words, which
     say whether the redactor could not be loaded or loaded and raised, naming
-    ``exc.name`` in the first case for an ``ImportError`` that carries one. The
-    exception's class is still named.
+    ``exc.name`` in the first case for an ``ImportError`` that carries one. Where
+    reading or formatting that name raises, the module is left out, under one
+    guard over both, as ``_failed`` has it (#563). The exception's class is
+    still named.
     """
     global _warned_outside_the_seam
     if _warned_outside_the_seam:
@@ -155,10 +157,16 @@ def _warn_outside_the_seam() -> None:
         try:
             from src.db.engine import redact
         except Exception:  # noqa: BLE001 — a failure path's helper; see above
-            name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
-            detail = (
-                WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
-            )
+            # One guard over the read, the truth test and the format, as
+            # `_failed` does it (#563).
+            try:
+                name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+                detail = (
+                    WITHHELD_NO_REDACTOR_MODULE.format(name=name)
+                    if name else WITHHELD_NO_REDACTOR
+                )
+            except Exception:  # noqa: BLE001 — a failure path's helper; see above
+                detail = WITHHELD_NO_REDACTOR
         else:
             try:
                 detail = redact(exc)

@@ -438,12 +438,13 @@ def _failed(what: str, exc: Exception) -> None:
     written once for both.
 
     **Never raises, and so imports and calls the redactor inside guards**
-    (#451). The redactor is ``src.db.engine``'s, and the failure being reported
-    can be that module failing to import; unguarded, the warning would raise out
-    of the ``except`` that called it. Where there is no redacted text the message
-    is withheld, for :func:`~src.db.engine.redact`'s own reason when it cannot
-    read settings: a message that may quote ``DB_URL`` cannot be let through
-    unredacted. The step and the exception's class are still named.
+    (#451), and reads ``exc.name`` inside one. The redactor is
+    ``src.db.engine``'s, and the failure being reported can be that module
+    failing to import; unguarded, the warning would raise out of the ``except``
+    that called it. Where there is no redacted text the message is withheld, for
+    :func:`~src.db.engine.redact`'s own reason when it cannot read settings: a
+    message that may quote ``DB_URL`` cannot be let through unredacted. The step
+    and the exception's class are still named.
 
     **Two guards, so the line says which failed** (#493): a redactor that could
     not be imported, and one that was imported and raised. ``redact`` withholds
@@ -459,12 +460,26 @@ def _failed(what: str, exc: Exception) -> None:
     quote the URL, and without it the warning says an import failed and not
     which. An ``AttributeError`` carries a ``.name`` too, and it names no
     module.
+
+    **Naming the module is guarded as one step** (#563): reading ``.name``,
+    testing its truth and formatting it into the line each run code belonging to
+    the exception or to the object it names, and a guard on the read alone lets
+    a plain ``ImportError`` with an unprintable ``name`` through. A name that
+    cannot be had is left out, and the line says only that the redactor could
+    not be loaded.
     """
     try:
         from src.db.engine import redact
     except Exception:  # noqa: BLE001 — a failure path's helper; see above
-        name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
-        detail = WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+        # One guard over the read, the truth test and the format: each runs
+        # code that belongs to the exception or to its `.name` (#563).
+        try:
+            name = getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+            detail = (
+                WITHHELD_NO_REDACTOR_MODULE.format(name=name) if name else WITHHELD_NO_REDACTOR
+            )
+        except Exception:  # noqa: BLE001 — a failure path's helper; see above
+            detail = WITHHELD_NO_REDACTOR
     else:
         try:
             detail = redact(exc)
