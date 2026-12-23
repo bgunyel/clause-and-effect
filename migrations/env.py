@@ -7,7 +7,7 @@ repository root to ``sys.path``.
 
 **The models are the source of truth and this file only points at them.**
 ``target_metadata`` is ``Base.metadata``, and it is populated by importing
-``src.db.models`` — the package's ``__init__`` is what puts the three tables on
+``src.call_log.models`` — the package's ``__init__`` is what puts the three tables on
 the metadata. An autogenerate run against a metadata missing a table does not
 fail; it cheerfully writes a migration that drops the table. So the import is
 load-bearing and is not an unused one.
@@ -17,7 +17,7 @@ able to see:
 
 - **Synchronous, on psycopg.** Alembic's migration API is synchronous; the async
   variant runs the same API inside ``asyncio.run`` and buys nothing here, since
-  a migration is a one-shot process with one connection. ``src.db.engine`` has
+  a migration is a one-shot process with one connection. ``src.call_log.engine`` has
   psycopg configured for the product path already, so the driver name is taken
   from there rather than spelled again.
 
@@ -58,14 +58,16 @@ import logging
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from src.db.engine import (
+from src.call_log.engine import (
     CONNECT_TIMEOUT_SECONDS,
     SYNC_DRIVER,
     engine_url,
     raw_url,
+    refuse_untrusted_url,
     safe_target,
 )
-from src.db.models import Base
+from src.call_log.models import Base
+import src.call_log_run  # noqa: F401 — registers the DB_URL that raw_url reads (#588)
 from src.logging_setup import setup_logging
 
 logger = logging.getLogger("alembic.env")
@@ -153,7 +155,9 @@ def run_migrations_online() -> None:
 
 def _migration_url():
     """
-    ``DB_URL`` on the psycopg driver, or a refusal naming the missing setting.
+    ``DB_URL`` on the psycopg driver, or a refusal naming the setting: it is
+    missing, or it is untrusted (:func:`refuse_untrusted_url`, #566). Both modes
+    take their URL from here.
 
     Absent ``DB_URL`` means *do not write* everywhere else in this project — the
     call log's gate, and the reason a fresh clone runs without infrastructure.
@@ -167,6 +171,7 @@ def _migration_url():
             "DB_URL is not set — alembic has no database to migrate. "
             "Set it in .env, or in the environment for a one-off target."
         )
+    refuse_untrusted_url(raw)
     return engine_url(raw, SYNC_DRIVER)
 
 

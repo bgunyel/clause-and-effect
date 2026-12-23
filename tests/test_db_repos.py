@@ -26,19 +26,22 @@ strings and never against a string built the way the code builds it.
 import asyncio
 import inspect
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from pydantic import SecretStr
+from sqlalchemy import literal, select
 from sqlalchemy.dialects import postgresql
 
-from src.db import engine as engine_module
-from src.db.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
-from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
-from src.db.repos import statements
+from src.call_log import engine as engine_module
+from src.call_log.models import EnrichmentOutcome, LlmAttempt, LlmCall, LlmRun
+from src.call_log.repos import LEDGER, AsyncCallLog, SyncCallLog, WriteLedger, reset_ledger
+from src.call_log.repos import call_log as call_log_module
+from src.call_log.repos import ledger as ledger_module
+from src.call_log.repos import statements
 
 # Same sentinel password as test_db_engine, for the same reason: it appears in
 # no other test, so finding it in a log record means redaction did not happen.
@@ -120,7 +123,7 @@ def enabled_log(request, monkeypatch):
     process. Trap 5 is tested separately, on the unforced gate.
     """
     monkeypatch.setattr(
-        engine_module, "get_settings", lambda: SimpleNamespace(DB_URL=SecretStr(FAKE_URL))
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
     )
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     return request.param()
@@ -570,42 +573,44 @@ def test_the_newest_pending_row_is_one_generation_id_by_age_with_no_floor():
 
     Since #467 its rule and its id are the working set's, so the control can
     be drawn from any row the working set can hold: a header-only row with
-    no response is pending, and it is asked by its header id.
+    no response, or with a 200 (#520), is pending, and it is asked by its
+    header id.
     """
     assert sql(statements.newest_pending("openrouter")) == (
         "SELECT coalesce(llm_attempt.generation_id, llm_attempt.generation_id_header) "
         "AS generation_id \nFROM llm_attempt \n"
         "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
         "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
-        "AND llm_attempt.http_status IS NULL) "
+        "AND (llm_attempt.http_status IS NULL OR llm_attempt.http_status = 200)) "
         "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR "
         "ORDER BY llm_attempt.started_at DESC \n LIMIT %(param_1)s::INTEGER"
     )
 
 
-def test_the_pending_set_takes_a_header_only_row_that_got_no_response():
+def test_the_pending_set_takes_a_header_only_row_with_no_response_or_a_200():
     """
-    #467. *Body first, header as fallback* is the read-side rule the model
-    states for the two id columns, and the sweep is the read side it exists
-    for. A row whose status line and headers arrived and whose body read then
-    raised carries ``generation_id_header`` alone and ``http_status IS NULL``;
-    it is now pending. The whole ``WHERE`` up to the floor, as a literal.
+    #467 and #520. *Body first, header as fallback* is the read-side rule the
+    model states for the two id columns, and the sweep is the read side it
+    exists for. A header-only row is pending when it got no response
+    (``http_status IS NULL``, a raised body read) or a 200 whose body carried
+    no usable id. The whole ``WHERE`` up to the floor, as a literal.
 
-    The ``http_status IS NULL`` term decides it: every header-only row that
-    kept a status stays out, whatever the status. Two have a reason recorded:
-    **a 400**, whose generation #23's paired control measured the endpoint to
-    hold nothing for, so taking it would re-fetch a measured negative every
-    sweep for 24 h; and **a future ``stream=True`` caller's 200**, which the
-    socket writes with a status and the header id and no body id — no caller
-    under ``src/`` streams, and widening the set for one is a new issue's
-    decision. A 400 whose body read raised has a null status and is taken in.
+    **The 200 is inline, not a bind parameter**: a partial index is used only
+    where the planner can prove the query's ``WHERE`` implies the index's
+    predicate, and ``literal`` pins here that it is spelled so it can.
+
+    The status term is 200 exactly. Every other status stays out: **a 400**
+    for the reason on record, that #23's paired control measured the endpoint
+    to hold nothing for its generation. A streamed 200 cannot be told from a
+    body with no id (#449), so it is taken with it. A 400 whose body read
+    raised has a null status and is taken in.
     """
     compiled = sql(statements.pending_enrichment("openrouter", limit=10))
 
     assert (
         "WHERE llm_attempt.enriched_at IS NULL AND (llm_attempt.generation_id IS NOT NULL "
         "OR llm_attempt.generation_id IS NULL AND llm_attempt.generation_id_header IS NOT NULL "
-        "AND llm_attempt.http_status IS NULL) "
+        "AND (llm_attempt.http_status IS NULL OR llm_attempt.http_status = 200)) "
         "AND llm_attempt.llm_server = %(llm_server_1)s::VARCHAR AND "
         "(llm_attempt.last_enrich_attempt_at IS NULL OR "
     ) in compiled
@@ -689,7 +694,7 @@ def test_a_complete_attempt_names_every_column_the_schema_requires():
 
 def test_an_attempt_without_a_call_id_is_allowed():
     """
-    A null `call_id` means a request made outside any wrapper. That is how trap
+    A null `call_id` means a request made outside any call. That is how trap
     8 reports itself instead of hiding, so it must not be refused.
     """
     compiled = sql(statements.insert_attempt(an_attempt(call_id=None)))
@@ -769,7 +774,7 @@ def test_every_write_method_absorbs_a_failure(enabled_log, monkeypatch):
 
 def test_the_password_never_reaches_a_log_record(enabled_log, monkeypatch, caplog):
     """
-    Trap 6. Driver connection errors quote the DSN they failed on, and the
+    Trap 6. A driver's connection error may quote the DSN it failed on, and the
     failure is unrecoverable once written: it is in the log file whether or not
     it is in the code.
     """
@@ -843,10 +848,16 @@ class _FakeTransaction:
     from 1 across every transaction the test opens, that raise.
     ``commit_fails_at`` holds the transactions, counted from 1 by ``begin``,
     whose commit raises **after it applied** — an acknowledgement lost on the
-    wire (#465), recorded as ``"commit"`` then ``"commit raised"``.
+    wire (#465), recorded as ``"commit"`` then ``"commit raised"``. What either
+    raises is an ``OSError``, or the exception ``raises`` names for that
+    ``("execute", n)`` or ``("commit", n)`` (#526).
     """
 
-    def __init__(self, calls: list, fail_at: set[int], commit_fails_at: set[int] | frozenset[int] = frozenset()):
+    def __init__(
+        self, calls: list, fail_at: set[int],
+        commit_fails_at: set[int] | frozenset[int] = frozenset(), raises=None,
+    ):
+        self.raises = raises or {}
         self.calls = calls
         self.fail_at = fail_at
         self.commit_fails_at = commit_fails_at
@@ -860,7 +871,9 @@ class _FakeTransaction:
         self.executed += 1
         if self.executed in self.fail_at:
             self.calls.append("execute raised")
-            raise OSError("server closed the connection unexpectedly")
+            raise self.raises.get(
+                ("execute", self.executed), OSError("server closed the connection unexpectedly")
+            )
         self.calls.append(str(statement.compile(dialect=postgresql.dialect())).split(" WHERE ")[0])
         return SimpleNamespace(all=list)
 
@@ -873,7 +886,9 @@ class _FakeTransaction:
         self.calls.append("commit" if exc_type is None else "rollback")
         if exc_type is None and self.begun in self.commit_fails_at:
             self.calls.append("commit raised")
-            raise OSError("server closed the connection unexpectedly")
+            raise self.raises.get(
+                ("commit", self.begun), OSError("server closed the connection unexpectedly")
+            )
         return False
 
 
@@ -888,11 +903,11 @@ class _FakeAsyncTransaction(_FakeTransaction):
         return self.__exit__(*exc_info)
 
 
-def transaction(enabled_log, monkeypatch, *, fail_at=(), commit_fails_at=()) -> list:
+def transaction(enabled_log, monkeypatch, *, fail_at=(), commit_fails_at=(), raises=None) -> list:
     calls: list = []
     is_async = isinstance(enabled_log, AsyncCallLog)
     tx = (_FakeAsyncTransaction if is_async else _FakeTransaction)(
-        calls, set(fail_at), set(commit_fails_at)
+        calls, set(fail_at), set(commit_fails_at), raises
     )
     engine = SimpleNamespace(begin=lambda: tx)
     monkeypatch.setattr(
@@ -1001,6 +1016,17 @@ def test_a_pass_whose_commit_fails_is_not_tried_again_and_is_one_failure(
     call log may read clean on an outcome it does not know; had the commit
     truly failed, nothing was stamped, and its rows are left pending for a
     later sweep, unless an overlapping one stamped them first (#463).
+
+    **The other half of the trade** (#511). A ``COMMIT`` the server itself
+    refused gets the same answer: *may have landed*, one failure, no retry,
+    the pass stopped and its rows pending, even where the refusal proves that
+    nothing applied and a retry would have been safe. No test drives it apart,
+    because nothing tells it apart: routing on SQLSTATE was not taken. The
+    case is practically unreachable here (default isolation level, no deferred
+    constraints; read from the code, not measured), nothing under ``src/``
+    classifies an exception by SQLSTATE, and an error that carries one can
+    still leave the outcome unknown (class 08, or ``57P01`` in answer to the
+    ``COMMIT``; reasoned, **not measured**).
     """
     calls = transaction(enabled_log, monkeypatch, commit_fails_at={1})
 
@@ -1031,12 +1057,12 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
     with caplog.at_level(logging.WARNING):
         resolve(enabled_log.enrich_attempts(PASS))
 
-    said = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.call_log"]
+    said = [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.call_log"]
     assert said == [
         "Enrichment sweep: a pass's commit failed (OSError); it may have landed, "
         "and it is counted as failed and not tried again."
     ]
-    counted = [r.getMessage() for r in caplog.records if r.name == "src.db.repos.ledger"]
+    counted = [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.ledger"]
     assert counted == [
         "Call log write failed (enrichment sweep) at "
         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
@@ -1045,17 +1071,92 @@ def test_a_commit_that_failed_is_said_to_be_unconfirmed_and_not_tried_again(
     ]
 
 
+@pytest.mark.parametrize(
+    ("failing", "writes", "written", "unconfirmed"),
+    [
+        ({"commit_fails_at": {1}}, PASS, 0, True),
+        ({"fail_at": {1, 2, 3}}, PASS, 0, False),
+        ({"fail_at": {2}, "commit_fails_at": {2}}, PASS, 0, False),
+        ({}, PASS, 3, False),
+        ({"fail_at": {2}}, PASS, 3, False),
+        ({}, [], 0, False),
+    ],
+    ids=[
+        "a-failed-commit", "a-refused-deferral", "a-failed-retry-commit",
+        "committed", "committed-on-the-retry", "nothing-to-write",
+    ],
+)
+def test_only_a_failed_first_commit_marks_the_pass_unconfirmed(
+    enabled_log, monkeypatch, failing, writes, written, unconfirmed
+):
+    """
+    #511: a failed first commit and a lost retry both report nothing written,
+    and until then nothing in the answer told them apart, so the sweep's
+    ``Stopped:`` line could not either. Every other answer is here too, because
+    the mark must be absent from each: it is left out of
+    ``EnrichmentLanded``'s equality, so it is read by name, and
+    ``== EnrichmentLanded(3)`` passes with it either way.
+    """
+    transaction(enabled_log, monkeypatch, **failing)
+
+    landed = resolve(enabled_log.enrich_attempts(writes))
+
+    assert (landed.written, landed.unconfirmed) == (written, unconfirmed)
+
+
+def test_a_pass_on_a_log_that_is_off_is_not_marked_unconfirmed(enabled_log, monkeypatch):
+    calls = transaction(enabled_log, monkeypatch)
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: True)
+
+    landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert (landed.written, landed.unconfirmed, calls) == (0, False, [])
+
+
+def test_a_retry_whose_commit_fails_is_one_failure_and_is_not_said_to_be_unconfirmed(
+    enabled_log, monkeypatch, caplog
+):
+    """
+    #511: the retry's own commit loses its acknowledgement. It is counted once,
+    as a lost pass, with no third try, and gets neither the line nor the mark
+    that say *it may have landed*. The count was driven already
+    (``test_the_same_failures_that_are_not_interrupts_still_return``); the
+    line was not, and rev-agent-465 measured a retry that said it surviving
+    the suite, at PR #510's ``636d9d1``. It may have landed all the same:
+    ``_commit_failed`` records that.
+    """
+    calls = transaction(enabled_log, monkeypatch, fail_at={2}, commit_fails_at={2})
+
+    with caplog.at_level(logging.WARNING):
+        landed = resolve(enabled_log.enrich_attempts(PASS))
+
+    assert calls == [
+        "begin", STAMP, "execute raised", "rollback",
+        "begin",
+        "savepoint", STAMP, "release",
+        "savepoint", DEFER, "release",
+        "savepoint", STAMP, "release",
+        "commit", "commit raised",
+    ]
+    assert landed == statements.EnrichmentLanded(0)
+    assert landed.unconfirmed is False
+    assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+    assert sweep_lines(caplog) == [
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
+    ]
+
+
 def test_a_first_transaction_that_failed_is_said(enabled_log, monkeypatch, caplog):
     """
     Not counted, and not silent either — and by its type only (#436's review
     round 4, C10): a driver's message may quote a bound value even after
-    ``redact`` — in its main line, or where #508 and #509 say — a sweep
-    write's binds the whole generation record, and this line is logged every
-    pass.
+    ``redact``, in its main line; a sweep write's binds the whole generation
+    record, and this line is logged every pass.
     """
     transaction(enabled_log, monkeypatch, fail_at={2})
 
-    with caplog.at_level(logging.WARNING, logger="src.db.repos.call_log"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.repos.call_log"):
         resolve(enabled_log.enrich_attempts(PASS))
 
     assert caplog.messages == [
@@ -1193,10 +1294,9 @@ def test_repeated_failures_of_one_kind_are_logged_once(caplog):
 def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
     """
     #436's review round 6, C10: a sweep write binds a whole generation record,
-    and the driver's message may quote a bound value even after ``redact`` —
-    in its main line, which it keeps, or where #508 and #509 say. The kind is
-    still counted and said; the message is not, and the reason it gives is
-    that one.
+    and the driver's message may quote a bound value even after ``redact``,
+    in its main line, which it keeps. The kind is still counted and said; the
+    message is not, and the reason it gives is that one.
     """
     ledger = WriteLedger()
     leak = ValueError("[parameters: {'generation_record': {'workspace_id': 'ws-1'}}]")
@@ -1210,6 +1310,30 @@ def test_a_withheld_message_says_the_type_and_not_the_parameters(caplog):
         "counted, not logged."
     ]
     assert ledger.failures == {"ValueError": 1}
+
+
+def test_a_failure_whose_message_cannot_be_rendered_is_still_said_and_never_raises(caplog):
+    """
+    #493: the warning redacts the message itself, unguarded, so an exception
+    whose ``__str__`` raises came out of the repository's failure path, against
+    "Nothing in the call log raises". The guard is ``redact``'s, not this one's.
+    """
+
+    class Unprintable(RuntimeError):
+        def __str__(self):
+            raise ValueError("str broke")
+
+    with caplog.at_level(logging.WARNING):
+        ledger_module._say_failed(
+            "write", Unprintable(), "Unprintable", True, "llm_call", "host:5432/db",
+            withhold_message=False,
+        )
+
+    assert caplog.messages == [
+        "Call log write failed (llm_call) at host:5432/db — Unprintable: "
+        "<message withheld: it could not be rendered as text>. Further failures "
+        "of this kind are counted, not logged."
+    ]
 
 
 @pytest.mark.parametrize("fail_at", [{1, 2}, {1, 2, 3}], ids=["set-aside", "pass-lost"])
@@ -1297,10 +1421,13 @@ def test_a_failed_write_never_moves_the_read_counts():
     assert ledger.read_failures == {}
 
 
-def test_a_failed_read_says_read_once_per_kind(caplog):
-    """The first as a warning; the rest at debug, and they say *read* too."""
+def test_every_failed_read_is_a_warning_that_says_read(caplog):
+    """
+    #546: not once per kind, as writes are. One type covers unlike causes, so
+    each failure says its own message.
+    """
     ledger = WriteLedger()
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         for _ in range(3):
             ledger.record_read_failed(
                 OSError("refused"), what="identity floor", where="host:5432/db"
@@ -1308,15 +1435,12 @@ def test_a_failed_read_says_read_once_per_kind(caplog):
 
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.WARNING,
-         "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
-         "Further failures of this kind are counted, not logged."),
-        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
-        (logging.DEBUG, "Call log read failed (identity floor): OSError"),
-    ]
+         "Call log read failed (identity floor) at host:5432/db — OSError: refused."),
+    ] * 3
 
 
 def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(caplog):
-    """The two kinds' first-of-kind rules are apart, as their counts are."""
+    """A write's first-of-kind rule says nothing of a read, which is warned of regardless."""
     ledger = WriteLedger()
     with caplog.at_level(logging.WARNING):
         ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
@@ -1325,8 +1449,65 @@ def test_a_read_failure_kind_is_said_even_after_a_write_failed_of_that_kind(capl
     assert caplog.messages == [
         "Call log write failed (call) at host:5432/db — OSError: refused. "
         "Further failures of this kind are counted, not logged.",
-        "Call log read failed (identity floor) at host:5432/db — OSError: refused. "
-        "Further failures of this kind are counted, not logged.",
+        "Call log read failed (identity floor) at host:5432/db — OSError: refused.",
+    ]
+
+
+def test_a_later_write_failure_of_a_kind_is_a_debug_line_with_the_type_only(caplog):
+    """
+    The writes' rule is unchanged by #546: after the first, the type and
+    nothing else, below warning.
+    """
+    ledger = WriteLedger()
+    ledger.record_failed(OSError("refused"), what="call", where="host:5432/db")
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
+        ledger.record_failed(OSError("unreachable"), what="attempt", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.DEBUG, "Call log write failed (attempt): OSError")
+    ]
+
+
+def test_a_failed_read_does_not_use_up_a_writes_first_warning_of_that_kind(caplog):
+    ledger = WriteLedger()
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
+        ledger.record_read_failed(OSError("refused"), what="identity floor", where="host:5432/db")
+        ledger.record_failed(OSError("unreachable"), what="call", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — OSError: refused."),
+        (logging.WARNING,
+         "Call log write failed (call) at host:5432/db — OSError: unreachable. "
+         "Further failures of this kind are counted, not logged."),
+    ]
+
+
+def test_a_later_read_failures_message_is_redacted(monkeypatch, caplog):
+    """
+    Until #546 a later failure's message was never logged, so ``redact`` was
+    not on this path. ``DB_URL`` is ``FAKE_URL``, whose password the second
+    message quotes, with a detail line after its main one.
+    """
+    monkeypatch.setattr(
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
+    )
+    ledger = WriteLedger()
+    leak = ValueError(
+        "password authentication failed for hunter2\n"
+        "DETAIL:  Key (workspace_id)=(ws-1) already exists."
+    )
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
+        ledger.record_read_failed(ValueError("bad row"), what="identity floor", where="host:5432/db")
+        ledger.record_read_failed(leak, what="identity floor", where="host:5432/db")
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — ValueError: bad row."),
+        (logging.WARNING,
+         "Call log read failed (identity floor) at host:5432/db — ValueError: password "
+         "authentication failed for ***\n[text after the main line withheld (#464)]."),
     ]
 
 
@@ -1432,22 +1613,23 @@ def test_the_working_set_reads_book_as_reads_when_they_run(enabled_log, recorded
 
 def test_the_working_set_reads_book_as_reads_when_they_fail(enabled_log, monkeypatch, caplog):
     unreachable(monkeypatch)
-    with caplog.at_level(logging.DEBUG, logger="src.db.repos.ledger"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
         assert resolve(enabled_log.pending_enrichment("openrouter", limit=10)) == []
         assert resolve(enabled_log.newest_pending("openrouter")) is None
 
     assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
     assert (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (0, 0, 0)
-    # Said in full (#478's review round 1, F2's sweep). The second read's
-    # OSError is the first's kind, so it is a debug line, and only at debug
-    # does its name show: pinned at WARNING alone, newest_pending could be
-    # given any name and nothing would go red.
+    # Said in full (#478's review round 1, F2's sweep), so that neither read
+    # could be given another name. The second read's OSError is the first's
+    # kind, and is warned of all the same (#546). At debug, so that a line
+    # said there as well would show.
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.WARNING,
          "Call log read failed (pending enrichment) at "
-         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused. "
-         "Further failures of this kind are counted, not logged."),
-        (logging.DEBUG, "Call log read failed (newest pending): OSError"),
+         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."),
+        (logging.WARNING,
+         "Call log read failed (newest pending) at "
+         "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."),
     ]
 
 
@@ -1456,3 +1638,504 @@ def test_a_working_set_read_under_pytest_books_nothing(flavour):
     assert resolve(flavour().pending_enrichment("openrouter", limit=10)) == []
     assert resolve(flavour().newest_pending("openrouter")) is None
     assert (LEDGER.reads_attempted, LEDGER.attempted) == (0, 0)
+
+
+# --------------------------------------------------------------------------
+# Interrupts (#526): a BaseException is counted once, and propagates
+# --------------------------------------------------------------------------
+
+
+def an_interrupt(enabled_log) -> BaseException:
+    """What interrupts each path: a cancellation the judge's, a Ctrl-C the product's."""
+    if isinstance(enabled_log, AsyncCallLog):
+        return asyncio.CancelledError()
+    return KeyboardInterrupt()
+
+
+def interrupt_name(enabled_log) -> str:
+    """The class name the ledger files :func:`an_interrupt` under, as a literal."""
+    return "CancelledError" if isinstance(enabled_log, AsyncCallLog) else "KeyboardInterrupt"
+
+
+def raised_by(call):
+    """
+    What ``call`` raises, or ``None``. Caught inside the loop, because
+    ``asyncio.run`` turns a cancelled main task and a Ctrl-C into exceptions of
+    its own making, and these tests assert that it is **the same object**.
+    """
+    async def main():
+        try:
+            result = call()
+            if inspect.isawaitable(result):
+                await result
+        except BaseException as exc:  # noqa: BLE001 — the test's own question
+            return exc
+        return None
+
+    return asyncio.run(main())
+
+
+def executing_raises(enabled_log, monkeypatch, exc) -> None:
+    """A connection that opens, and whose ``execute`` raises ``exc``."""
+    if isinstance(enabled_log, AsyncCallLog):
+        class Connection(_FakeAsyncConnection):
+            async def execute(self, statement):
+                raise exc
+    else:
+        class Connection(_FakeConnection):
+            def execute(self, statement):
+                raise exc
+
+    engine = SimpleNamespace(connect=lambda: Connection([]))
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: engine)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: engine)
+
+
+def two_statements() -> list:
+    """What a caller's ``build`` returns, told apart by their literals."""
+    return [select(literal(1)), select(literal(2))]
+
+
+READS = {
+    "pending enrichment": lambda log: log.pending_enrichment("openrouter", limit=10),
+    "newest pending": lambda log: log.newest_pending("openrouter"),
+    # What a caller brings, the analysis among them (#587).
+    "a caller's read": lambda log: log.read(two_statements, lambda *rows: rows, what="a caller's read"),
+}
+READ_REPORTS = {
+    "CancelledError": "Call log: no writes were attempted; 0 of 1 reads ran; 1 failed (1× CancelledError).",
+    "KeyboardInterrupt": "Call log: no writes were attempted; 0 of 1 reads ran; 1 failed (1× KeyboardInterrupt).",
+}
+
+
+@pytest.mark.parametrize("read", READS)
+def test_an_interrupted_read_is_one_failed_read_and_propagates(
+    enabled_log, monkeypatch, caplog, read
+):
+    """
+    Until #526 it escaped the ``except Exception`` with nothing counted, and
+    the report said nothing had been attempted. The warning names the read, so
+    that which one was cut short is said and not only that one was.
+    """
+    interrupt = an_interrupt(enabled_log)
+    executing_raises(enabled_log, monkeypatch, interrupt)
+    name = interrupt_name(enabled_log)
+
+    with caplog.at_level(logging.WARNING):
+        assert raised_by(lambda: READS[read](enabled_log)) is interrupt
+
+    assert LEDGER.read_failures == {name: 1}
+    assert LEDGER.failures == {}
+    assert LEDGER.report() == READ_REPORTS[name]
+    assert [r.getMessage() for r in caplog.records if r.name.startswith("src.")] == [
+        f"Call log read failed ({read}) at "
+        f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: ."
+    ]
+
+
+@pytest.mark.parametrize("read", READS)
+def test_two_interrupted_reads_of_one_type_are_each_warned_of_and_counted_once(
+    enabled_log, monkeypatch, caplog, read
+):
+    """
+    #546 takes the interrupted read with the rest: #526 counts it as one failed
+    read, so the second of a type is as loud as the first.
+    """
+    interrupt = an_interrupt(enabled_log)
+    executing_raises(enabled_log, monkeypatch, interrupt)
+    name = interrupt_name(enabled_log)
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.repos.ledger"):
+        assert raised_by(lambda: READS[read](enabled_log)) is interrupt
+        assert raised_by(lambda: READS[read](enabled_log)) is interrupt
+
+    line = (
+        f"Call log read failed ({read}) at "
+        f"aws-0-eu-central-2.pooler.supabase.com:5432/postgres — {name}: ."
+    )
+    assert [
+        (r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.call_log.repos.ledger"
+    ] == [(logging.WARNING, line), (logging.WARNING, line)]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (2, 0, 2)
+    assert LEDGER.read_failures == {name: 2}
+
+
+def test_an_interrupt_during_the_shaping_costs_the_read_too(
+    enabled_log, recorded_connection
+):
+    """The queries ran; the read did not, because it returned nothing."""
+    interrupt = an_interrupt(enabled_log)
+
+    def shape(*rows):
+        raise interrupt
+
+    assert raised_by(lambda: enabled_log.read(two_statements, shape, what="a read")) is interrupt
+    assert "execute" in recorded_connection
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+
+
+# --- `read`, the one method the log offers for reading it (#587) ----------
+# Its promises are the log's, so they are held here and not only through the
+# analysis that calls it: the analysis stays when the log moves.
+
+
+class _Answering(_FakeConnection):
+    """Answers the nth ``execute`` with n rows, and records the statements."""
+
+    def __init__(self, calls: list):
+        super().__init__(calls)
+        self.asked: list = []
+
+    def execute(self, statement):
+        self.calls.append("execute")
+        self.asked.append(statement)
+        n = len(self.asked)
+        return SimpleNamespace(all=lambda: [[n, row] for row in range(n)])
+
+
+class _AsyncAnswering(_Answering, _FakeAsyncConnection):
+    async def execute(self, statement):
+        return _Answering.execute(self, statement)
+
+
+@pytest.fixture
+def answering_connection(enabled_log, monkeypatch):
+    is_async = isinstance(enabled_log, AsyncCallLog)
+    connection = (_AsyncAnswering if is_async else _Answering)([])
+    monkeypatch.setattr(
+        engine_module,
+        "get_async_engine" if is_async else "get_sync_engine",
+        lambda: SimpleNamespace(connect=lambda: connection),
+    )
+    return connection
+
+
+def test_a_read_runs_its_statements_in_order_in_one_snapshot_and_shapes_their_rows(
+    enabled_log, answering_connection
+):
+    """Tuples, whatever row type the driver answers with, one row set per statement."""
+    first, second = two_statements()
+
+    shaped = resolve(enabled_log.read(
+        lambda: [first, second], lambda one, two: {"one": one, "two": two}, what="a read"
+    ))
+
+    assert shaped == {"one": [(1, 0)], "two": [(2, 0), (2, 1)]}
+    assert [id(s) for s in answering_connection.asked] == [id(first), id(second)]
+    assert answering_connection.calls == [
+        {"isolation_level": "REPEATABLE READ"}, "execute", "execute"
+    ]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 1, 0)
+    assert (LEDGER.attempted, LEDGER.failures) == (0, {})
+
+
+@pytest.mark.parametrize("broken", ["build", "shape"])
+def test_a_read_whose_caller_brings_a_bug_costs_the_read_and_is_named(
+    enabled_log, answering_connection, caplog, broken
+):
+    def bug(*_):
+        raise ValueError("the caller's bug")
+
+    build, shape = (bug, tuple) if broken == "build" else (two_statements, bug)
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve(enabled_log.read(build, shape, what="the named read")) is None
+
+    assert [r.getMessage() for r in caplog.records] == [
+        "Call log read failed (the named read) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — ValueError: the caller's bug."
+    ]
+    assert (LEDGER.reads_attempted, LEDGER.reads_ran, LEDGER.reads_failed) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("flavour", [SyncCallLog, AsyncCallLog], ids=["sync", "async"])
+def test_a_read_on_a_disabled_log_is_none_builds_nothing_and_books_nothing(flavour):
+    """The unforced gate. ``None``, so that it cannot pass for an empty answer."""
+    built = []
+
+    assert resolve(flavour().read(lambda: built.append(1), tuple, what="a read")) is None
+
+    assert built == []
+    assert (LEDGER.reads_attempted, LEDGER.attempted) == (0, 0)
+
+
+@pytest.mark.parametrize(("options", "on_the_loop"), [({}, True), ({"off_loop": True}, False)])
+@pytest.mark.parametrize("enabled_log", [AsyncCallLog], ids=["async"], indirect=True)
+def test_the_async_read_shapes_off_the_event_loop_only_when_asked(
+    enabled_log, answering_connection, options, on_the_loop
+):
+    """#443: a shaping that blocks would make concurrent model calls take turns."""
+    async def main():
+        shaped_in = await enabled_log.read(
+            two_statements, lambda *_: threading.get_ident(), what="a read", **options
+        )
+        return shaped_in == threading.get_ident()
+
+    assert asyncio.run(main()) is on_the_loop
+
+
+def test_a_deadline_over_a_read_is_still_a_timeout_error_above_it(monkeypatch):
+    """
+    The cancellation is a real one here, an outer ``asyncio.timeout``'s, and it
+    comes back out as ``TimeoutError`` only if the read re-raised it as it
+    arrived. The read it cost is counted under what reached it.
+    """
+    monkeypatch.setattr(
+        engine_module, "registered", lambda: SimpleNamespace(db_url=lambda: FAKE_URL)
+    )
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+
+    class Stalled(_FakeAsyncConnection):
+        async def execute(self, statement):
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(
+        engine_module, "get_async_engine", lambda: SimpleNamespace(connect=lambda: Stalled([]))
+    )
+
+    async def main():
+        async with asyncio.timeout(0.01):
+            await AsyncCallLog().newest_pending("openrouter")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(main())
+    assert LEDGER.read_failures == {"CancelledError": 1}
+
+
+def sweep_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.call_log"]
+
+
+def one_interrupted_write(enabled_log) -> bool:
+    """The whole ledger after an interrupted pass: one failed write, nothing written or read."""
+    name = interrupt_name(enabled_log)
+    return (
+        LEDGER.failures == {name: 1}
+        and (LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 1)
+        and (LEDGER.reads_attempted, LEDGER.read_failures) == (0, {})
+    )
+
+
+def test_a_pass_interrupted_at_a_write_is_one_failure_and_is_not_tried_again(
+    enabled_log, monkeypatch, caplog
+):
+    """One ``begin``, and no line promising a retry that will not come."""
+    interrupt = an_interrupt(enabled_log)
+    calls = transaction(
+        enabled_log, monkeypatch, fail_at={1}, raises={("execute", 1): interrupt}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls == ["begin", "execute raised", "rollback"]
+    assert one_interrupted_write(enabled_log)
+    assert sweep_lines(caplog) == []
+
+
+def test_a_pass_interrupted_at_its_commit_is_said_to_be_unconfirmed(
+    enabled_log, monkeypatch, caplog
+):
+    """
+    #465's case: every write executed, so the server may have applied the
+    commit whose wait was cut short. Said, counted once, message withheld.
+    """
+    interrupt = an_interrupt(enabled_log)
+    name = interrupt_name(enabled_log)
+    calls = transaction(
+        enabled_log, monkeypatch, commit_fails_at={1}, raises={("commit", 1): interrupt}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls == ["begin", STAMP, DEFER, STAMP, "commit", "commit raised"]
+    assert one_interrupted_write(enabled_log)
+    assert sweep_lines(caplog) == [
+        f"Enrichment sweep: a pass's commit failed ({name}); it may have landed, "
+        "and it is counted as failed and not tried again."
+    ]
+    assert [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.ledger"] == [
+        "Call log write failed (enrichment sweep) at "
+        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
+        f" — {name}: message withheld: it may quote a bound value. "
+        "Further failures of this kind are counted, not logged."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "commit_fails_at", "where", "last"),
+    [
+        ({1, 2}, (), ("execute", 2), ["savepoint", "execute raised", "rollback to savepoint", "rollback"]),
+        ({1, 2, 3}, (), ("execute", 3), ["savepoint", "execute raised", "rollback to savepoint", "rollback"]),
+        ({1, 2}, {2}, ("commit", 2), ["release", "commit", "commit raised"]),
+    ],
+    ids=["a-write", "the-deferral-of-a-refused-write", "the-commit-after-a-refused-write"],
+)
+def test_a_retry_that_is_interrupted_is_one_failure(
+    enabled_log, monkeypatch, caplog, fail_at, commit_fails_at, where, last
+):
+    """
+    The first try fails with an ``OSError``, which is said and not counted, as
+    ever; the retry's interrupt is what is counted, once. In a savepoint it is
+    not a refused row, so no deferral follows it, and a row refused before it
+    is not counted either, since its pass did not commit.
+    """
+    interrupt = an_interrupt(enabled_log)
+    calls = transaction(
+        enabled_log, monkeypatch, fail_at=fail_at, commit_fails_at=commit_fails_at,
+        raises={where: interrupt},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls[-len(last):] == last
+    assert calls.count("begin") == 2
+    assert one_interrupted_write(enabled_log)
+    assert sweep_lines(caplog) == [
+        "Enrichment sweep: a pass's transaction failed (OSError); trying it once "
+        "more, a savepoint per write."
+    ]
+
+
+def interrupted_while_saying(monkeypatch, logger, fragment: str, interrupt) -> None:
+    """A Ctrl-C that lands in one log write: ``logger``'s warning whose text holds ``fragment``."""
+    real = logger.warning
+
+    def warning(message, *args, **kwargs):
+        if fragment in message:
+            raise interrupt
+        real(message, *args, **kwargs)
+
+    monkeypatch.setattr(logger, "warning", warning)
+
+
+def test_a_ctrl_c_while_the_retry_is_announced_is_one_failure(enabled_log, monkeypatch):
+    """
+    Between the two transactions, in a log write. It was outside both nets, so
+    the pass was counted nowhere (PR #551, round 1). A ``KeyboardInterrupt`` in
+    both flavours: no ``await`` is there for a cancellation to arrive at.
+    """
+    interrupt = KeyboardInterrupt()
+    calls = transaction(enabled_log, monkeypatch, fail_at={1})
+    interrupted_while_saying(
+        monkeypatch, call_log_module.logger, "trying it once more", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls == ["begin", "execute raised", "rollback"]
+    assert LEDGER.failures == {"KeyboardInterrupt": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (1, 0)
+
+
+def test_a_ctrl_c_while_a_failed_commit_is_said_leaves_the_failure_counted(
+    enabled_log, monkeypatch
+):
+    """The commit failed on its own, and the Ctrl-C lands in the line before its count."""
+    interrupt = KeyboardInterrupt()
+    transaction(enabled_log, monkeypatch, commit_fails_at={1})
+    interrupted_while_saying(
+        monkeypatch, call_log_module.logger, "commit failed", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert LEDGER.failures == {"OSError": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (1, 0)
+
+
+def test_a_ctrl_c_while_a_refused_row_is_said_leaves_the_landed_writes_counted(
+    enabled_log, monkeypatch
+):
+    """The pass committed: three writes, one of them the refused row's deferral."""
+    from src.call_log.repos import ledger as ledger_module
+
+    interrupt = KeyboardInterrupt()
+    calls = transaction(enabled_log, monkeypatch, fail_at={1, 2})
+    interrupted_while_saying(
+        monkeypatch, ledger_module.logger, "Call log %s failed", interrupt
+    )
+
+    assert raised_by(lambda: enabled_log.enrich_attempts(PASS)) is interrupt
+
+    assert calls[-1] == "commit"
+    assert LEDGER.failures == {"OSError": 1}
+    assert (LEDGER.attempted, LEDGER.written) == (4, 3)
+
+
+def test_the_same_failures_that_are_not_interrupts_still_return(enabled_log, monkeypatch):
+    """``OSError`` where the interrupts above were: absorbed, and counted once, as before #526."""
+    for read, answer in [("pending enrichment", []), ("newest pending", None), ("a caller's read", None)]:
+        reset_ledger()
+        executing_raises(enabled_log, monkeypatch, OSError("connection reset"))
+        assert resolve(READS[read](enabled_log)) == answer
+        assert (LEDGER.read_failures, LEDGER.failures) == ({"OSError": 1}, {})
+
+    for failing in [{"fail_at": {1, 2, 3}}, {"commit_fails_at": {1}}, {"fail_at": {1}, "commit_fails_at": {2}}]:
+        reset_ledger()
+        transaction(enabled_log, monkeypatch, **failing)
+        assert resolve(enabled_log.enrich_attempts(PASS)) == statements.EnrichmentLanded(0)
+        assert (LEDGER.failures, LEDGER.read_failures) == ({"OSError": 1}, {})
+
+
+# Raised through a name, never written in the `raise` line: the frames are
+# logged, and `format_tb` prints source lines.
+LEDGER_FAULT_MESSAGE = "ledger-fault-probe-526"
+
+
+@pytest.mark.parametrize(
+    ("act", "lost"),
+    [
+        *[(act, "a read") for act in READS],
+        ("a write", "an enrichment sweep pass"),
+        ("the commit", "an enrichment sweep pass"),
+        ("the retry", "an enrichment sweep pass"),
+    ],
+)
+def test_a_count_that_fails_never_replaces_the_interrupt(
+    enabled_log, monkeypatch, caplog, act, lost
+):
+    """The loss is logged instead, by types and frames and never a message (#488's C6)."""
+    interrupt = an_interrupt(enabled_log)
+    name = interrupt_name(enabled_log)
+
+    def a_broken_count(self, exc, **kwargs):
+        raise OSError(LEDGER_FAULT_MESSAGE)
+
+    monkeypatch.setattr(WriteLedger, "record_failed", a_broken_count)
+    monkeypatch.setattr(WriteLedger, "record_read_failed", a_broken_count)
+    if act in READS:
+        executing_raises(enabled_log, monkeypatch, interrupt)
+        call = lambda: READS[act](enabled_log)  # noqa: E731
+    else:
+        transaction(enabled_log, monkeypatch, **{
+            "a write": {"fail_at": {1}, "raises": {("execute", 1): interrupt}},
+            "the commit": {"commit_fails_at": {1}, "raises": {("commit", 1): interrupt}},
+            "the retry": {"fail_at": {1, 2}, "raises": {("execute", 2): interrupt}},
+        }[act])
+        call = lambda: enabled_log.enrich_attempts(PASS)  # noqa: E731
+
+    with caplog.at_level(logging.DEBUG):
+        assert raised_by(call) is interrupt
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    first, _, frames = errors[0].partition("\n")
+    assert first == f"Call log: {lost} was lost ({name}) and could not be counted (OSError), at:"
+    assert "in a_broken_count" in frames
+    assert LEDGER_FAULT_MESSAGE not in caplog.text
+
+
+def test_an_interrupted_single_row_write_is_left_to_its_caller_to_count(enabled_log, monkeypatch):
+    """
+    The split, pinned (Bertan, 2026-12-15): the socket, the recorder (#393) and
+    the seam each count the write they were waiting for, so counting it here as
+    well would count every interrupted one twice.
+    """
+    interrupt = an_interrupt(enabled_log)
+    executing_raises(enabled_log, monkeypatch, interrupt)
+
+    assert raised_by(lambda: enabled_log.record_attempt(an_attempt())) is interrupt
+    assert (LEDGER.attempted, LEDGER.failures) == (0, {})

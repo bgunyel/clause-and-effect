@@ -24,10 +24,12 @@ not land — it most likely starts straight back into the same condition, on
 rows the floor has not held back, and stops the same way: after one refused
 fetch, or three failed ones, writing nothing wrongly,
 since a stop defers and never stamps. The exception is a pass whose commit
-was not confirmed (#465), which the sweep reports as one that did not land
-(#511): a lost acknowledgement need not recur, so the exit's pass may well
-run normally. Its line is the exit's last sweep line, so read the command's
-own line above it for why the command stopped.
+was not confirmed (#465), which the sweep's line names as one that may have
+landed (#511): a lost acknowledgement need not recur, so the exit's pass may
+well run normally. A retry whose own commit failed is named as a pass that
+failed on both tries, and need not recur either. The exit's line is the last
+sweep line, so read the command's own line above it for why the command
+stopped.
 
 Exit code 0 when the sweep ran to the end of its working set or its passes,
 1 when the call log is not connected, when the sweep stopped early — no key, an
@@ -40,6 +42,11 @@ cannot show: the repository answers a working set it could not read with
 ends with nothing stopped. The ledger counted it — as a failed read since
 #440, so the command counts read failures with write failures — and the seam's
 exit report prints the ledger's line (#436's review round 2, F6).
+
+**The pass a sweep stopped on is accounted for** (#511). A pass reported lost
+is one failure in the ledger, and the ``Stopped:`` line has named it, so
+``report.lost_passes`` is subtracted; until then the command also warned that
+it could not account for it. The exit code is 1 either way.
 
 **A set-aside row does not fail the command** (review round 3, C9). The
 ledger counts its refused write, as it must count every write that did not
@@ -71,14 +78,14 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     (#462), so ``--help``, an unknown flag and a refused ``--passes`` leave
     through argparse's ``SystemExit`` without warming up the call log.
 
-    It imports ``src.db.sweep`` for ``PASS_LIMIT`` in the help text, so that
+    It imports ``src.call_log.sweep`` for ``PASS_LIMIT`` in the help text, so that
     import now comes before the seam rather than inside it: 0.40s, measured
     three times, loading ``httpx`` and ``sqlalchemy`` and not torch. The
     order changes nothing the seam's patch intercepts, because the patch
     replaces ``send`` on httpx's client classes when the seam is entered,
     whatever imported httpx first.
     """
-    from src.db import sweep
+    from src.call_log import sweep
 
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
@@ -95,10 +102,10 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
 
 
 def main(args: argparse.Namespace, *, connected: bool = True) -> int:
-    from src.db import sweep
-    from src.db.repos import SyncCallLog
-    from src.db.repos.ledger import LEDGER
-    from src.logging_setup import quiet_httpx
+    from src.call_log import sweep
+    from src.call_log.repos import SyncCallLog
+    from src.call_log.repos.ledger import LEDGER
+    from src.call_log.quiet import quiet_httpx
 
     if not connected:
         logger.info(
@@ -117,7 +124,8 @@ def main(args: argparse.Namespace, *, connected: bool = True) -> int:
     # request this command's body makes, so none of them logs its `httpx` line.
     with quiet_httpx():
         report = sweep.sweep_sync(SyncCallLog(), passes=args.passes)
-    unaccounted = LEDGER.failed + LEDGER.reads_failed - failed_before - report.set_aside
+    accounted = report.set_aside + report.lost_passes
+    unaccounted = LEDGER.failed + LEDGER.reads_failed - failed_before - accounted
     if unaccounted > 0:
         logger.warning(
             "Enrichment sweep: the call log counted %d failure(s) during the sweep "

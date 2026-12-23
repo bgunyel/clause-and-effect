@@ -40,7 +40,7 @@ acceptance cell's model is `llm_call.model`, the `ModelNames` value. So a change
 *behind* that value does not create a new cell. `llm_attempt.model_alias` is
 specified as "`model` in the response body — the wire id, e.g.
 `minimax/minimax-m3`" (`docs/design/llm-call-log.md`, the `llm_attempt` source
-table; `src/db/models/llm_log.py:273-277`, decision 17). It is the only column
+table; `src/call_log/models/llm_log.py:273-277`, decision 17). It is the only column
 that could show such a change. Whether it can show one depends on facts about
 OpenRouter, and this file collects them.
 
@@ -451,6 +451,6 @@ site.
   `base-1.json`, `hdr-3.json`, `errors.json`, `generation_window.json`);
   `docs/eval-reports/2026-09-05-three-shape-pool-probe/` (`README.md`,
   `bodies.json`, `catalogue.json`); `docs/design/llm-call-log.md`;
-  `src/db/models/llm_log.py`; `src/llm_config.py`;
+  `src/call_log/models/llm_log.py`; `src/llm_config.py`;
   `scripts/probe_three_shape_pool.py`; `ai_common` at rev `0f0bad2…`
   (`.venv/lib/python3.13/site-packages/ai_common/{enums,llm}.py`)

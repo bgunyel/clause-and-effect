@@ -9,10 +9,9 @@ the log is enabled through the gate's own inputs, as ``test_db_socket``'s
 ``rows`` fixture does, and every function that would open a connection —
 warm-up, ``finish_run``, dispose — is a recorder.
 
-**``setup_logging`` is a recorder too.** The real one clears the root logger's
-handlers, which would remove pytest's capture handler and leave a stdout
-handler behind for every later test. That the seam calls it is asserted, not
-what it installs; ``tests/test_logging_setup.py`` owns the latter.
+**The seam under test is the log's own**, :mod:`src.call_log.run`, which leaves
+the root logger alone (#588). What this repository's entry points import wraps
+it in ``setup_logging``, and ``tests/test_call_log_run_entry.py`` owns that.
 
 Expected values are literals: the log lines, the order of events, the values
 handed to ``finish_run``.
@@ -21,28 +20,29 @@ import asyncio
 import io
 import logging
 import sys
-import traceback
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
 
-from src import call_log_run as seam
+from src.call_log import run as seam
+from src.call_log import settings as settings_module
+from src.call_log.settings import CallLogSettings
 from src import logging_setup
-import src.db as db_package
-from src.db import engine as engine_module
-from src.db.capture import context as context_module
-from src.db.capture import socket_patch
-from src.db.capture.context import (
+import src.call_log as db_package
+from src.call_log import engine as engine_module
+from src.call_log.capture import context as context_module
+from src.call_log.capture import socket_patch
+from src.call_log.capture.context import (
     RUN, UNATTRIBUTED, UNDECLARED_DEADLINES, reset_forgotten, reset_run,
 )
-from src.db.models import LlmRun
-from src.db.repos import LEDGER, call_log, reset_ledger
-from src.db.repos.statements import EnrichmentLanded
-from src.db.repos import ledger as ledger_module
-from src.llm.call import llm_call, llm_call_sync
+from src.call_log.models import LlmRun
+from src.call_log.repos import LEDGER, call_log, reset_ledger
+from src.call_log.repos.statements import EnrichmentLanded
+from src.call_log.repos import ledger as ledger_module
+from src.call_log.call import llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("66666666-6666-4666-8666-666666666666")
 WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -50,16 +50,18 @@ WHEN = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 ORIGINAL_ASYNC_SEND = httpx.AsyncClient.send
 ORIGINAL_SYNC_SEND = httpx.Client.send
 # Taken before any fixture replaces them, for the tests that run the real ones.
-REAL_SETUP_LOGGING = logging_setup.setup_logging
 REAL_SWEEP_ASYNC = seam._sweep_async
 REAL_SWEEP_SYNC = seam._sweep_sync
+REAL_FINISH_ASYNC = call_log.AsyncCallLog.finish_run
+REAL_FINISH_SYNC = call_log.SyncCallLog.finish_run
 
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
     """
-    Pin both ``send`` methods so an install is undone, and stand in for
-    ``setup_logging``. ``events`` is the order the seam did things in.
+    Pin both ``send`` methods so an install is undone, and register settings
+    with no ``DB_URL``, so that no test depends on what an earlier module's
+    import registered. ``events`` is the order the seam did things in.
     """
     reset_run()
     reset_ledger()
@@ -67,9 +69,10 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", ORIGINAL_ASYNC_SEND)
     monkeypatch.setattr(httpx.Client, "send", ORIGINAL_SYNC_SEND)
     events: list = []
-    monkeypatch.setattr(
-        logging_setup, "setup_logging", lambda *a, **k: events.append("setup_logging")
-    )
+    monkeypatch.setattr(settings_module, "_registered", CallLogSettings(
+        project="a-project", db_url=lambda: "", openrouter_api_key=lambda: "",
+        code_version=lambda: ("c6cf492", []),
+    ))
     yield events
     reset_run()
     reset_ledger()
@@ -91,7 +94,7 @@ def run_async(coro):
 
 
 def seam_records(caplog):
-    return [r for r in caplog.records if r.name == "src.call_log_run"]
+    return [r for r in caplog.records if r.name == "src.call_log.run"]
 
 
 def test_a_disabled_log_installs_nothing_and_says_so_once(caplog, events):
@@ -107,7 +110,7 @@ def test_a_disabled_log_installs_nothing_and_says_so_once(caplog, events):
             assert httpx.Client.send is ORIGINAL_SYNC_SEND
             return verdict
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         verdict = run_async(body())
 
     assert verdict is False
@@ -116,11 +119,36 @@ def test_a_disabled_log_installs_nothing_and_says_so_once(caplog, events):
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_seam_with_no_settings_registered_warns_and_runs_the_body(
+    monkeypatch, events, caplog, flavour
+):
+    """
+    #588: an application that enters the seam meant to log, so the forgotten
+    ``register`` is a warning and not the disabled log's INFO line. The gate is
+    forced past pytest's own guard, so that it answers from the settings.
+    """
+    monkeypatch.setattr(settings_module, "_registered", None)
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
+        verdict = run_seam(flavour, lambda: events.append("body"))
+
+    assert verdict is False
+    assert events == ["body"]
+    assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [(
+        "WARNING",
+        "Call log disabled: the application registered no settings "
+        "(src.call_log.settings.register) — capture not installed.",
+    )]
 
 
 def test_the_sync_seam_leaves_http_alone_too(caplog, events):
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         with seam.call_log_run_sync() as verdict:
             assert httpx.Client.send is ORIGINAL_SYNC_SEND
 
@@ -130,7 +158,7 @@ def test_the_sync_seam_leaves_http_alone_too(caplog, events):
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
 
 
 # --------------------------------------------------------------------------
@@ -177,8 +205,8 @@ def enabled(events, monkeypatch):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(engine_module, "warm_up_async", warm_up_async)
     monkeypatch.setattr(engine_module, "warm_up_sync", warm_up_sync)
@@ -232,7 +260,7 @@ DISPOSE = {"async": ["dispose_sync", "dispose_async"], "sync": ["dispose_sync"]}
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog, flavour):
     """
-    Enter: logging, warm-up, install. Normal exit: ``finish_run`` with the
+    Enter: warm-up, install. Normal exit: ``finish_run`` with the
     socket's counters, then the sweep. ``finally``: the report, then dispose.
     """
     def body():
@@ -241,14 +269,14 @@ def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog
         assert seam.entered()
         a_run_that_wrote(matched=3, unmatched=2, written=3)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         verdict = run_seam(flavour, body)
 
     assert verdict is True
     assert socket_patch.installed()
     assert not seam.entered()
     assert events == [
-        "setup_logging", "warm_up", "body",
+        "warm_up", "body",
         ("finish_run", RUN_ID, 3, 2), "sweep", *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
@@ -261,7 +289,7 @@ def test_an_enabled_run_goes_through_every_step_in_order(enabled, events, caplog
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_the_report_states_matched_requests_that_have_no_row(enabled, caplog, flavour):
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=5, unmatched=0, written=2))
 
     assert [r.getMessage() for r in seam_records(caplog)][1] == (
@@ -281,7 +309,7 @@ def test_the_report_states_judge_calls_that_named_no_case(enabled, caplog, flavo
             UNATTRIBUTED.observe(stage, forgotten=True)
         UNATTRIBUTED.observe("B", forgotten=False)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, body)
 
     assert [r.getMessage() for r in seam_records(caplog)][-2] == (
@@ -300,7 +328,7 @@ def test_the_report_states_judge_calls_that_declared_no_outer_deadline(enabled, 
         for stage in ("B", "A2", "B"):
             UNDECLARED_DEADLINES.observe(stage, forgotten=True)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, body)
 
     assert [r.getMessage() for r in seam_records(caplog)][-1] == (
@@ -351,14 +379,14 @@ def test_an_entry_point_that_measures_the_wire_gets_the_lifecycle_without_the_pa
         assert seam.entered()
         a_run_that_wrote(matched=0, unmatched=0, written=0)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         verdict = run_seam(flavour, body, capture_attempts=False)
 
     assert verdict is True
     assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
     assert httpx.Client.send is ORIGINAL_SYNC_SEND
     assert events == [
-        "setup_logging", "warm_up", "body",
+        "warm_up", "body",
         ("finish_run", RUN_ID, None, None), "sweep", *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
@@ -386,7 +414,7 @@ def test_a_failed_install_writes_null_counters_and_says_the_socket_was_off(
 
     monkeypatch.setattr(socket_patch, "install", broken_install)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
 
     assert ("finish_run", RUN_ID, None, None) in events
@@ -455,7 +483,7 @@ def test_opting_out_after_an_earlier_install_says_the_patch_stays_on(
     """
     socket_patch.install()
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(
             flavour, lambda: a_run_that_wrote(matched=2, unmatched=1, written=2),
             capture_attempts=False,
@@ -476,7 +504,7 @@ def test_opting_out_after_an_earlier_install_says_the_patch_stays_on(
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_opting_out_on_a_disabled_log_still_says_one_line(events, caplog, flavour):
     """The disabled line wins: with no log there is no patch to leave off."""
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         run_seam(flavour, capture_attempts=False)
 
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
@@ -516,10 +544,10 @@ def test_an_unreachable_log_still_gets_the_patch(enabled, flavour):
 def test_a_run_that_wrote_no_row_is_not_finished_but_is_swept_and_reported(
     enabled, events, caplog, flavour
 ):
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour)
 
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: nothing was written (no writes were attempted).",
         "Call log seam: 0 requests matched, 0 passed through, 0 attempt rows written.",
@@ -550,7 +578,7 @@ def test_the_exit_sweeps_writes_are_reported_apart_from_the_runs(
     monkeypatch.setattr(seam, "_sweep_async", sweep_writes_async)
     monkeypatch.setattr(seam, "_sweep_sync", sweep_writes)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour)
 
     assert [r.getMessage() for r in seam_records(caplog)][:2] == [
@@ -578,7 +606,7 @@ def test_an_exit_sweep_whose_working_set_could_not_be_read_has_a_line(
     monkeypatch.setattr(seam, "_sweep_async", sweep_fails_to_read_async)
     monkeypatch.setattr(seam, "_sweep_sync", sweep_fails_to_read)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour)
 
     assert [r.getMessage() for r in seam_records(caplog)][:2] == [
@@ -605,7 +633,7 @@ def test_an_exit_sweep_that_only_read_an_empty_working_set_has_no_line(
     monkeypatch.setattr(seam, "_sweep_async", sweep_reads_async)
     monkeypatch.setattr(seam, "_sweep_sync", sweep_reads)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour)
 
     lines = [r.getMessage() for r in seam_records(caplog)]
@@ -635,7 +663,7 @@ def test_a_read_the_run_failed_is_the_runs_and_never_the_exit_sweeps(
     def body():
         LEDGER.record_read_failed(OSError("could not connect"), what="t", where="t")
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, body)
 
     lines = [r.getMessage() for r in seam_records(caplog)]
@@ -646,7 +674,7 @@ def test_a_read_the_run_failed_is_the_runs_and_never_the_exit_sweeps(
 @pytest.mark.parametrize("flavour", ["async", "sync"])
 def test_a_run_whose_sweep_wrote_nothing_has_no_sweep_line(enabled, caplog, flavour):
     """The run's own writes on its line, and no second line for a sweep that attempted none."""
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
     lines = [r.getMessage() for r in seam_records(caplog)]
@@ -675,7 +703,7 @@ def test_the_exit_sweeps_fetches_are_not_the_runs_passed_through(
     monkeypatch.setattr(seam, "_sweep_async", sweep_fetches_async)
     monkeypatch.setattr(seam, "_sweep_sync", sweep_fetches)
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=2, unmatched=1, written=2))
 
     assert (
@@ -703,11 +731,11 @@ def test_an_exceptional_exit_is_not_finished_and_still_reports_and_disposes(
         a_run_that_wrote(matched=1, unmatched=0, written=1)
         raise raised()
 
-    with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
         with pytest.raises(raised):
             run_seam(flavour, body)
 
-    assert events == ["setup_logging", "warm_up", *DISPOSE[flavour]]
+    assert events == ["warm_up", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: 1 of 1 writes landed.",
         "Call log seam: 1 requests matched, 0 passed through, 1 attempt rows written.",
@@ -729,7 +757,7 @@ def test_a_nested_seam_warns_and_leaves_the_outer_in_charge(enabled, events, cap
     if flavour == "sync":
         with seam.call_log_run_sync():
             a_run_that_wrote(matched=1, unmatched=0, written=1)
-            with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+            with caplog.at_level(logging.INFO, logger="src.call_log.run"):
                 with seam.call_log_run_sync() as inner:
                     inner_verdicts.append(inner)
                     events.append("inner body")
@@ -738,7 +766,7 @@ def test_a_nested_seam_warns_and_leaves_the_outer_in_charge(enabled, events, cap
         async def main():
             async with seam.call_log_run():
                 a_run_that_wrote(matched=1, unmatched=0, written=1)
-                with caplog.at_level(logging.INFO, logger="src.call_log_run"):
+                with caplog.at_level(logging.INFO, logger="src.call_log.run"):
                     async with seam.call_log_run() as inner:
                         inner_verdicts.append(inner)
                         events.append("inner body")
@@ -748,7 +776,7 @@ def test_a_nested_seam_warns_and_leaves_the_outer_in_charge(enabled, events, cap
 
     assert inner_verdicts == [True]
     assert events == [
-        "setup_logging", "warm_up", "setup_logging", "inner body",
+        "warm_up", "inner body",
         ("finish_run", RUN_ID, 1, 0), "sweep", *DISPOSE[flavour],
     ]
     inner_records = [
@@ -783,7 +811,7 @@ def test_a_second_seam_in_one_process_starts_a_fresh_run(enabled, events, flavou
 
     assert first[-len(DISPOSE[flavour]) - 2] == ("finish_run", RUN_ID, 2, 1)
     assert seen == {"written": False, "matched": 0, "ledger": 0}
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -796,7 +824,7 @@ def test_a_failing_exit_step_is_logged_and_the_next_still_runs(
 
     monkeypatch.setattr(seam, "_report", broken_report)
 
-    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         run_seam(flavour)
 
     assert events[-len(DISPOSE[flavour]):] == DISPOSE[flavour]
@@ -918,7 +946,7 @@ def test_importing_the_seam_loads_nothing_heavy():
 
     probe = (
         "import sys\n"
-        "import src.call_log_run\n"
+        "import src.call_log.run\n"
         "loaded = [m for m in ('sqlalchemy', 'httpx', 'torch', 'langchain_core') if m in sys.modules]\n"
         "print(','.join(loaded))\n"
     )
@@ -946,11 +974,11 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
     """
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "  ")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "  "),
     )
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         verdict = run_seam(flavour)
 
     assert verdict is False
@@ -959,7 +987,7 @@ def test_an_absent_db_url_outside_pytest_installs_nothing_and_says_so_once(
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("INFO", "Call log disabled (no DB_URL, or a test run) — capture not installed."),
     ]
-    assert events == ["setup_logging"]
+    assert events == []
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
@@ -975,10 +1003,10 @@ def test_a_failing_finish_never_turns_a_finished_body_into_a_raise(
 
     monkeypatch.setattr(seam, "_finish_fields", broken)
 
-    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
-    assert events == ["setup_logging", "warm_up", "sweep", *DISPOSE[flavour]]
+    assert events == ["warm_up", "sweep", *DISPOSE[flavour]]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: finishing the run failed (RuntimeError: finish defect).",
     ]
@@ -1002,15 +1030,28 @@ def test_a_failing_sweep_is_named_as_the_sweep_and_never_raises(
     monkeypatch.setattr(seam, "_sweep_async", broken_async)
     monkeypatch.setattr(seam, "_sweep_sync", broken_sync)
 
-    with caplog.at_level(logging.WARNING, logger="src.call_log_run"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
         run_seam(flavour, lambda: a_run_that_wrote(matched=1, unmatched=0, written=1))
 
     assert events == [
-        "setup_logging", "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
+        "warm_up", ("finish_run", RUN_ID, 1, 0), *DISPOSE[flavour],
     ]
     assert [r.getMessage() for r in seam_records(caplog)] == [
         "Call log: the enrichment sweep failed (RuntimeError: sweep defect).",
     ]
+
+
+# A DSN with a password, as a driver's connection error quotes one. No current
+# path is known to put it in the seam's or the check's exception (#452); the
+# faults that carry it are stand-ins for the shape, not for a known failure.
+SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
+
+
+class UnforeseenError(Exception):
+    """
+    Derives from ``Exception`` and from nothing narrower, so a guard driven with
+    it goes red when narrowed to a built-in subclass (#493's review).
+    """
 
 
 def _cannot_import(module: str):
@@ -1020,9 +1061,133 @@ def _cannot_import(module: str):
     return fault
 
 
+def _redactor_raises(monkeypatch):
+    """
+    A redactor that imports and whose call raises. A fake, because the real
+    ``redact`` withholds an unprintable message itself since #493, so only a
+    defect in it reaches the guard on the call. Its message quotes the URL, as
+    the defect's own could: it must not reach the line either.
+    """
+    def broken(message):
+        raise UnforeseenError(f"redactor defect at {SECRET_URL}")
+
+    monkeypatch.setattr(engine_module, "redact", broken)
+
+
+def _redactor_import_raises(monkeypatch):
+    """
+    A redactor whose import raises something other than an ``ImportError``, as a
+    module that fails while executing does. The stand-in is in ``sys.modules``
+    only: ``from src.call_log import engine`` is answered from the package's
+    attribute, so just ``from src.call_log.engine import redact`` meets it.
+    """
+    def fails(name):
+        raise UnforeseenError(f"src.call_log.engine failed to execute, at {SECRET_URL}")
+
+    broken = ModuleType("src.call_log.engine")
+    broken.__getattr__ = fails
+    monkeypatch.setitem(sys.modules, "src.call_log.engine", broken)
+
+
+def _raises_import_error(module, name: str, named: str | None):
+    """
+    A fault that is a plain ``ImportError``, not the ``ModuleNotFoundError``
+    ``_cannot_import`` gives: what ``from m import x`` raises with no ``x``
+    (#451's review round 3, N12). ``named`` is its ``.name``; with ``None`` it
+    names no module.
+    """
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise ImportError(f"cannot import, at {SECRET_URL}", name=named)
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
+
+
+class _Broke(Exception):
+    """
+    What a broken name raises here. A class of this file's own, straight under
+    ``Exception``, so a guard narrowed to any builtin lets it out. Not
+    ``AttributeError`` in particular: ``getattr``'s default takes that one, and
+    a read raising it would pass with no guard at all.
+    """
+
+
+class _Interrupt(BaseException):
+    """
+    An interrupt: under ``BaseException`` and not ``Exception``. Not
+    ``KeyboardInterrupt``, which pytest lets through when it renders a failing
+    test's values: a fixture raising that one can end the session instead of
+    failing the test.
+    """
+
+
+class _UntestableName:
+    """An ``ImportError``'s ``.name`` whose truth cannot be tested (#563)."""
+
+    def __init__(self, broke=_Broke):
+        self._broke = broke
+
+    def __bool__(self):
+        raise self._broke("bool broke")
+
+
+class _UnformattableName:
+    """An ``ImportError``'s ``.name`` that cannot be put into a line (#563)."""
+
+    def __init__(self, broke=_Broke):
+        self._broke = broke
+
+    def __str__(self):
+        raise self._broke("str broke")
+
+
+class _UnreadableNameError(ImportError):
+    """An ``ImportError`` whose ``.name`` cannot be read (#563)."""
+
+    broke = _Broke
+
+    @property
+    def name(self):
+        raise self.broke("name broke")
+
+
+class _InterruptedNameError(_UnreadableNameError):
+    """One whose read is interrupted, which no guard may take for a failure."""
+
+    broke = _Interrupt
+
+
+def _raises_an_import_error_with_no_readable_name(
+    module, name: str, error: type[ImportError] = _UnreadableNameError
+):
+    """A fault that is an ``ImportError`` whose ``.name`` raises when read."""
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise error(f"cannot import, at {SECRET_URL}")
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
+
+
+def _raises_attribute_error_naming(module, name: str):
+    """
+    A fault that carries ``.name`` and is not an ``ImportError``: since Python
+    3.10 an ``AttributeError`` does. ``_failed`` and the seam check name
+    ``exc.name`` only for an import, so this one is withheld plain (#492's
+    review round 1, M5; #493).
+    """
+    def fault(monkeypatch):
+        def broken(*args, **kwargs):
+            raise AttributeError(f"{SECRET_URL} has no attribute", name="not_a_module")
+
+        monkeypatch.setattr(module, name, broken)
+    return fault
+
+
 def _settings_unreadable(monkeypatch):
     """
-    A set-up fault: the gate raises the way it really can, from ``get_settings``
+    A set-up fault: the gate raises the way it really can, from the settings
     (#451's review round 1, N1; ``test_db_socket``'s ``_raise_from_the_settings``
     says why). Replacing ``is_enabled`` instead left the redactor reading
     settings, and pinned a message no real run can log.
@@ -1030,7 +1195,7 @@ def _settings_unreadable(monkeypatch):
     def unreadable():
         raise RuntimeError("settings defect")
 
-    monkeypatch.setattr(engine_module, "get_settings", unreadable)
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
 
 
 def _raises(module, name: str):
@@ -1045,16 +1210,16 @@ def _raises(module, name: str):
 
 def _engine_cannot_import(monkeypatch):
     """
-    A set-up fault: ``src.db.engine`` cannot import, a stand-in for a storage
+    A set-up fault: ``src.call_log.engine`` cannot import, a stand-in for a storage
     layer that cannot. Not what a broken SQLAlchemy logs, which names
     ``sqlalchemy`` (review round 3, N11): that module is loaded in this
     process for good, so the module above it is broken in its place, and the
     warning's shape — withheld, with a module named — is what is pinned.
-    ``from src.db import engine`` reads the package's
+    ``from src.call_log import engine`` reads the package's
     attribute before ``sys.modules``, so both are taken away.
     """
     monkeypatch.delattr(db_package, "engine")
-    monkeypatch.setitem(sys.modules, "src.db.engine", None)
+    monkeypatch.setitem(sys.modules, "src.call_log.engine", None)
 
 
 # Every step of `_set_up_run` that can fail, in the order it runs, with the
@@ -1063,9 +1228,9 @@ def _engine_cannot_import(monkeypatch):
 # table (review round 1, G2); each later one is a step the guard must cover.
 SET_UP_FAULTS = {
     "context": (
-        _cannot_import("src.db.capture.context"),
+        _cannot_import("src.call_log.capture.context"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
-        "import of src.db.capture.context halted; None in sys.modules).",
+        "import of src.call_log.capture.context halted; None in sys.modules).",
     ),
     "reset_run": (
         _raises(context_module, "reset_run"),
@@ -1076,9 +1241,9 @@ SET_UP_FAULTS = {
         "Call log: setting up the run failed (RuntimeError: reset_forgotten defect).",
     ),
     "ledger": (
-        _cannot_import("src.db.repos.ledger"),
+        _cannot_import("src.call_log.repos.ledger"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
-        "import of src.db.repos.ledger halted; None in sys.modules).",
+        "import of src.call_log.repos.ledger halted; None in sys.modules).",
     ),
     "reset_ledger": (
         _raises(ledger_module, "reset_ledger"),
@@ -1088,7 +1253,7 @@ SET_UP_FAULTS = {
         _engine_cannot_import,
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the import named src.db.engine).",
+        "the import named src.call_log.engine).",
     ),
     "gate": (
         _settings_unreadable,
@@ -1124,11 +1289,11 @@ def test_a_seam_whose_entry_raises_runs_the_body_and_does_not_act_on_the_last_ru
         events.append("body")
         assert seam.entered()
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", warning),
     ]
@@ -1147,40 +1312,75 @@ def test_a_storage_layer_that_cannot_import_does_not_stop_the_body(
     that the absence of ``warm_up`` from the events is evidence and not the
     disabled log's own short cut.
     """
-    monkeypatch.setitem(sys.modules, "src.db.repos.ledger", None)
+    monkeypatch.setitem(sys.modules, "src.call_log.repos.ledger", None)
 
     def body():
         events.append("body")
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert httpx.AsyncClient.send is ORIGINAL_ASYNC_SEND
     assert httpx.Client.send is ORIGINAL_SYNC_SEND
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         (
             "WARNING",
             "Call log: setting up the run failed (ModuleNotFoundError: "
-            "import of src.db.repos.ledger halted; None in sys.modules).",
+            "import of src.call_log.repos.ledger halted; None in sys.modules).",
         ),
     ]
     assert not seam.entered()
 
 
 # What the guard's warning says when the redactor cannot load: the module, when
-# the failure is an import and so has one to name, and nothing more otherwise.
+# the failure is an ImportError that names one, and nothing more otherwise.
 WITHHELD_FAULTS = {
     "an import": (
-        _cannot_import("src.db.repos.ledger"),
+        _cannot_import("src.call_log.repos.ledger"),
         "Call log: setting up the run failed (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the import named src.db.repos.ledger).",
+        "the import named src.call_log.repos.ledger).",
     ),
     "not an import": (
         _raises(context_module, "reset_run"),
         "Call log: setting up the run failed (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a plain ImportError": (
+        _raises_import_error(context_module, "reset_run", "src.call_log.models"),
+        "Call log: setting up the run failed (ImportError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.call_log.models).",
+    ),
+    "an ImportError naming no module": (
+        _raises_import_error(context_module, "reset_run", None),
+        "Call log: setting up the run failed (ImportError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    # Since Python 3.10 an `AttributeError` carries `.name`, and it names no
+    # module (#493).
+    "a .name that is not an import's": (
+        _raises_attribute_error_naming(context_module, "reset_run"),
+        "Call log: setting up the run failed (AttributeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    # The three steps of naming the module can each raise (#563): reading
+    # `.name`, testing its truth, and formatting it into the line.
+    "a .name that cannot be read": (
+        _raises_an_import_error_with_no_readable_name(context_module, "reset_run"),
+        "Call log: setting up the run failed (_UnreadableNameError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name whose truth cannot be tested": (
+        _raises_import_error(context_module, "reset_run", _UntestableName()),
+        "Call log: setting up the run failed (ImportError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name that cannot be formatted": (
+        _raises_import_error(context_module, "reset_run", _UnformattableName()),
+        "Call log: setting up the run failed (ImportError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
 }
@@ -1192,32 +1392,72 @@ def test_a_redactor_that_cannot_import_withholds_the_message_and_never_raises(
     enabled, events, monkeypatch, caplog, flavour, fault
 ):
     """
-    The guard's own warning redacts through ``src.db.engine``, so a storage
+    The guard's own warning redacts through ``src.call_log.engine``, so a storage
     layer that cannot import can take the redactor down with it (#451). The
     warning still names the step and the exception's class, and withholds the
     message, which may quote ``DB_URL`` and cannot be redacted (#449's reason).
-    An ``ImportError`` names its module as well, which cannot quote the URL and
-    is the one thing #451's own case needs said (review round 1, N4).
+    An ``ImportError`` that names a module has it said as well: a module's name
+    cannot quote the URL and is the one thing #451's own case needs (review
+    round 1, N4).
     """
     inject, warning = WITHHELD_FAULTS[fault]
     inject(monkeypatch)
-    # ``src.db.engine`` fails only the redactor's import: the set-up's own
-    # ``from src.db import engine`` is answered from the package's attribute
+    # ``src.call_log.engine`` fails only the redactor's import: the set-up's own
+    # ``from src.call_log import engine`` is answered from the package's attribute
     # and never consults ``sys.modules`` — which is also why a second fault is
     # needed, since this one alone fails nothing.
-    monkeypatch.setitem(sys.modules, "src.db.engine", None)
+    monkeypatch.setitem(sys.modules, "src.call_log.engine", None)
 
     def body():
         events.append("body")
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
         verdict = run_seam(flavour, body)
 
     assert verdict is False
-    assert events == ["setup_logging", "body"]
+    assert events == ["body"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         ("WARNING", warning),
     ]
+    assert not seam.entered()
+
+
+# A redactor that raises, at its call or at its import, and what the line then
+# says in the message's place.
+RAISING_REDACTORS = {
+    "its call": (_redactor_raises, "<message withheld: the redactor raised>"),
+    "its import": (_redactor_import_raises, "<message withheld: the redactor could not be loaded>"),
+}
+
+
+@pytest.mark.parametrize("redactor", list(RAISING_REDACTORS))
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_redactor_that_raises_withholds_the_message_and_never_raises(
+    enabled, events, monkeypatch, caplog, flavour, redactor
+):
+    """
+    #493: only the redactor's import was driven, so moving its call out of the
+    guard stayed green. A redactor whose call raises is not said to be one that
+    could not be loaded, because it did load. Both faults raise
+    ``UnforeseenError``, so neither guard can be narrowed to the failure
+    expected of it.
+    """
+    break_redactor, withheld = RAISING_REDACTORS[redactor]
+    _raises(context_module, "reset_run")(monkeypatch)
+    break_redactor(monkeypatch)
+
+    def body():
+        events.append("body")
+
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
+        verdict = run_seam(flavour, body)
+
+    assert verdict is False
+    assert events == ["body"]
+    assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
+        ("WARNING", f"Call log: setting up the run failed (RuntimeError: {withheld})."),
+    ]
+    assert SECRET_URL not in caplog.text
     assert not seam.entered()
 
 
@@ -1263,66 +1503,62 @@ def test_a_set_up_that_fails_still_leaves_every_register_it_reached_fresh(
     assert seen == [FRESH_AFTER[fault]]
 
 
-class _ModelThatAnswersNothing:
-    """A runnable that records being invoked. The trade is that it never is."""
+class _ModelThatAnswers:
+    """A runnable that records being invoked and answers ``"the answer"``."""
 
     def __init__(self, events):
         self._events = events
 
     def invoke(self, prompt):
         self._events.append("model")
+        return {"raw": None, "parsed": "the answer", "parsing_error": None}
 
     async def ainvoke(self, prompt):
-        self._events.append("model")
+        return self.invoke(prompt)
 
 
 @pytest.mark.parametrize("flavour", ["async", "sync"])
-def test_a_body_that_calls_a_model_still_raises_at_the_call(
+def test_a_body_that_calls_a_model_runs_it_unlogged_when_the_storage_layer_is_broken(
     enabled, events, monkeypatch, caplog, flavour
 ):
     """
-    The trade #451 makes, pinned (review round 1, G1): for an entry point that
-    calls a model, the storage layer's failure is moved, not removed. The seam
-    warns and runs the body, the body does its work, and its first model call
-    raises what entering used to, from the wrapper's own unguarded import,
-    before the model is invoked. Before #451 nothing had run. #491 owns the
-    wrappers, and flips this test.
+    The seam's guard (#451) and the wrappers' (#491) together, over one broken
+    storage layer: the seam warns and runs the body, the body does its work,
+    and its model call is made, warns and returns the model's answer. Between
+    the two issues the call raised instead, after the body's work was done.
 
-    ``src.db.capture.context`` is the module broken because the set-up and both
+    ``src.call_log.capture.context`` is the module broken because the set-up and both
     wrappers import it by name, so it fails both whatever this process has
     already imported.
     """
-    monkeypatch.setitem(sys.modules, "src.db.capture.context", None)
-    model = _ModelThatAnswersNothing(events)
+    monkeypatch.setitem(sys.modules, "src.call_log.capture.context", None)
+    model = _ModelThatAnswers(events)
 
     def sync_main():
         with seam.call_log_run_sync() as verdict:
             events.append(("work", verdict))
-            llm_call_sync(model, "the prompt", model_params={"model": "m"})
+            return llm_call_sync(model, "the prompt", model_params={"model": "m"})
 
     async def async_main():
         async with seam.call_log_run() as verdict:
             events.append(("work", verdict))
-            await llm_call(model, "the prompt", model_params={"model": "m"})
+            return await llm_call(model, "the prompt", model_params={"model": "m"})
 
-    with caplog.at_level(logging.DEBUG, logger="src.call_log_run"):
-        with pytest.raises(ModuleNotFoundError) as raised:
-            if flavour == "sync":
-                sync_main()
-            else:
-                asyncio.run(async_main())
+    with caplog.at_level(logging.DEBUG, logger="src.call_log.run"):
+        response = sync_main() if flavour == "sync" else asyncio.run(async_main())
 
-    assert str(raised.value) == "import of src.db.capture.context halted; None in sys.modules"
-    assert any(
-        frame.filename.endswith("src/llm/call.py")
-        for frame in traceback.extract_tb(raised.value.__traceback__)
-    )
-    assert events == ["setup_logging", ("work", False)]
+    assert response.value == "the answer"
+    assert events == [("work", False), "model"]
     assert [(r.levelname, r.getMessage()) for r in seam_records(caplog)] == [
         (
             "WARNING",
             "Call log: setting up the run failed (ModuleNotFoundError: "
-            "import of src.db.capture.context halted; None in sys.modules).",
+            "import of src.call_log.capture.context halted; None in sys.modules).",
+        ),
+        (
+            "WARNING",
+            "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+            "import of src.call_log.capture.context halted; None in sys.modules).",
         ),
     ]
     assert not seam.entered()
@@ -1343,7 +1579,7 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
     Under the exit budget of 45 s (#468), so a slow generation endpoint cannot
     hold the exit.
     """
-    from src.db import sweep
+    from src.call_log import sweep
 
     calls = []
 
@@ -1368,17 +1604,11 @@ def test_the_exit_hook_runs_one_sweep_pass_on_the_flavours_repository(monkeypatc
 # The runtime net's own failure: redacted, and once per process (#452)
 # --------------------------------------------------------------------------
 
-# A DSN with a password, as a driver's connection error quotes one. No current
-# path is known to put it in the check's exception (#452); the faults below that
-# carry it are stand-ins for the shape, not for a known failure.
-SECRET_URL = "postgresql://user:hunter2@db.example:5432/postgres"
-
-
-def _raises_quoting_the_url(module, name: str):
+def _raises_quoting_the_url(module, name: str, error: type[Exception] = RuntimeError):
     """A check fault: ``module.name`` raises with the URL and its password in the message."""
     def fault(monkeypatch):
         def broken(*args, **kwargs):
-            raise RuntimeError(f"could not connect to {SECRET_URL}; password hunter2 rejected")
+            raise error(f"could not connect to {SECRET_URL}; password hunter2 rejected")
 
         monkeypatch.setattr(module, name, broken)
     return fault
@@ -1386,30 +1616,37 @@ def _raises_quoting_the_url(module, name: str):
 
 def _redactor_cannot_import_either(check_fault):
     """
-    A check fault that is not an import, with the redactor's module gone too.
-    ``check_fault`` fails the check before it reaches ``src.db.engine``, so only the
-    handler's own import of the redactor meets the ``None``.
+    A check fault, with the redactor's module gone too. ``check_fault`` fails the
+    check before it reaches ``src.call_log.engine``, so only the handler's own import
+    of the redactor meets the ``None``.
     """
     def fault(monkeypatch):
         check_fault(monkeypatch)
-        monkeypatch.setitem(sys.modules, "src.db.engine", None)
+        monkeypatch.setitem(sys.modules, "src.call_log.engine", None)
     return fault
 
 
 class UnprintableError(RuntimeError):
-    """An exception whose message cannot be rendered: ``redact`` raises on it."""
+    """An exception whose message cannot be rendered."""
 
     def __str__(self):
         raise ValueError("str broke")
 
 
+def _with_redactor(check_fault, redactor_fault):
+    """A check fault, with the redactor broken by ``redactor_fault`` as well."""
+    def fault(monkeypatch):
+        check_fault(monkeypatch)
+        redactor_fault(monkeypatch)
+    return fault
+
+
 def _raises_unprintable(monkeypatch):
     """
-    A check fault the redactor loads for and still cannot redact: ``redact``
-    calls ``str()`` outside its own guard, so the handler's guard must cover the
-    call and not only the import (#492's review round 1, R1-2). It carries the
-    URL in its args, so the row's leak checks can fail on a line that renders
-    the exception some other way, ``repr`` among them (round 2, R2-1).
+    A check fault whose message cannot be rendered: ``redact`` loads and
+    withholds it in its own words (#493). It carries the URL in its args, so the
+    row's leak checks can fail on a line that renders the exception some other
+    way, ``repr`` among them (#492's review round 2, R2-1).
     """
     def broken(*args, **kwargs):
         raise UnprintableError(SECRET_URL)
@@ -1417,30 +1654,18 @@ def _raises_unprintable(monkeypatch):
     monkeypatch.setattr(seam, "entered", broken)
 
 
-def _raises_attribute_error_naming(monkeypatch):
-    """
-    A check fault that carries ``.name`` and is not an ``ImportError``: since
-    Python 3.10 an ``AttributeError`` does. The handler names ``exc.name`` only
-    for an import, so this one is withheld plain (#492's review round 1, M5).
-    """
-    def broken(*args, **kwargs):
-        raise AttributeError(f"{SECRET_URL} has no attribute", name="not_a_module")
-
-    monkeypatch.setattr(seam, "entered", broken)
-
-
 # Every step of `_warn_outside_the_seam` that can fail, in the order it runs,
-# with the one warning two builds log, then the handler's own guard: the
-# redactor's call failing, and a `.name` on an exception that is not an import.
-# The URL rows are redacted. The settings row is withheld in `redact`'s own
-# words, and the four rows whose redactor cannot load or cannot be called are
-# withheld in `_failed`'s (#451). The `_entry_point` row fails after the main
-# path has lowered the flag, so it does not reach the handler's.
+# with the one warning two builds log, then rows for the handler's edges, each
+# named for what it drives. The URL rows are redacted. The settings and
+# unprintable rows are withheld in `redact`'s own words, and a row whose
+# redactor cannot load or raises is withheld in `_failed`'s (#451, #493). The
+# `_entry_point` row fails after the main path has lowered the flag, so it does
+# not reach the handler's.
 SEAM_CHECK_FAULTS = {
     "the seam's import": (
-        _cannot_import("src.call_log_run"),
+        _cannot_import("src.call_log.run"),
         "Could not check for the call log seam (ModuleNotFoundError: "
-        "import of src.call_log_run halted; None in sys.modules).",
+        "import of src.call_log.run halted; None in sys.modules).",
     ),
     "entered": (
         _raises_quoting_the_url(seam, "entered"),
@@ -1451,7 +1676,7 @@ SEAM_CHECK_FAULTS = {
         _engine_cannot_import,
         "Could not check for the call log seam (ModuleNotFoundError: "
         "<message withheld: the redactor could not be loaded>; "
-        "the import named src.db.engine).",
+        "the import named src.call_log.engine).",
     ),
     "is_enabled": (
         _raises_quoting_the_url(engine_module, "is_enabled"),
@@ -1464,9 +1689,9 @@ SEAM_CHECK_FAULTS = {
         "<message withheld: DB_URL unreadable, so it cannot be redacted>).",
     ),
     "the context's import": (
-        _cannot_import("src.db.capture.context"),
+        _cannot_import("src.call_log.capture.context"),
         "Could not check for the call log seam (ModuleNotFoundError: "
-        "import of src.db.capture.context halted; None in sys.modules).",
+        "import of src.call_log.capture.context halted; None in sys.modules).",
     ),
     "_entry_point": (
         _raises_quoting_the_url(context_module, "_entry_point"),
@@ -1478,16 +1703,61 @@ SEAM_CHECK_FAULTS = {
         "Could not check for the call log seam (RuntimeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
-    # The redactor loads and its call raises. The words are `_failed`'s and are
-    # wrong here, since the redactor did load: #493 owns them on both sides.
-    "the redactor's call": (
+    "an unprintable message": (
         _raises_unprintable,
         "Could not check for the call log seam (UnprintableError: "
+        "<message withheld: it could not be rendered as text>).",
+    ),
+    "the redactor's call": (
+        _with_redactor(_raises_quoting_the_url(seam, "entered"), _redactor_raises),
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor raised>).",
+    ),
+    "the redactor's import, no ImportError": (
+        _with_redactor(_raises_quoting_the_url(seam, "entered"), _redactor_import_raises),
+        "Could not check for the call log seam (RuntimeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a check failure of no built-in kind": (
+        _raises_quoting_the_url(seam, "entered", UnforeseenError),
+        "Could not check for the call log seam (UnforeseenError: "
+        "could not connect to <DB_URL>; password *** rejected).",
+    ),
+    "a plain ImportError": (
+        _redactor_cannot_import_either(_raises_import_error(seam, "entered", "src.call_log.models")),
+        "Could not check for the call log seam (ImportError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.call_log.models).",
+    ),
+    "an ImportError naming no module": (
+        _redactor_cannot_import_either(_raises_import_error(seam, "entered", None)),
+        "Could not check for the call log seam (ImportError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
     "a .name that is not an import's": (
-        _redactor_cannot_import_either(_raises_attribute_error_naming),
+        _redactor_cannot_import_either(_raises_attribute_error_naming(seam, "entered")),
         "Could not check for the call log seam (AttributeError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name that cannot be read": (
+        _redactor_cannot_import_either(
+            _raises_an_import_error_with_no_readable_name(seam, "entered")
+        ),
+        "Could not check for the call log seam (_UnreadableNameError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name whose truth cannot be tested": (
+        _redactor_cannot_import_either(
+            _raises_import_error(seam, "entered", _UntestableName())
+        ),
+        "Could not check for the call log seam (ImportError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name that cannot be formatted": (
+        _redactor_cannot_import_either(
+            _raises_import_error(seam, "entered", _UnformattableName())
+        ),
+        "Could not check for the call log seam (ImportError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
 }
@@ -1498,8 +1768,8 @@ def secret_url(monkeypatch):
     """The log enabled through the gate's own inputs, on a URL with a password."""
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: SECRET_URL)),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: SECRET_URL),
     )
 
 
@@ -1511,8 +1781,9 @@ def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
     The check sits on every model build's path, so its own failure must cost
     one line per process and no build (#452). The line names the exception's
     class and carries its message through ``redact``, as every other call-log
-    failure line does; when the redactor cannot load, the message is withheld
-    in ``_failed``'s words, and an ``ImportError`` names its module.
+    failure line does; when the redactor cannot load or raises, the message is
+    withheld in ``_failed``'s words. A redactor that cannot load has an
+    ``ImportError``'s module named, where it carries one.
 
     Two builds and one warning: before #452 the handler never lowered the flag,
     so a check failing for good warned on every build of a panel run.
@@ -1529,21 +1800,64 @@ def test_a_seam_check_that_fails_warns_once_redacted_and_never_fails_the_build(
     assert SECRET_URL not in caplog.text
 
 
+INTERRUPTED_NAMES = {
+    "read": lambda module, name: _raises_an_import_error_with_no_readable_name(
+        module, name, _InterruptedNameError
+    ),
+    "truth test": lambda module, name: _raises_import_error(
+        module, name, _UntestableName(broke=_Interrupt)
+    ),
+    "format": lambda module, name: _raises_import_error(
+        module, name, _UnformattableName(broke=_Interrupt)
+    ),
+}
+
+
+@pytest.mark.parametrize("step", list(INTERRUPTED_NAMES))
+def test_an_interrupt_while_the_seam_check_names_a_module_propagates(
+    secret_url, builds, monkeypatch, step
+):
+    """The handler's guard catches ``Exception``, so an interrupt is not taken (#563)."""
+    _redactor_cannot_import_either(INTERRUPTED_NAMES[step](seam, "entered"))(monkeypatch)
+
+    with pytest.raises(_Interrupt):
+        builds()
+
+
+@pytest.mark.parametrize("step", list(INTERRUPTED_NAMES))
+def test_an_interrupt_while_the_seam_names_a_module_propagates(
+    enabled, monkeypatch, step
+):
+    """``_failed``'s guard, the same way."""
+    INTERRUPTED_NAMES[step](context_module, "reset_run")(monkeypatch)
+    monkeypatch.setitem(sys.modules, "src.call_log.engine", None)
+
+    with pytest.raises(_Interrupt):
+        run_seam("sync")
+
+
 def test_the_seam_checks_withheld_wording_matches_faileds():
     """
     The check restates ``_failed``'s withheld strings rather than importing
     them from the module whose import may be what failed (#452). Literals on
-    both sides: a drift in either turns this red.
+    both sides: a drift in either turns this red. Each side's constants are
+    collected by name, so one added to a side and not here is red too (#493).
     """
     from src.llm import structured
 
-    expected = (
-        "<message withheld: the redactor could not be loaded>",
-        "<message withheld: the redactor could not be loaded>; the import named {name}",
-    )
+    expected = {
+        "WITHHELD_NO_REDACTOR": "<message withheld: the redactor could not be loaded>",
+        "WITHHELD_NO_REDACTOR_MODULE": (
+            "<message withheld: the redactor could not be loaded>; the import named {name}"
+        ),
+        "WITHHELD_REDACTOR_RAISED": "<message withheld: the redactor raised>",
+    }
 
-    assert (structured.WITHHELD_NO_REDACTOR, structured.WITHHELD_NO_REDACTOR_MODULE) == expected
-    assert (seam.WITHHELD_NO_REDACTOR, seam.WITHHELD_NO_REDACTOR_MODULE) == expected
+    for module in (structured, seam):
+        assert {
+            name: value for name, value in vars(module).items()
+            if name.startswith("WITHHELD_")
+        } == expected, module.__name__
 
 
 def test_a_seam_check_that_failed_once_silences_the_warning_for_good(
@@ -1625,7 +1939,7 @@ def swept_for_real(enabled, monkeypatch):
     async def handle_async(self, request):
         return endpoint(request)
 
-    from src.db import repos, sweep
+    from src.call_log import repos, sweep
 
     monkeypatch.setattr(seam, "_sweep_async", REAL_SWEEP_ASYNC)
     monkeypatch.setattr(seam, "_sweep_sync", REAL_SWEEP_SYNC)
@@ -1644,7 +1958,7 @@ def swept_for_real(enabled, monkeypatch):
     httpx_logger.setLevel(0)
     stream = io.StringIO()
     root.handlers.clear()
-    REAL_SETUP_LOGGING(stream=stream)
+    logging_setup.setup_logging(stream=stream)
     yield stream
     root.handlers.clear()
     root.handlers.extend(handlers)
@@ -1699,7 +2013,7 @@ def test_an_exit_sweep_that_raises_is_logged_as_before_and_httpx_comes_back(
     the ``httpx`` level the sweep ran under — WARNING, seen from inside — is
     NOTSET again after it.
     """
-    from src.db import sweep
+    from src.call_log import sweep
 
     seen = []
 
@@ -1720,3 +2034,260 @@ def test_an_exit_sweep_that_raises_is_logged_as_before_and_httpx_comes_back(
     assert messages(swept_for_real)[0] == (
         "Call log: the enrichment sweep failed (RuntimeError: the sweep raised)."
     )
+
+
+# --------------------------------------------------------------------------
+# An interrupted exit (#526): counted once, reported, and still raised
+# --------------------------------------------------------------------------
+
+INTERRUPTS = {"async": asyncio.CancelledError, "sync": KeyboardInterrupt}
+INTERRUPTED_FINISH = {
+    "async": "Call log: 0 of 1 writes landed; 1 failed (1× CancelledError).",
+    "sync": "Call log: 0 of 1 writes landed; 1 failed (1× KeyboardInterrupt).",
+}
+
+
+def raised_by_seam(flavour: str, body=lambda: None):
+    """What the seam raises, or ``None``; caught inside the loop, so it is the same object."""
+    if flavour == "sync":
+        try:
+            run_seam("sync", body)
+        except BaseException as exc:  # noqa: BLE001 — the test's own question
+            return exc
+        return None
+
+    async def main():
+        try:
+            async with seam.call_log_run():
+                body()
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+        return None
+
+    return asyncio.run(main())
+
+
+class _Raising:
+    """An engine whose connection, or transaction, opens and raises at its first ``execute``."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def connect(self):
+        return self
+
+    begin = connect
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execution_options(self, **options):
+        return self
+
+    def execute(self, statement):
+        raise self.exc
+
+
+class _AsyncRaising(_Raising):
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def execution_options(self, **options):
+        return self
+
+    async def execute(self, statement):
+        raise self.exc
+
+
+def the_real_finish_raises(monkeypatch, exc) -> None:
+    """The repository's own ``finish_run`` back in place of ``enabled``'s recorder, over ``exc``."""
+    monkeypatch.setattr(call_log.AsyncCallLog, "finish_run", REAL_FINISH_ASYNC)
+    monkeypatch.setattr(call_log.SyncCallLog, "finish_run", REAL_FINISH_SYNC)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: _AsyncRaising(exc))
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: _Raising(exc))
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_interrupted_finish_is_one_failed_write_in_the_exit_report(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """
+    A Ctrl-C during the finishing write printed a report that left out the
+    write it interrupted. Driven through the real repository, so a count added
+    there as well would show here as two. The interrupt ends the exit: no
+    sweep, and the ``finally`` still reports and disposes.
+    """
+    interrupt = INTERRUPTS[flavour]()
+    the_real_finish_raises(monkeypatch, interrupt)
+
+    with caplog.at_level(logging.INFO):
+        raised = raised_by_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert raised is interrupt
+    assert seam_records(caplog)[0].getMessage() == INTERRUPTED_FINISH[flavour]
+    said = [r.getMessage() for r in caplog.records if r.name == "src.call_log.repos.ledger"]
+    assert [line.partition(" at ")[0] for line in said] == [
+        "Call log write failed (run.finished_at)"
+    ]
+    assert events == ["warm_up", *DISPOSE[flavour]]
+    assert not seam.entered()
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_that_fails_without_an_interrupt_is_counted_once_and_not_raised(
+    enabled, events, monkeypatch, caplog, flavour
+):
+    """The repository's count alone: the seam's is for what the repository does not take."""
+    the_real_finish_raises(monkeypatch, OSError("connection reset"))
+
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
+        raised = raised_by_seam(flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0))
+
+    assert raised is None
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: 0 of 1 writes landed; 1 failed (1× OSError)."
+    )
+    assert "sweep" in events
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ctrl_c_while_a_failed_finish_is_being_counted_is_counted_on_top_of_it(
+    enabled, monkeypatch, caplog, flavour
+):
+    """
+    A known miscount, pinned as it is and not as it should be (#550): one
+    write, and two in the report. The repository has counted the failure when
+    the Ctrl-C lands in the warning that says so, and the seam cannot see that.
+    A fix changes this test's literal.
+    """
+    interrupt = KeyboardInterrupt()
+    the_real_finish_raises(monkeypatch, OSError("connection reset"))
+    real, said = ledger_module.logger.warning, []
+
+    def interrupted_once(message, *args, **kwargs):
+        said.append(message)
+        if len(said) == 1:
+            raise interrupt
+        real(message, *args, **kwargs)
+
+    monkeypatch.setattr(ledger_module.logger, "warning", interrupted_once)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is interrupt
+
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: 0 of 2 writes landed; 2 failed (1× KeyboardInterrupt, 1× OSError)."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_that_raises_past_the_repository_is_logged_and_not_counted(
+    enabled, monkeypatch, caplog, flavour
+):
+    """An ``Exception`` out of ``finish_run`` keeps its path: the seam's guard logs it."""
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("finish defect")
+
+    monkeypatch.setattr(call_log.AsyncCallLog, "finish_run", broken)
+    monkeypatch.setattr(call_log.SyncCallLog, "finish_run", broken)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is None
+
+    assert [r.getMessage() for r in seam_records(caplog)][:2] == [
+        "Call log: finishing the run failed (RuntimeError: finish defect).",
+        "Call log: nothing was written (no writes were attempted).",
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_interrupt_before_the_finishing_write_is_not_counted_as_one(
+    enabled, monkeypatch, caplog, flavour
+):
+    """Computing the finish fields is not a write, so nothing was lost there."""
+    interrupt = INTERRUPTS[flavour]()
+
+    def interrupted():
+        raise interrupt
+
+    monkeypatch.setattr(seam, "_finish_fields", interrupted)
+
+    with caplog.at_level(logging.INFO, logger="src.call_log.run"):
+        assert raised_by_seam(flavour) is interrupt
+
+    assert seam_records(caplog)[0].getMessage() == (
+        "Call log: nothing was written (no writes were attempted)."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_finish_count_that_fails_never_replaces_the_interrupt(
+    enabled, monkeypatch, caplog, flavour
+):
+    interrupt = INTERRUPTS[flavour]()
+    name = {"async": "CancelledError", "sync": "KeyboardInterrupt"}[flavour]
+    the_real_finish_raises(monkeypatch, interrupt)
+
+    def a_broken_count(self, exc, **kwargs):
+        raise OSError("the ledger is broken")
+
+    monkeypatch.setattr(ledger_module.WriteLedger, "record_failed", a_broken_count)
+
+    with caplog.at_level(logging.INFO):
+        assert raised_by_seam(
+            flavour, lambda: a_run_that_wrote(matched=0, unmatched=0, written=0)
+        ) is interrupt
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert [e.partition("\n")[0] for e in errors] == [
+        f"Call log: the run's finish was lost ({name}) and could not be counted (OSError), at:"
+    ]
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exit_sweep_interrupted_at_its_write_is_counted_once_across_the_layers(
+    swept_for_real, monkeypatch, flavour
+):
+    """
+    The real sweep over the real ``enrich_attempts``, whose engine raises. The
+    repository counts the pass and the seam adds nothing, so the sweep's line
+    reads one, and the run's line none.
+    """
+    from src.call_log import repos
+
+    interrupt = INTERRUPTS[flavour]()
+    rows = [(uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001"), "gen-1", False)]
+
+    class SyncLog(call_log.SyncCallLog):
+        def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+    class AsyncLog(call_log.AsyncCallLog):
+        async def pending_enrichment(self, llm_server, *, limit):
+            return rows
+
+    monkeypatch.setattr(repos, "SyncCallLog", SyncLog)
+    monkeypatch.setattr(repos, "AsyncCallLog", AsyncLog)
+    monkeypatch.setattr(engine_module, "get_async_engine", lambda: _AsyncRaising(interrupt))
+    monkeypatch.setattr(engine_module, "get_sync_engine", lambda: _Raising(interrupt))
+
+    assert raised_by_seam(flavour) is interrupt
+
+    ledger_lines = [m for m in messages(swept_for_real) if " landed" in m or "nothing was" in m]
+    assert ledger_lines == [
+        "Call log: nothing was written (no writes were attempted).",
+        {
+            "async": "Call log, the exit sweep: 0 of 1 writes landed; 1 failed (1× CancelledError).",
+            "sync": "Call log, the exit sweep: 0 of 1 writes landed; 1 failed (1× KeyboardInterrupt).",
+        }[flavour],
+    ]

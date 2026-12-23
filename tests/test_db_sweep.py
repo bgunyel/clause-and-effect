@@ -14,17 +14,20 @@ plus two it must carry through untouched.
 """
 import asyncio
 import logging
+import socket
+import threading
+import time
 import uuid
 
 import httpx
 import pytest
 from sqlalchemy.sql import elements, operators
 
-from src.db import sweep
-from src.db.repos import statements
-from src.db.models import EnrichmentOutcome
-from src.db.repos.ledger import LEDGER
-from src.db.repos.statements import EnrichmentLanded, EnrichmentWrite
+from src.call_log import sweep
+from src.call_log.repos import statements
+from src.call_log.models import EnrichmentOutcome
+from src.call_log.repos.ledger import LEDGER
+from src.call_log.repos.statements import EnrichmentLanded, EnrichmentWrite
 
 KEY = "sk-or-test-key"
 OLD_FOUND = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001")
@@ -97,14 +100,19 @@ class RecordingLog:
     """
     The repository, as the sweep sees it: a working set served pass by pass,
     and every pass's writes recorded. ``lands`` false makes every pass roll
-    back, as :meth:`enrich_attempts` reports a lost transaction: 0 written.
+    back, as :meth:`enrich_attempts` reports a lost transaction: 0 written;
+    ``unconfirmed`` marks that 0 as a commit nobody confirmed (#511).
     ``set_aside`` names rows whose write the database refused and the
     repository committed as a deferral instead.
     """
 
-    def __init__(self, *passes: list, lands: bool = True, set_aside=frozenset(), newest=None):
+    def __init__(
+        self, *passes: list, lands: bool = True, unconfirmed: bool = False,
+        set_aside=frozenset(), newest=None,
+    ):
         self.passes = list(passes)
         self.lands = lands
+        self.unconfirmed = unconfirmed
         self.set_aside = frozenset(set_aside)
         self.newest = newest
         self.newest_asked = 0
@@ -122,7 +130,7 @@ class RecordingLog:
     def enrich_attempts(self, writes):
         self.written.append(list(writes))
         if not self.lands:
-            return EnrichmentLanded(0)
+            return EnrichmentLanded(0, unconfirmed=self.unconfirmed)
         return EnrichmentLanded(len(writes), self.set_aside & {w.attempt_id for w in writes})
 
 
@@ -139,30 +147,44 @@ class AsyncRecordingLog(RecordingLog):
 
 def run_sweep(
     flavour: str, log_rows, endpoint: Endpoint, *, passes=1, lands=True, set_aside=(),
-    newest=None, **budgeted,
+    newest=None, unconfirmed=False, **budgeted,
 ):
     """
     One sweep through the flavour under test, over the endpoint given.
     ``budgeted`` is ``budget`` and ``clock``, passed through when given (#468).
+
+    With ``lands``, every call here is held to **no lost pass** (#511). The
+    command subtracts ``lost_passes`` from the failures that set its exit code,
+    so one counted too many hides a real failure. Held here rather than test by
+    test, so that it reaches every way a sweep in this file ends through this
+    helper.
     """
     transport = httpx.MockTransport(endpoint)
     if flavour == "sync":
-        log = RecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+        log = RecordingLog(
+            *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside, newest=newest
+        )
         with httpx.Client(transport=transport) as client:
             report = sweep.sweep_sync(
                 log, passes=passes, client=client, api_key=KEY, **budgeted
             )
-        return log, report
+    else:
+        log = AsyncRecordingLog(
+            *log_rows, lands=lands, unconfirmed=unconfirmed, set_aside=set_aside,
+            newest=newest,
+        )
 
-    log = AsyncRecordingLog(*log_rows, lands=lands, set_aside=set_aside, newest=newest)
+        async def go():
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await sweep.sweep_async(
+                    log, passes=passes, client=client, api_key=KEY, **budgeted
+                )
 
-    async def go():
-        async with httpx.AsyncClient(transport=transport) as client:
-            return await sweep.sweep_async(
-                log, passes=passes, client=client, api_key=KEY, **budgeted
-            )
+        report = asyncio.run(go())
 
-    return log, asyncio.run(go())
+    if lands:
+        assert report.lost_passes == 0
+    return log, report
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -203,7 +225,7 @@ def test_the_working_set_is_asked_for_openrouter_rows_a_pass_at_a_time(flavour):
 
 def test_the_server_name_is_the_one_the_socket_captures_as():
     """The working set filters on ``llm_server``, which the socket wrote."""
-    from src.db.capture import socket_patch
+    from src.call_log.capture import socket_patch
 
     assert sweep.LLM_SERVER == "openrouter"
     assert socket_patch.CAPTURE[("openrouter.ai", "/api/v1/chat/completions")] == "openrouter"
@@ -634,7 +656,7 @@ def test_a_failure_judged_the_rows_is_said(flavour, caplog):
     endpoint = Endpoint({"gen-bad": (403, {}), "gen-ok": NOT_FOUND})
     rows = [(OLD_404, "gen-bad", True), (YOUNG_404, "gen-ok", False)]
 
-    with caplog.at_level(logging.WARNING, logger="src.db.sweep"):
+    with caplog.at_level(logging.WARNING, logger="src.call_log.sweep"):
         run_sweep(flavour, [rows], endpoint)
 
     assert caplog.messages == [
@@ -744,43 +766,58 @@ def test_a_short_pass_is_the_last(flavour):
     assert len(log.written) == 1
 
 
-def test_a_pass_that_rolled_back_ends_the_sweep(flavour, caplog):
+@pytest.mark.parametrize(
+    ("unconfirmed", "reason"),
+    [
+        (False, "a pass failed on both its tries and is counted as not written"),
+        (True, "a pass's commit was not confirmed, so the pass may have landed"),
+    ],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
+)
+def test_a_pass_reported_lost_ends_the_sweep_and_says_which_way(
+    flavour, caplog, unconfirmed, reason
+):
     """
     With every refusal of one row's write set aside by the repository, a pass
     that still did not land is the database's, and the next pass would fail
-    the same way; the sweep stops and says so. Its counts are of what was
-    committed, so it counts no outcome. A pass whose commit was not confirmed
-    (#465) reports the same ``EnrichmentLanded(0)`` and stops the sweep too,
-    though its next pass may well land: the sweep cannot tell the two apart
-    (#511), so the reason names both — a rollback, or a commit whose
-    acknowledgement was lost and may have applied — and claims neither.
+    the same way; the sweep stops and says so. A pass whose commit was not
+    confirmed (#465) stops it too, though its next pass may well land. Both
+    report 0 written, and until #511 both got one reason; the line now names
+    which. The first does not say *rolled back*: a retry whose commit lost its
+    acknowledgement gets it too, and may have landed. The counts are of what
+    was committed, so neither counts an outcome.
     """
     first = full_pass("a")
     endpoint = Endpoint({gid: NOT_FOUND for _, gid, _ in first})
 
     with caplog.at_level(logging.INFO):
-        log, report = run_sweep(flavour, [first, full_pass("b")], endpoint, passes=5, lands=False)
+        log, report = run_sweep(
+            flavour, [first, full_pass("b")], endpoint, passes=5, lands=False,
+            unconfirmed=unconfirmed,
+        )
 
     assert len(log.written) == 1
-    assert report.written == 0
+    assert (report.written, report.lost_passes) == (0, 1)
     assert (report.found, report.absent, report.unreachable, report.deferred) == (0, 0, 0, 0)
-    assert report.stopped == "a pass's writes did not land, or their commit was not confirmed"
-    assert (
-        "Stopped: a pass's writes did not land, or their commit was not confirmed."
-        in caplog.text
-    )
+    assert report.stopped == reason
+    assert f"Stopped: {reason}." in caplog.text
 
 
 def test_no_key_skips_the_sweep_and_says_so(flavour, caplog, monkeypatch):
     """No fetch can succeed without the key; the sweep reads no rows."""
     monkeypatch.setattr(sweep, "_api_key", lambda: "")
-    log = RecordingLog([(OLD_404, "gen-1", True)])
+    rows = [(OLD_404, "gen-1", True)]
+    log = RecordingLog(rows) if flavour == "sync" else AsyncRecordingLog(rows)
 
     with caplog.at_level(logging.INFO):
-        report = sweep.sweep_sync(log, passes=1, client=None)
+        if flavour == "sync":
+            report = sweep.sweep_sync(log, passes=1, client=None)
+        else:
+            report = asyncio.run(sweep.sweep_async(log, passes=1, client=None))
 
     assert log.asked == []
     assert report.stopped == "no OPENROUTER_API_KEY"
+    assert report.lost_passes == 0
     assert "Enrichment sweep skipped: no OPENROUTER_API_KEY" in caplog.text
 
 
@@ -793,7 +830,7 @@ def test_the_sweep_reports_one_line(flavour, caplog):
         (OLD_404, "gen-old", True),
     ]
 
-    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.sweep"):
         run_sweep(flavour, [rows], endpoint)
 
     assert caplog.messages == [
@@ -810,7 +847,7 @@ def test_a_set_aside_row_is_counted_as_the_deferral_it_became(flavour, caplog):
     endpoint = Endpoint({"gen-found": (200, RECORD), "gen-old": NOT_FOUND})
     rows = [(OLD_FOUND, "gen-found", True), (OLD_404, "gen-old", True)]
 
-    with caplog.at_level(logging.INFO, logger="src.db.sweep"):
+    with caplog.at_level(logging.INFO, logger="src.call_log.sweep"):
         _, report = run_sweep(flavour, [rows], endpoint, set_aside={OLD_FOUND})
 
     assert (report.found, report.absent, report.deferred, report.set_aside) == (0, 1, 1, 1)
@@ -1253,6 +1290,10 @@ def where_holds(clause, row: dict) -> bool:
             return left is not None
         if clause.operator is operators.eq and isinstance(clause.right, elements.BindParameter):
             return left == clause.right.value
+        if clause.operator is operators.eq and isinstance(clause.right, elements.TextClause):
+            # The header arm's inline status (#520). A null ``left`` is SQL's
+            # unknown, read as false; text that is not an integer raises.
+            return left == int(clause.right.text)
         if (
             clause.operator is operators.lt
             and clause.left.name == "last_enrich_attempt_at"
@@ -1289,7 +1330,7 @@ class SharedStore:
     only whether it is set is read here. ``refuse`` names rows whose record
     the database refuses (a ``\\u0000`` in it is the known shape), so only a
     ``FOUND`` write is refused. Like ``enrich_attempts``, the fake sets it
-    aside as :func:`~src.db.repos.statements.defer_enrichment`, whose WHERE
+    aside as :func:`~src.call_log.repos.statements.defer_enrichment`, whose WHERE
     then decides. That the repository writes exactly that statement is
     ``test_db_repos.py``'s too.
 
@@ -1569,6 +1610,93 @@ def test_a_failure_beyond_the_set_aside_rows_still_fails_the_command(command, ca
     assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
 
 
+class LosingLog(RecordingLog):
+    """
+    Loses its pass as the repository does (``_sweep_failed``): one failure in
+    the ledger and nothing written. ``unnamed`` adds a failed read behind it,
+    which the sweep's line says nothing about.
+    """
+
+    def __init__(self, *passes, unconfirmed: bool, unnamed: bool):
+        super().__init__(*passes, lands=False, unconfirmed=unconfirmed)
+        self.unnamed = unnamed
+
+    def enrich_attempts(self, writes):
+        LEDGER.record_failed(OSError("lost"), what="t", where="t")
+        if self.unnamed:
+            LEDGER.record_read_failed(OSError("could not connect"), what="t", where="t")
+        return super().enrich_attempts(writes)
+
+
+@pytest.fixture
+def losing_command(monkeypatch):
+    """The command over the **real** sweep, whose one pass the log then loses."""
+    from src.scripts import enrichment_sweep
+
+    real = sweep.sweep_sync
+    endpoint = Endpoint({"gen-1": NOT_FOUND})
+
+    def run(*, unconfirmed: bool, unnamed: bool) -> int:
+        log = LosingLog([(OLD_404, "gen-1", True)], unconfirmed=unconfirmed, unnamed=unnamed)
+
+        def sweep_sync(_, *, passes):
+            with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+                return real(log, passes=passes, client=client, api_key=KEY)
+
+        monkeypatch.setattr(sweep, "sweep_sync", sweep_sync)
+        return enrichment_sweep.main(enrichment_sweep.parse_args([]))
+
+    LEDGER.reset()
+    yield run
+    LEDGER.reset()
+
+
+@pytest.mark.parametrize(
+    ("unconfirmed", "reason"),
+    [
+        (False, "a pass failed on both its tries and is counted as not written"),
+        (True, "a pass's commit was not confirmed, so the pass may have landed"),
+    ],
+    ids=["lost-on-both-tries", "commit-unconfirmed"],
+)
+def test_a_pass_the_sweep_stopped_on_is_not_reported_again_as_unaccounted(
+    losing_command, caplog, unconfirmed, reason
+):
+    """
+    #511: the lost pass's failure is in the ledger and the sweep's ``Stopped:``
+    line has named it. Subtracting only the set-aside refusals left it over,
+    and the command warned that it could not account for it.
+    """
+    with caplog.at_level(logging.INFO):
+        assert losing_command(unconfirmed=unconfirmed, unnamed=False) == 1
+
+    assert f"Stopped: {reason}." in caplog.text
+    assert "does not account for" not in caplog.text
+
+
+def test_a_failure_beside_a_lost_pass_is_still_reported_as_unaccounted(losing_command, caplog):
+    with caplog.at_level(logging.INFO):
+        assert losing_command(unconfirmed=False, unnamed=True) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
+def test_a_stop_that_lost_no_pass_subtracts_nothing(command, caplog):
+    """
+    #511: the subtraction is of passes lost, not of sweeps stopped. A sweep
+    stopped for another reason has put no lost pass in the ledger, so a failure
+    beside it is one nobody named.
+    """
+    module, _, state = command
+    state["stopped"] = "the generation endpoint refused the sweep (401)"
+    state["log_failed"] = True
+
+    with caplog.at_level(logging.WARNING):
+        assert module.main(module.parse_args([])) == 1
+
+    assert "counted 1 failure(s) during the sweep that it does not account for" in caplog.text
+
+
 def test_a_failure_before_the_sweep_is_not_the_sweeps(command):
     """Counted from the sweep's start: an earlier failure is the run's, already reported."""
     module, _, _ = command
@@ -1607,7 +1735,7 @@ def test_an_unreadable_working_set_exits_1_through_the_real_repository(monkeypat
     ``SyncCallLog`` and the real sweep. The working set reads ``[]``, nothing
     is fetched and nothing stopped, and the exit code is still 1.
     """
-    from src.db import engine as engine_module
+    from src.call_log import engine as engine_module
     from src.scripts import enrichment_sweep
 
     def no_engine():
@@ -1691,7 +1819,7 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, be
     import io
 
     from src import logging_setup
-    from src.db import repos
+    from src.call_log import repos
     from src.scripts import enrichment_sweep
 
     endpoint = Endpoint({"gen-1": NOT_FOUND, "gen-2": NOT_FOUND})
@@ -1736,9 +1864,10 @@ def test_the_command_prints_no_request_line_and_still_its_report(monkeypatch, be
 HEADER_ONLY = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000467")
 BOTH_IDS = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000468")
 HEADER_400 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000469")
-HEADER_STREAMED_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
+HEADER_200 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000470")
 HEADER_429 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000471")
 HEADER_502 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000472")
+HEADER_201 = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000476")
 NO_ID_NO_RESPONSE = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000473")
 OTHER_SERVER = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000474")
 ALREADY_STAMPED = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000475")
@@ -1869,34 +1998,67 @@ def test_a_row_carrying_both_ids_is_fetched_by_its_body_id():
     assert table.rows[BOTH_IDS]["enrichment_outcome"] is EnrichmentOutcome.FOUND
 
 
-def test_a_header_only_row_that_kept_a_status_stays_out_of_the_working_set():
+def test_a_header_only_200_is_fetched_by_its_header_id():
     """
-    Every header-only row that kept a status stays out, whatever the status:
-    ``http_status IS NULL`` is the term, and a 429 and a 502 are here so that
-    a rule narrowed to the two named statuses goes red. A non-streamed 200
-    whose body carried no ``id`` is the streamed 200's tuple, and is covered
-    by it. The control comes **first**: ``newest_pending`` reads the last
-    pending row, so a rule that admitted any row after it would change the
-    newest row and fail the second assertion (review round 4 of #514, M19).
-    The two with a reason recorded are the trades #467 takes
-    knowingly. **A 400**: #23's paired control measured that the endpoint holds
-    nothing for a 400'd generation, so fetching it would re-fetch a measured
-    negative every sweep for 24 h. **A streamed 200**: a ``stream=True``
-    caller reads the body itself, so the socket writes a status and the header
-    id and no body id; no caller under ``src/`` streams, and widening the set
-    for one is a new issue's decision. The no-response row beside them is the
-    control, so an empty working set cannot pass this vacuously.
+    #520: a 200 whose body carried no usable ``id`` keeps its status and has
+    the header's id alone. A 200 did produce a generation, and the header id
+    is the only id that can look it up, so the row is pending, the endpoint is
+    asked for it and the record stamps the row. A streamed 200 is this same
+    tuple — nothing on the row marks it as streamed (#449) — so it is taken
+    too, which is the trade ``statements._awaiting_enrichment`` records.
+    """
+    table = AttemptTable([(HEADER_200, None, "gen-header", 200, False)])
+    endpoint = Endpoint({"gen-header": (200, RECORD)})
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        sweep.sweep_sync(table, passes=1, client=client, api_key=KEY)
+
+    assert endpoint.asked == ["gen-header"]
+    assert table.rows[HEADER_200]["enrichment_outcome"] is EnrichmentOutcome.FOUND
+
+
+def test_a_header_only_200_can_be_the_control_of_last_resort():
+    """
+    ``newest_pending`` shares the working set's rule, so the newest pending
+    row being a header-only 200 (#520) makes its header id the control. The
+    no-response row first is what a rule without the 200 would return instead.
     """
     table = AttemptTable([
-        (HEADER_ONLY, None, "gen-header", None, False),
+        (HEADER_ONLY, None, "gen-raised", None, False),
+        (HEADER_200, None, "gen-header", 200, False),
+    ])
+
+    assert table.pending_enrichment("openrouter", limit=100) == [
+        (HEADER_ONLY, "gen-raised", False),
+        (HEADER_200, "gen-header", False),
+    ]
+    assert table.newest_pending("openrouter") == "gen-header"
+
+
+def test_a_header_only_row_with_any_other_status_stays_out_of_the_working_set():
+    """
+    A header-only row that kept a status other than 200 stays out. **A 400**
+    has a recorded reason: #23's paired control measured that the endpoint
+    holds nothing for a 400'd generation, so fetching it would re-fetch a
+    measured negative every sweep for 24 h. A 429, a 502 and every other
+    status stay out by the same term. The 201 is here because the rule is 200
+    exactly and not the 2xx range. The two controls come **first**, one by
+    each status the arm admits: ``newest_pending`` reads the last pending row,
+    so a rule that admitted any row after them would change the newest row and
+    fail the second assertion (review round 4 of #514, M19).
+    """
+    table = AttemptTable([
+        (HEADER_ONLY, None, "gen-raised", None, False),
+        (HEADER_200, None, "gen-header", 200, False),
+        (HEADER_201, None, "gen-201", 201, False),
         (HEADER_400, None, "gen-400", 400, False),
-        (HEADER_STREAMED_200, None, "gen-streamed", 200, False),
         (HEADER_429, None, "gen-429", 429, False),
         (HEADER_502, None, "gen-502", 502, False),
     ])
 
     assert table.pending_enrichment("openrouter", limit=100) == [
-        (HEADER_ONLY, "gen-header", False),
+        (HEADER_ONLY, "gen-raised", False),
+        (HEADER_200, "gen-header", False),
     ]
     assert table.newest_pending("openrouter") == "gen-header"
 
@@ -2249,6 +2411,83 @@ def test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_taken():
         (OLD_FOUND, EnrichmentOutcome.FOUND), (ROW_4, EnrichmentOutcome.FOUND),
     ]]
     assert report.stopped == BUDGET_SPENT
+
+
+# What `stopped` says for a budget of 0.5 s: the tests below run in real time.
+SHORT_BUDGET_SPENT = (
+    "the sweep's budget of 0.5 s was spent; the rows it did not reach are left "
+    "for python -m src.scripts.enrichment_sweep"
+)
+
+
+def test_the_sync_trade_a_name_lookup_that_outruns_the_budget_holds_the_sweep(monkeypatch):
+    """
+    **The second trade** (#518). ``socket.create_connection`` calls
+    ``getaddrinfo`` with no timeout, so no phase timeout the budget shrinks
+    reaches a stalled lookup. Real time and the real connect path: only
+    ``getaddrinfo`` is replaced, by one that blocks for 1 s on a budget of
+    0.5 s and then fails, so nothing is sent. The sweep returns when the
+    lookup does. The row after it is not asked: the budget still bounds what
+    has not started.
+    """
+    lookups = []
+
+    def stalled(host, *args, **kwargs):
+        lookups.append(host)
+        time.sleep(1.0)
+        raise socket.gaierror(socket.EAI_AGAIN, "the resolver gave up")
+
+    monkeypatch.setattr(socket, "getaddrinfo", stalled)
+    log = RecordingLog([(OLD_FOUND, "gen-a", False), (ROW_4, "gen-b", False)])
+
+    with httpx.Client(trust_env=False) as client:
+        began = time.monotonic()
+        report = sweep.sweep_sync(log, passes=1, client=client, api_key=KEY, budget=0.5)
+        took = time.monotonic() - began
+
+    assert took >= 1.0
+    assert lookups == ["openrouter.ai"]
+    assert outcomes(log) == [[(OLD_FOUND, None)]]
+    assert report.stopped == SHORT_BUDGET_SPENT
+
+
+def test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_asyncio_run(
+    monkeypatch,
+):
+    """
+    **The second trade, async** (#518). The lookup runs on the loop's default
+    executor: the budget cancels the await and the sweep returns, but the
+    thread runs on, and ``asyncio.run`` joins it before returning. No duration
+    is measured: the lookup blocks until it is released, one second *after*
+    the sweep has returned, so ``asyncio.run`` returning with the lookup ended
+    is ``asyncio.run`` having waited for it.
+    """
+    release = threading.Event()
+    ended = threading.Event()
+
+    def stalled(host, *args, **kwargs):
+        try:
+            release.wait(10.0)
+            raise socket.gaierror(socket.EAI_AGAIN, "the resolver gave up")
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(socket, "getaddrinfo", stalled)
+    log = AsyncRecordingLog([(OLD_FOUND, "gen-a", False)])
+    at_return = []
+
+    async def go():
+        async with httpx.AsyncClient(trust_env=False) as client:
+            report = await sweep.sweep_async(
+                log, passes=1, client=client, api_key=KEY, budget=0.5
+            )
+        at_return.append((report.stopped, ended.is_set()))
+        threading.Timer(1.0, release.set).start()
+
+    asyncio.run(go())
+
+    assert at_return == [(SHORT_BUDGET_SPENT, False)]
+    assert ended.is_set()
 
 
 def test_an_outer_cancellation_of_a_budgeted_async_sweep_still_propagates():

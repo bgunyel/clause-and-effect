@@ -67,7 +67,7 @@ uv run --group migrations alembic revision --autogenerate -m "..."
 ```
 
 Alembic is a `migrations` dependency group, not a runtime dependency; the DB URL
-comes from `DB_URL` in `.env` via `src.db.engine`, never from `alembic.ini`.
+comes from `DB_URL` in `.env` via `src.call_log.engine`, never from `alembic.ini`.
 `include_object` in `migrations/env.py` is load-bearing — the Supabase project is
 shared, and autogenerate without it writes a migration that drops someone else's
 table.
@@ -89,21 +89,25 @@ generator build a model, and their only route to `ai_common`'s model layer,
 `get_llm`, the import that costs torch; the judge still loads `ai_common.enums`
 through `llm_config.py`, and other modules import `ai_common` directly,
 which
-`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists), `call.py` (`llm_call` /
-`llm_call_sync` — invoke, time, log, unwrap; `CallRecord`, `LlmResponse`,
-`sum_costs`). Everything here encodes a fact about
+`git grep -lE "^[[:space:]]*(from|import) ai_common" -- src scripts` lists).
+Everything here encodes a fact about
 LangChain or OpenRouter. `src/eval/sufficiency/llm.py` is the judge's adapter
-over it and holds the judge's vocabulary — `JudgeResponseError`,
+over it and over `src/call_log/call.py`, and holds the judge's vocabulary — `JudgeResponseError`,
 `StageResponse`, the `stage=` labels — and, because `stage_call` is the one
 place every judge call passes and no product call does, the backstop that
 counts judge calls made with no case or no declared outer deadline (#435).
 
-**`src/db/`** — the LLM call log: `llm_run` (per process) / `llm_call` (per
+**`src/call_log/`** — the LLM call log: `llm_run` (per process) / `llm_call` (per
 logical call) / `llm_attempt` (per upstream HTTP request). It sits directly under
-`src/` because both the product and judge paths make model calls. `capture/` is
+`src/` because both the product and judge paths make model calls. `call.py` is
+the wrapper every call goes through (`llm_call` / `llm_call_sync` — invoke, time,
+log, unwrap; `CallRecord`, `LlmResponse`, `sum_costs`). `capture/` is
 the write-side (context vars, response readers, recorder); `repos/`, `models/`,
 `engine.py` are storage; `capture/socket_patch.py` is the patch on `httpx` that
-writes `llm_attempt`. **`src/call_log_run.py`** is the entry-point seam —
+writes `llm_attempt`. It is to move to `ai-common`, so it imports nothing under
+`src/` but itself (`tests/test_log_boundary.py`); what it needs from here,
+**`src/call_log_run.py`** registers (#588). That module is also what entry points
+import the seam from (`src/call_log/run.py`), with `setup_logging()` before it —
 `async with call_log_run()` / `with call_log_run_sync()` — which installs that
 patch when the log is enabled — unless the entry point measures the wire and
 passes `capture_attempts=False` — finishes the run and logs the exit report.
@@ -112,8 +116,12 @@ and `tests/test_call_log_run_adoption.py` fails on a new one that does not;
 call `sys.exit` after the block, not inside it, and parse arguments before it
 (#462). See
 `docs/design/llm-call-log.md` for what is built and what is still specification
-— the enrichment sweep (`src/db/sweep.py`) is built and has not yet swept a
+— the enrichment sweep (`src/call_log/sweep.py`) is built and has not yet swept a
 live row.
+
+**`src/log_analysis/`** — what the log is read for: the acceptance reads and the
+pin read, through the log's public `read`. It imports `src/call_log/` and never the
+reverse, because the log is to move to `ai-common` and the analysis stays (#587).
 
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so
@@ -121,7 +129,7 @@ a sync caller cannot borrow the async pool. Only one is ever built per process,
 with one accepted exception: the socket patch writes through the engine that
 matches the client it intercepts, so a process sending through both an
 `httpx.AsyncClient` and an `httpx.Client` builds both
-(`src/db/capture/socket_patch.py` says why).
+(`src/call_log/capture/socket_patch.py` says why).
 
 **The sufficiency judge** is a three-stage protocol, each stage structurally
 blinded to what would let it rationalize: A sees question + gold answer (never
@@ -138,7 +146,7 @@ are the population.
 **Import cost is a design constraint.** `ai_common` pulls langchain →
 transformers → torch (8.34s measured). Hence: `src/config.py` (paths/keys, 0.21s)
 is split from `src/llm_config.py` (models); `src/eval/sufficiency/__init__.py`,
-`src/db/capture/__init__.py` and `src/llm/__init__.py` deliberately export
+`src/call_log/capture/__init__.py` and `src/llm/__init__.py` deliberately export
 nothing, so importing a submodule does not run a heavy `__init__`;
 `src/llm/structured.py` defers `get_llm` into the function body and hides
 `langchain_core` behind `TYPE_CHECKING`; `llm_call()` imports the storage layer
@@ -169,7 +177,7 @@ configure nothing; only entry-point scripts call `setup_logging()`. Not
 **Nothing in the call log raises.** A logging failure must never fail a judged
 call and must never be silent: repositories catch, return a bool, and count
 themselves in `LEDGER`. A caller's misuse is not a logging failure: the
-wrappers in `src/db/capture/context.py` (`with_case`, `with_deadline`,
+wrappers in `src/call_log/capture/context.py` (`with_case`, `with_deadline`,
 `without_deadline`) raise at the call on a wrong argument, on purpose, so the
 mistake is found on the first run and before a model call is paid for (#385,
 ADR 0007).

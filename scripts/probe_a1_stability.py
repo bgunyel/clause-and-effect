@@ -40,7 +40,7 @@ from scripts.probe_a1_baseline_cases import CASES
 from scripts.probe_spend import format_spend
 from src.eval.dataset import load_tier1
 from src.eval.sufficiency.stage_a1 import write_shortest_answer
-from src.db.capture.context import with_case, without_deadline
+from src.call_log.capture.context import with_case, without_deadline
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 

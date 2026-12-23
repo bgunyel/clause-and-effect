@@ -50,7 +50,7 @@ from src.eval.sufficiency.stage_c import (
 from pydantic import BaseModel
 
 from src.eval.sufficiency.llm import JudgeResponseError, require_response
-from src.llm.call import LlmResponseError, sum_costs
+from src.call_log.call import LlmResponseError, sum_costs
 from src.llm.structured import build_structured_llm, payload_from_tool_call
 from src.eval.sufficiency.stage_a1 import write_shortest_answer
 from src.eval.sufficiency.stage_a2 import tag_claims
@@ -902,10 +902,10 @@ def test_importing_a_judge_stage_does_not_load_torch():
         # The socket patch (#432) is imported by the entry-point seam (#433) on
         # every enabled run; its storage imports are deferred into the
         # functions that write.
-        "import src.db.capture.socket_patch\n"
+        "import src.call_log.capture.socket_patch\n"
         # The seam itself, which every entry point imports and
         # `build_structured_llm` asks on every build.
-        "import src.call_log_run\n"
+        "import src.call_log.run\n"
         "loaded = [m for m in ('torch', 'langchain_core') if m in sys.modules]\n"
         "print(','.join(loaded))\n"
     )
@@ -992,7 +992,7 @@ def test_the_judges_failure_is_the_shared_one_under_a_judge_name(monkeypatch):
     """
     ``JudgeResponseError`` must stay catchable as ``LlmResponseError``.
 
-    The wrapper in :mod:`src.llm.call` raises the shared type; the judge's
+    The wrapper in :mod:`src.call_log.call` raises the shared type; the judge's
     adapter re-raises it worded as a case that was not judged. A caller that
     genuinely does not care which tier raised — a probe totalling the spend of
     failed calls, say — catches the shared type, and would silently skip every

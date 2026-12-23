@@ -798,7 +798,7 @@ structurally cannot see.
    what is applied, two corrections marked in place, five departures collected,
    and a `Verified against` line that no longer reads "nothing".
 
-   **The wrapper, and the context the socket will read.** `src/db/capture/`
+   **The wrapper, and the context the socket will read.** `src/call_log/capture/`
    holds three scopes with three lifetimes — the run is the process (built
    lazily, so a script that never calls a model never shells out to git), the
    case is set by whoever iterates cases, and the call is published for the
@@ -2483,7 +2483,9 @@ per the priority order above.
     **Built** (#436), and both revisions it had were live (#431), per the
     **Applied** row. A later change has since left an apply owed:
     `9e4a467c0d21` (#467, through PR #514, merged 2026-12-07) is not live, per
-    the same row, and #525 tracks applying it.
+    the same row, and #525 tracks applying it. `b7d3e1a5c942` (#520, the same
+    index's predicate again) is owed with it: one `alembic upgrade head`
+    applies both.
   - ~~**The sync flavour is blocked on a decision, not on work.**
     `generator.py:99` reads `structured_response = self.structured_llm.invoke(...)`
     and the result is never used — **a second full model call per product
@@ -2504,15 +2506,15 @@ per the priority order above.
   not answer that; two steps do, each in `docs/design/llm-call-log.md`:
   1. The run. What it should write, and how to read its exit report against
      the rows it wrote: *Known gaps*.
-  2. The true cost per run, `true_cost_per_run()` on `SyncCallLog` or
-     `AsyncCallLog`, which sets `SUM(llm_attempt.cost)` beside the sum of
+  2. The true cost per run, `true_cost_per_run()` on `SyncLogAnalysis` or
+     `AsyncLogAnalysis`, which sets `SUM(llm_attempt.cost)` beside the sum of
      `llm_call.cost` and counts the unpriced rows of each apart (§*The
      descriptive acceptance reads*). No command runs it yet, and it has never
      been run against real data. It does not wait on the enrichment sweep:
      the socket writes an attempt's `cost` from the response body as it
-     writes the row (`src/db/capture/socket_patch.py`), and the sweep fills in
+     writes the row (`src/call_log/capture/socket_patch.py`), and the sweep fills in
      the routing chain, latency and generation record, never `cost`
-     (`enrich_attempt` in `src/db/repos/statements.py`).
+     (`enrich_attempt` in `src/call_log/repos/statements.py`).
 
 - [x] **Lift the generic LLM machinery out of `src/eval/sufficiency/llm.py` into
   a shared `src/llm/` tier — Bertan, 2026-08-26. Done 2026-09-04.** Raised on
@@ -2523,7 +2525,7 @@ per the priority order above.
   live inside one of them.
 
   **What was built.** `src/llm/` beside `config.py`, exporting nothing from its
-  `__init__` for the reason `src/db/capture/` does:
+  `__init__` for the reason `src/call_log/capture/` does:
 
   | module | holds |
   |---|---|
@@ -2556,7 +2558,7 @@ per the priority order above.
   new seam, no survivors: dropping the stage prefix (6 failures), swallowing the
   re-wording (13), dropping the failed call's record (4). All fourteen probe
   scripts still import. Import cost re-measured: `src.llm.channels` 0.000s,
-  `src.llm.structured` 0.105s, `src.llm.call` 0.107s, `src.eval.sufficiency.llm`
+  `src.llm.structured` 0.105s, `src.call_log.call` 0.107s, `src.eval.sufficiency.llm`
   0.108s, `src.eval.sufficiency.stage_a2` 0.148s — none of them loading torch,
   transformers, `langchain_core` or `ai_common`.
 
@@ -2568,7 +2570,7 @@ per the priority order above.
 - [ ] **Carrying functionality to `ai-common`: deliberately not now — Bertan,
   2026-08-26**, agreed after discussion. Recorded so the question is not
   reopened from scratch. What would eventually qualify is narrow:
-  `src/db/capture/response.py` (where a provider puts cost, id, finish reason,
+  `src/call_log/capture/response.py` (where a provider puts cost, id, finish reason,
   reasoning tokens), the `include_raw` payload shape, and the channel constants
   — facts about LangChain and OpenRouter rather than about this project.
 
@@ -2587,10 +2589,13 @@ per the priority order above.
   copy; that should be fixed there before anything is built on top of it.
 
 - [ ] **The probe scripts carry their own status vocabulary.**
-  `probe_wire_params.py:222`, `probe_panel_roster.py:164` and
-  `probe_reasoning_channel.py:108,155,162` write the string literals
+  `probe_wire_params.py:225,227`, `probe_panel_roster.py:165,168` and
+  `probe_reasoning_channel.py:160,167` write the string literals
   `"STRUCTURE"` and `"TRANSPORT"` and never touch `CallStatus`. After the
-  2026-08-26 rename they disagree with the log. Importing `CallStatus` and
+  2026-08-26 rename they disagree with the log. The first and the
+  third also write `"TIMEOUT"`, which has had no counterpart there since #383
+  retired that status, and should not get one: it marks a deadline the probe
+  itself imposed. Importing `CallStatus` and
   writing `.value` is the fix, and it is **Bertan's call because it is not
   free**: new eval reports would say `STRUCTURE_PROBLEM` where
   `2026-08-25-reasoning-channel-061136.md` says `STRUCTURE`, and committed

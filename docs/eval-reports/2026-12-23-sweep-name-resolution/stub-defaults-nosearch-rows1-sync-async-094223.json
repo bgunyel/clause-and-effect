@@ -1,0 +1,110 @@
+{
+  "started_utc": "2026-12-23T09:42:23+00:00",
+  "resolver": "stub",
+  "stall": null,
+  "rows": 1,
+  "sigint": [],
+  "python": "3.13.15",
+  "resolv_conf": [
+    "nameserver 127.0.0.1"
+  ],
+  "proxy_variables": [],
+  "results": [
+    {
+      "path": "sync",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 10.274,
+      "asyncio_run_returned": null,
+      "process_exited": 10.4,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 0.248,
+          "ended": 10.273,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "sigints": [],
+      "returncode": 0,
+      "keyboard_interrupt": false,
+      "dns_queries": [
+        {
+          "at": 0.263,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.263,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 5.268,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 5.268,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    },
+    {
+      "path": "async",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 10.074,
+      "asyncio_run_returned": 10.076,
+      "process_exited": 10.249,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 0.064,
+          "ended": 10.074,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "sigints": [],
+      "returncode": 0,
+      "keyboard_interrupt": false,
+      "dns_queries": [
+        {
+          "at": 0.065,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.065,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 5.069,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 5.07,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    }
+  ]
+}

@@ -48,8 +48,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from src.db import models
-from src.db.models import (
+from src.call_log import models
+from src.call_log.models import (
     Base,
     CallStatus,
     EnrichmentOutcome,
@@ -318,8 +318,18 @@ def test_the_enumerated_columns_are_plain_text(model, name):
     assert not isinstance(col_type, postgresql.ENUM)
 
 
-def test_call_status_carries_the_four_values_the_design_lists():
-    assert {s.value for s in CallStatus} == {"OK", "STRUCTURE_PROBLEM", "TIMEOUT", "TRANSPORT_PROBLEM"}
+def test_call_status_carries_the_three_values_the_design_lists():
+    assert {s.value for s in CallStatus} == {"OK", "STRUCTURE_PROBLEM", "TRANSPORT_PROBLEM"}
+
+
+def test_a_stored_timeout_status_does_not_map_back_onto_the_enum():
+    """
+    The cost of retiring ``TIMEOUT`` (#383): a row written before then may hold
+    the text, and a reader that maps it back is refused rather than handed a
+    member. ``CallStatus``'s docstring says so, and this holds it to that.
+    """
+    with pytest.raises(ValueError):
+        CallStatus("TIMEOUT")
 
 
 def test_the_attempt_vocabularies_carry_the_values_their_tickets_list():
@@ -693,7 +703,7 @@ def test_an_attempt_references_its_call_without_a_foreign_key():
     implementation choice.
 
     The column stays nullable for the other reason: a null means a request made
-    outside any wrapper, which is how trap 8 reports itself instead of hiding.
+    outside any call, which is how trap 8 reports itself instead of hiding.
     """
     call_id = column(LlmAttempt, "call_id")
     assert list(call_id.foreign_keys) == []
@@ -734,9 +744,9 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
     """
     The sweep reads `WHERE enriched_at IS NULL AND (generation_id IS NOT NULL
     OR generation_id IS NULL AND generation_id_header IS NOT NULL AND
-    http_status IS NULL) AND llm_server = 'openrouter' AND
-    (last_enrich_attempt_at IS NULL OR last_enrich_attempt_at < now() -
-    interval '60 seconds')`; the header arm is #467's. A partial index
+    (http_status IS NULL OR http_status = 200)) AND llm_server = 'openrouter'
+    AND (last_enrich_attempt_at IS NULL OR last_enrich_attempt_at < now() -
+    interval '60 seconds')`; the header arm is #467's and the 200 is #520's. A partial index
     stays proportional to the rows still awaiting enrichment; a full one would
     grow with a table that only ever grows, since nothing is ever deleted.
 
@@ -761,7 +771,7 @@ def test_the_enrichment_sweep_has_a_partial_index_its_query_implies():
         "CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt "
         "(llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL "
         "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
-        "AND http_status IS NULL))"
+        "AND (http_status IS NULL OR http_status = 200)))"
     )
 
 

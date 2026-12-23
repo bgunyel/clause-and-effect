@@ -3,8 +3,9 @@ Unit tests for the capture half: the response readers, the contexts, the row.
 
 **Nothing here calls a model and nothing writes to a database.** The gate that
 makes the second true is the same structural one `test_db_engine` covers, and
-every test that needs the log *on* replaces the recorder as it forces the gate,
-so the only thing a forced gate can reach is a list in this file.
+every test that needs the log *on* also replaces what the forced gate would
+reach: the recorder, or, where the recorder is what is tested (#393), the
+repository or the engine beneath it. So a forced gate reaches a fake in this file.
 
 Three properties get most of the attention, because all three fail silently:
 
@@ -22,18 +23,27 @@ than recomputed with ``hashlib``, and the status strings as ``"OK"`` rather than
 ``CallStatus.OK.value``.
 """
 import asyncio
+import inspect
+import logging
+import os
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from src.db import engine as engine_module
-from src.db.capture import context as context_module
-from src.db.capture import recorder, response
-from src.db.capture.context import (
+import src.call_log as db_package
+import src.call_log.capture as capture_package
+from src.call_log import engine as engine_module
+from src.call_log.capture import context as context_module
+from src.call_log.capture import recorder, response
+from src.call_log.capture.context import (
     CallContext,
     call_context,
     case_context,
@@ -41,10 +51,11 @@ from src.db.capture.context import (
     current_case,
     reset_run,
 )
-from src.db.models import CallStatus, LlmCall, LlmRun
-from src.db.repos import statements
-from src.llm import call as call_module
-from src.llm.call import LlmResponseError, llm_call, llm_call_sync
+from src.call_log.models import CallStatus, LlmCall, LlmRun
+from src.call_log.repos import LEDGER, WriteLedger, reset_ledger, statements
+from src.call_log.repos import ledger as ledger_module
+from src.call_log import call as call_module
+from src.call_log.call import CallRecord, LlmResponseError, llm_call, llm_call_sync
 
 RUN_ID = uuid.UUID("44444444-4444-4444-8444-444444444444")
 CALL_ID = uuid.UUID("55555555-5555-4555-8555-555555555555")
@@ -94,8 +105,10 @@ MODEL_PARAMS = {
 @pytest.fixture(autouse=True)
 def _clean_run():
     reset_run()
+    reset_ledger()
     yield
     reset_run()
+    reset_ledger()
 
 
 @pytest.fixture
@@ -377,7 +390,7 @@ def test_a_failed_call_stores_what_the_model_said_in_full():
 
     assert row.status == "STRUCTURE_PROBLEM"
     assert row.raw_output == "y" * 4000
-    assert row.error_type == "LlmResponseError"
+    assert row.error_type == "src.call_log.call.LlmResponseError"
     assert row.error_message == "the model's output would not coerce"
 
 
@@ -482,11 +495,11 @@ def test_the_true_zero_and_false_reach_the_insert():
 
 
 def test_a_call_with_no_response_at_all_records_nulls_not_zeroes():
-    row = build(status=CallStatus.TIMEOUT, raw=None, error=TimeoutError())
+    row = build(status=CallStatus.TRANSPORT_PROBLEM, raw=None, error=TimeoutError())
 
     assert row.cost is None
     assert row.prompt_tokens is None
-    assert row.error_type == "TimeoutError"
+    assert row.error_type == "builtins.TimeoutError"
 
 
 # --------------------------------------------------------------------------
@@ -595,8 +608,8 @@ def wrapper(request, monkeypatch, fake_run):
 
     monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
     monkeypatch.setattr(
-        engine_module, "get_settings",
-        lambda: SimpleNamespace(DB_URL=SimpleNamespace(get_secret_value=lambda: "postgresql://h/d")),
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
     )
     monkeypatch.setattr(call_module, "_now", lambda: WHEN)
     if flavour == "async":
@@ -706,6 +719,8 @@ def test_a_successful_call_carries_what_its_raw_message_reported(wrapper):
     assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
     assert row.prompt_tokens == 287
     assert row.raw_output is None
+    assert row.error_type is None
+    assert row.error_message is None
 
 
 def test_the_row_carries_the_arguments_the_call_was_made_with(wrapper):
@@ -786,31 +801,65 @@ def test_an_unparseable_response_is_logged_and_then_still_raised(wrapper):
     assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
     assert wrapper.rows[0].raw_output == "I cannot answer that."
     assert wrapper.rows[0].cost == 3.235e-05
-    assert wrapper.rows[0].error_type == "LlmResponseError"
+    assert wrapper.rows[0].error_type == "src.call_log.call.LlmResponseError"
     assert wrapper.rows[0].error_message == str(caught.value)
 
 
 @pytest.mark.parametrize(
-    ("raised", "status", "error_type", "message"),
+    ("raised", "error_type", "message"),
     [
-        (TimeoutError("no response in 120s"), "TIMEOUT", "TimeoutError", "no response in 120s"),
-        # The distinction worth drawing is "we gave up waiting" against "it went
-        # wrong". Finer categories would be guessing about libraries we do not
-        # control.
-        (ConnectionError("reset by peer"), "TRANSPORT_PROBLEM", "ConnectionError", "reset by peer"),
+        (httpx.ReadTimeout("read timed out"), "httpx.ReadTimeout", "read timed out"),
+        (TimeoutError("no response in 120s"), "builtins.TimeoutError", "no response in 120s"),
+        # What the wrapper sees when an outer deadline fires, and also what it
+        # sees when nothing about a deadline is involved.
+        (asyncio.CancelledError("stopped"), "asyncio.exceptions.CancelledError", "stopped"),
+        (ConnectionError("reset by peer"), "builtins.ConnectionError", "reset by peer"),
     ],
+    ids=["library-timeout", "builtin-timeout", "cancellation", "reset"],
 )
 def test_a_call_that_raised_is_logged_and_its_own_exception_re_raised(
-    wrapper, raised, status, error_type, message,
+    wrapper, raised, error_type, message,
 ):
-    """The very object the runnable raised, after its row is written."""
+    """
+    The very object the runnable raised, after its row is written.
+
+    **One status for all four** (#383). The wrapper used to choose between a
+    timeout and a transport failure by exception type, and no timeout the
+    stack raises passed its test. The row names the class in full instead, and
+    :func:`src.call_log.error_types.failure_kind` draws the distinction in a read.
+    """
     with pytest.raises(BaseException) as caught:
         wrapper.call(_FakeRunnable(raises=raised))
 
     assert caught.value is raised
-    assert [row.status for row in wrapper.rows] == [status]
+    assert [row.status for row in wrapper.rows] == ["TRANSPORT_PROBLEM"]
     assert wrapper.rows[0].error_type == error_type
     assert wrapper.rows[0].error_message == message
+
+
+@pytest.mark.parametrize("wrapper", ["async"], indirect=True)
+def test_an_outer_deadline_that_fires_is_recorded_as_the_cancellation_it_was(wrapper):
+    """
+    The case #383 was filed on, with a real deadline rather than a raised
+    fake: the caller of ``wait_for`` sees ``TimeoutError`` and the wrapper
+    inside it sees ``CancelledError``, so that is what the row names. Async
+    only, because ``wait_for`` has nothing to cancel on the sync path.
+    """
+    class Hangs:
+        async def ainvoke(self, prompt):
+            await asyncio.sleep(10)
+
+    async def run():
+        await asyncio.wait_for(
+            llm_call(Hangs(), "the prompt", model_params=MODEL_PARAMS, stage="A2"),
+            timeout=0.01,
+        )
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert [row.status for row in wrapper.rows] == ["TRANSPORT_PROBLEM"]
+    assert wrapper.rows[0].error_type == "asyncio.exceptions.CancelledError"
 
 
 def test_a_call_that_returned_nothing_at_all_is_still_recorded(wrapper):
@@ -867,3 +916,921 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, 
         call(_FakeRunnable(raises=raised))
     assert caught.value is raised
     assert current_call() is None
+
+
+# --------------------------------------------------------------------------
+# A failure that cannot be rendered (#563): the caller's exception comes out
+# --------------------------------------------------------------------------
+
+
+# `redact`'s words for a message it cannot render, which the wrappers restate
+# because they cannot import the storage layer to get them. One literal, and
+# both sides are held to it.
+UNRENDERABLE = "<message withheld: it could not be rendered as text>"
+
+
+class _Broke(Exception):
+    """
+    What a broken ``__str__`` or ``__repr__`` raises here. A class of this
+    file's own, straight under ``Exception``, so a guard narrowed to any
+    builtin lets it out.
+    """
+
+
+class _Interrupt(BaseException):
+    """
+    An interrupt: under ``BaseException`` and not ``Exception``. Not
+    ``KeyboardInterrupt``, which pytest lets through when it renders a failing
+    test's values: a fixture raising that one ends the session where the code
+    under test never rendered it.
+    """
+
+
+class _Unprintable(RuntimeError):
+    """A provider's exception whose message cannot be rendered."""
+
+    # So that `error_type` is a literal, whatever name pytest imports this
+    # file under.
+    __module__ = "a_provider"
+
+    def __init__(self, broke=_Broke):
+        super().__init__()
+        self.renders = 0
+        self._broke = broke
+
+    def __str__(self):
+        self.renders += 1
+        raise self._broke("str broke")
+
+
+class _UnprintableResponseError(LlmResponseError):
+    """The same, as the failure `require_payload` raises."""
+
+    __module__ = "a_provider"
+
+    def __init__(self):
+        super().__init__(
+            "unused", call=CallRecord(generation_id=None, cost=None, reasoning_tokens=None),
+        )
+        self.renders = 0
+
+    def __str__(self):
+        self.renders += 1
+        raise _Broke("str broke")
+
+
+def _unprintable_from_the_model(monkeypatch):
+    """The first handler's failure: the invocation raises."""
+    raised = _Unprintable()
+    return _FakeRunnable(raises=raised), raised
+
+
+def _unprintable_from_the_unwrapper(monkeypatch):
+    """
+    The second handler's. `require_payload` builds its own message as a string,
+    so it is replaced to raise one that cannot be rendered.
+    """
+    raised = _UnprintableResponseError()
+
+    def broken(payload):
+        raise raised
+
+    monkeypatch.setattr(call_module, "require_payload", broken)
+    return _FakeRunnable(a_payload(parsed=_Parsed())), raised
+
+
+UNPRINTABLE_FAILURES = {
+    "transport": (
+        _unprintable_from_the_model, "TRANSPORT_PROBLEM", "a_provider._Unprintable",
+    ),
+    "structure": (
+        _unprintable_from_the_unwrapper, "STRUCTURE_PROBLEM",
+        "a_provider._UnprintableResponseError",
+    ),
+}
+
+
+@pytest.mark.parametrize("handler", list(UNPRINTABLE_FAILURES))
+def test_a_failure_that_cannot_be_rendered_comes_out_itself_and_has_its_row(
+    wrapper, monkeypatch, handler
+):
+    """
+    A bare ``str(exc)`` raised out of the wrapper's handler before the
+    handler's ``raise`` was reached, so the caller got the renderer's
+    ``ValueError`` and the call had no row. The row's text is the placeholder:
+    null is what an ``OK`` row holds, and an empty string is what an exception
+    with no message stores.
+    """
+    inject, status, error_type = UNPRINTABLE_FAILURES[handler]
+    runnable, raised = inject(monkeypatch)
+
+    with pytest.raises(BaseException) as caught:
+        wrapper.call(runnable)
+
+    assert caught.value is raised
+    assert [row.status for row in wrapper.rows] == [status]
+    assert wrapper.rows[0].error_type == error_type
+    assert wrapper.rows[0].error_message == UNRENDERABLE
+
+
+@pytest.mark.parametrize("handler", list(UNPRINTABLE_FAILURES))
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_with_the_log_off_a_failures_message_is_never_rendered(
+    monkeypatch, flavour, handler
+):
+    """
+    There is no row to write the text into, so ``__str__`` is not run at all: it
+    is the exception's own code, in a failure path.
+    """
+    inject, _, _ = UNPRINTABLE_FAILURES[handler]
+    runnable, raised = inject(monkeypatch)
+
+    with pytest.raises(BaseException) as caught:
+        _CALLERS[flavour](runnable)
+
+    assert caught.value is raised
+    assert raised.renders == 0
+
+
+class _Falsy(RuntimeError):
+    """A provider's exception that is false in a truth test."""
+
+    __module__ = "a_provider"
+
+    def __bool__(self):
+        return False
+
+
+def test_a_falsy_exception_still_has_its_text_and_its_class_in_the_row(wrapper):
+    """
+    Whether there was a failure is asked with ``is not None``. A truth test
+    would run the exception's own ``__bool__``, and here would write the row as
+    though nothing had been raised.
+    """
+    raised = _Falsy("it broke")
+
+    with pytest.raises(_Falsy) as caught:
+        wrapper.call(_FakeRunnable(raises=raised))
+
+    assert caught.value is raised
+    assert wrapper.rows[0].error_type == "a_provider._Falsy"
+    assert wrapper.rows[0].error_message == "it broke"
+
+
+def test_the_redactor_words_an_unrenderable_message_the_same_way():
+    """The other side of the restated literal."""
+    assert engine_module.redact(_Unprintable()) == UNRENDERABLE
+
+
+class _UnreprableError(ValueError):
+    """A parsing error that cannot be rendered into the message quoting it."""
+
+    def __init__(self, broke=_Broke):
+        super().__init__()
+        self._broke = broke
+
+    def __repr__(self):
+        raise self._broke("repr broke")
+
+
+def _a_payload_with_an_unreprable_parsing_error(broke=_Broke):
+    return a_payload(
+        raw=a_message(content="I cannot answer that."),
+        parsing_error=_UnreprableError(broke),
+    )
+
+
+def _assert_the_call_is_accounted_for(error):
+    """
+    The `LlmResponseError` that should have been built: its record read off the
+    raw message, and its message with the placeholder where the parsing error
+    stood, then the excerpt and the audit note.
+    """
+    assert type(error) is LlmResponseError
+    assert error.cost == 3.235e-05
+    assert error.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
+    assert error.reasoning_tokens == 153
+    assert str(error) == (
+        "the model's output would not coerce into its schema "
+        "(<message withheld: it could not be rendered as text>). "
+        "It returned: I cannot answer that.. "
+        "[generation gen-1787636121-eAEcEp3BID10rZPfqZgv; cost $0.000032]"
+    )
+
+
+def test_a_parsing_error_that_cannot_be_rendered_costs_its_text_and_not_the_record():
+    """
+    ``!r`` raised before the ``LlmResponseError`` was built, so the cost and the
+    generation id it was to carry were lost with it.
+    """
+    with pytest.raises(LlmResponseError) as caught:
+        call_module.require_payload(_a_payload_with_an_unreprable_parsing_error())
+
+    _assert_the_call_is_accounted_for(caught.value)
+
+
+def test_a_wrapper_raises_and_logs_an_unrenderable_parsing_error_as_any_other(wrapper):
+    with pytest.raises(LlmResponseError) as caught:
+        wrapper.call(_FakeRunnable(_a_payload_with_an_unreprable_parsing_error()))
+
+    _assert_the_call_is_accounted_for(caught.value)
+    assert [row.status for row in wrapper.rows] == ["STRUCTURE_PROBLEM"]
+    assert wrapper.rows[0].error_type == "src.call_log.call.LlmResponseError"
+    assert wrapper.rows[0].error_message == str(caught.value)
+    assert wrapper.rows[0].cost == 3.235e-05
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_wrapper_with_the_log_off_raises_an_unrenderable_parsing_error_as_any_other(
+    flavour,
+):
+    """The message is the exception's own, so it is built with the log off too."""
+    with pytest.raises(LlmResponseError) as caught:
+        _CALLERS[flavour](_FakeRunnable(_a_payload_with_an_unreprable_parsing_error()))
+
+    _assert_the_call_is_accounted_for(caught.value)
+
+
+def test_an_interrupt_from_a_parsing_errors_rendering_propagates():
+    with pytest.raises(_Interrupt):
+        call_module.require_payload(
+            _a_payload_with_an_unreprable_parsing_error(broke=_Interrupt)
+        )
+
+
+def test_an_interrupt_from_the_rendering_is_not_taken_for_a_failure_to_render(wrapper):
+    """
+    The guard catches ``Exception``: an interrupt while a failure is being logged
+    propagates, as ``llm_call`` says a Ctrl-C does (#393).
+    """
+    raised = _Unprintable(broke=_Interrupt)
+
+    with pytest.raises(_Interrupt) as caught:
+        wrapper.call(_FakeRunnable(raises=raised))
+
+    assert caught.value.__context__ is raised
+    assert wrapper.rows == []
+
+
+# --------------------------------------------------------------------------
+# A storage layer that cannot be reached (#491): the call runs unlogged
+# --------------------------------------------------------------------------
+
+
+def _module_gone(module, package=None):
+    """
+    A storage fault: ``module`` cannot import. ``None`` in ``sys.modules``
+    makes the import raise though this process has long since loaded it.
+    ``from package import name`` reads the package's attribute first and never
+    gets as far as ``sys.modules``, so for a module imported that way the
+    attribute goes too.
+    """
+    def fault(monkeypatch):
+        if package is not None:
+            monkeypatch.delattr(package, module.rpartition(".")[2])
+        monkeypatch.setitem(sys.modules, module, None)
+    return fault
+
+
+def _gate_raises(monkeypatch):
+    """A storage fault that is not an import: the gate raises from the settings it reads."""
+    def unreadable():
+        raise RuntimeError("settings defect")
+
+    monkeypatch.setattr(engine_module, "registered", lambda: SimpleNamespace(db_url=unreadable))
+
+
+# Every step of the wrappers' set-up that can fail, in the order it runs, with
+# the one warning it logs. One row per statement inside the `try`, so moving
+# any of them out of the guard is a red test.
+STORAGE_FAULTS = {
+    "engine": (
+        _module_gone("src.call_log.engine", db_package),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "<message withheld: the redactor could not be loaded>; "
+        "the import named src.call_log.engine).",
+    ),
+    "recorder": (
+        _module_gone("src.call_log.capture.recorder", capture_package),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.call_log.capture.recorder halted; None in sys.modules).",
+    ),
+    "context": (
+        _module_gone("src.call_log.capture.context"),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.call_log.capture.context halted; None in sys.modules).",
+    ),
+    "models": (
+        _module_gone("src.call_log.models"),
+        "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        "import of src.call_log.models halted; None in sys.modules).",
+    ),
+    "gate": (
+        _gate_raises,
+        "Call log: setting up a model call's row failed (RuntimeError: "
+        "<message withheld: DB_URL unreadable, so it cannot be redacted>).",
+    ),
+}
+
+
+@pytest.fixture(params=list(STORAGE_FAULTS))
+def broken(request, wrapper, monkeypatch, caplog):
+    """
+    ``wrapper`` with one step of its storage set-up broken, on a log that is
+    otherwise **on**: with the gate shut, "nothing was written" would hold
+    whatever the wrapper did.
+    """
+    inject, warning = STORAGE_FAULTS[request.param]
+    inject(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+
+    def said():
+        return [(r.levelname, r.getMessage()) for r in caplog.records
+                if r.name.startswith("src.")]
+
+    return SimpleNamespace(call=wrapper.call, rows=wrapper.rows, warning=warning, said=said)
+
+
+def test_a_broken_storage_layer_costs_the_row_and_not_the_call(broken):
+    """
+    A logging failure never fails a judged call and is never silent (#491).
+    Before, the wrapper raised this failure in place of calling the model.
+    Unlogged means no call context either, as with the log off.
+    """
+    parsed = _Parsed()
+    runnable = _FakeRunnable(a_payload(parsed=parsed))
+
+    result = broken.call(runnable)
+
+    assert result.value is parsed
+    assert result.cost == 3.235e-05
+    assert runnable.seen_context is None
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+def test_a_call_that_raises_on_a_broken_storage_layer_raises_its_own_exception(broken):
+    """
+    The trap in the guard: a handler that names ``CallStatus`` before asking
+    whether the log is on raises ``UnboundLocalError`` here, in place of the
+    model's own failure. ``__context__`` is empty, so the traceback does not
+    present the log's failure as the call's cause.
+    """
+    raised = ConnectionError("reset by peer")
+
+    with pytest.raises(BaseException) as caught:
+        broken.call(_FakeRunnable(raises=raised))
+
+    assert caught.value is raised
+    assert raised.__context__ is None
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+@pytest.mark.parametrize(
+    ("payload", "message", "cost"),
+    [
+        (
+            None,
+            "the model returned no output at all. [no generation id was reported, "
+            "so this call cannot be matched against the provider's console; "
+            "cost not reported]",
+            None,
+        ),
+        (
+            a_payload(raw=a_message(content="I cannot answer that."),
+                      parsing_error="not valid JSON"),
+            "the model's output would not coerce into its schema ('not valid JSON'). "
+            "It returned: I cannot answer that.. "
+            "[generation gen-1787636121-eAEcEp3BID10rZPfqZgv; cost $0.000032]",
+            3.235e-05,
+        ),
+    ],
+    ids=["nothing", "prose"],
+)
+def test_an_unparseable_response_on_a_broken_storage_layer_raises_as_with_the_log_off(
+    broken, payload, message, cost
+):
+    """The second handler, which names a status of its own and has the same trap."""
+    with pytest.raises(LlmResponseError) as caught:
+        broken.call(_FakeRunnable(payload))
+
+    assert str(caught.value) == message
+    assert caught.value.cost == cost
+    assert broken.rows == []
+    assert broken.said() == [("WARNING", broken.warning)]
+
+
+def test_every_call_that_loses_its_row_says_so(wrapper, monkeypatch, caplog):
+    """
+    One warning per call and not per process: the ledger may be the module that
+    failed to import, so nothing counts these, and a warning that fell silent
+    after the first would leave the size of the loss unstated.
+    """
+    _gate_raises(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
+        wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+        wrapper.call(_FakeRunnable(a_payload(parsed=_Parsed())))
+
+    assert [r.getMessage() for r in caplog.records] == [STORAGE_FAULTS["gate"][1]] * 2
+
+
+class _StorageDefect(Exception):
+    """
+    Derived from ``Exception`` and nothing narrower, so a guard that lists the
+    failures it expects lets this through whatever the list holds.
+    """
+
+
+class _ModuleThatRaises(ModuleType):
+    """
+    A module that raises when ``wanted`` is imported from it. Only then: pytest
+    reads other attributes off loaded modules, and an interrupt raised at one of
+    those ends the session instead of failing a test.
+    """
+
+    def __init__(self, name, wanted, exc):
+        super().__init__(name)
+        self._wanted, self._exc = wanted, exc
+
+    def __getattr__(self, attribute):
+        if attribute == self._wanted:
+            raise self._exc
+        raise AttributeError(attribute)
+
+
+# What each import statement of the set-up reads first, and from which module.
+IMPORTED = {
+    "engine": ("src.call_log", "engine"),
+    "recorder": ("src.call_log.capture", "recorder"),
+    "context": ("src.call_log.capture.context", "call_context"),
+    "models": ("src.call_log.models", "CallStatus"),
+}
+
+
+def _step_raises(monkeypatch, step, exc):
+    """
+    Make one step of the wrappers' set-up raise ``exc``: an import, or the gate.
+    The gate is replaced whole, not broken through ``get_settings`` as
+    ``_gate_raises`` does: the redactor reads the settings too, so an interrupt
+    planted there is raised a second time by the warning, and a guard that
+    swallowed the first would pass.
+    """
+    if step == "gate":
+        def raising():
+            raise exc
+
+        monkeypatch.setattr(engine_module, "is_enabled", raising)
+    else:
+        module, wanted = IMPORTED[step]
+        monkeypatch.setitem(sys.modules, module, _ModuleThatRaises(module, wanted, exc))
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_a_set_up_failure_of_any_class_costs_the_row_and_not_the_call(
+    wrapper, monkeypatch, caplog, step
+):
+    """
+    ``STORAGE_FAULTS`` raises two classes, and a guard narrowed to those two
+    passed every test over it (#491's review, round 1). It let through the
+    likeliest gate failure, a setting that does not validate, which is a
+    ``ValueError``. Every step, because a guard split in two can be right about
+    the gate and narrow about the imports.
+    """
+    _step_raises(monkeypatch, step, _StorageDefect("a defect"))
+    parsed = _Parsed()
+
+    with caplog.at_level(logging.WARNING, logger="src.call_log.run"):
+        result = wrapper.call(_FakeRunnable(a_payload(parsed=parsed)))
+
+    assert result.value is parsed
+    assert wrapper.rows == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Call log: setting up a model call's row failed (_StorageDefect: a defect)."
+    ]
+
+
+@pytest.mark.parametrize("step", ["engine", "recorder", "context", "models", "gate"])
+def test_an_interrupt_during_the_set_up_is_not_taken_for_a_storage_failure(
+    wrapper, monkeypatch, step
+):
+    """
+    The guard is for ``Exception``: a Ctrl-C while the storage layer loads, or
+    while the gate is asked, stops the run.
+    """
+    _step_raises(monkeypatch, step, KeyboardInterrupt())
+    runnable = _FakeRunnable(a_payload(parsed=_Parsed()))
+
+    with pytest.raises(KeyboardInterrupt):
+        wrapper.call(runnable)
+
+    assert runnable.seen_context == "not invoked"
+
+
+@pytest.mark.parametrize("module", ["sqlalchemy", "src.call_log.repos.ledger"])
+def test_the_measured_breakages_reach_neither_the_import_nor_the_call(module):
+    """
+    The two modes #491 was measured in, in a fresh interpreter, where the
+    storage layer has never been loaded and so fails the way a broken install
+    does. Importing the module succeeds, because nothing it imports at module
+    level reaches the storage layer; then each wrapper returns the model's
+    answer and re-raises the model's exception, warning once per call.
+    """
+    probe = f"""
+import sys
+sys.modules[{module!r}] = None
+import src.call_log.call as call
+print("imported")
+import asyncio
+
+class Model:
+    def invoke(self, prompt):
+        if prompt == "raise":
+            raise ConnectionError("reset by peer")
+        return {{"raw": None, "parsed": "the answer", "parsing_error": None}}
+    async def ainvoke(self, prompt):
+        return self.invoke(prompt)
+
+def run(prompt, flavour):
+    if flavour == "sync":
+        return call.llm_call_sync(Model(), prompt, model_params={{}})
+    return asyncio.run(call.llm_call(Model(), prompt, model_params={{}}))
+
+for flavour in ("async", "sync"):
+    print(run("answer", flavour).value)
+    try:
+        run("raise", flavour)
+    except Exception as exc:
+        print(repr(exc))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        # No database to reach, whatever this machine's `.env` holds.
+        env={**os.environ, "DB_URL": ""},
+        capture_output=True, text=True,
+    )
+
+    assert result.stdout.splitlines() == [
+        "imported",
+        "the answer", "ConnectionError('reset by peer')",
+        "the answer", "ConnectionError('reset by peer')",
+    ], result.stderr
+    said = result.stderr.splitlines()
+    assert len(said) == 4, result.stderr
+    assert all(
+        line.startswith(
+            "Call log: setting up a model call's row failed (ModuleNotFoundError: "
+        )
+        and module in line
+        for line in said
+    ), result.stderr
+
+
+# --------------------------------------------------------------------------
+# A write cut short (#393): counted once, and the interrupt propagates
+# --------------------------------------------------------------------------
+
+
+# What interrupts each path. A cancellation can only reach the async one; a
+# Ctrl-C reaches either. The name is the literal the ledger must file it under.
+INTERRUPTS = [
+    pytest.param("async", asyncio.CancelledError, "CancelledError", id="async-cancelled"),
+    pytest.param("async", KeyboardInterrupt, "KeyboardInterrupt", id="async-ctrl-c"),
+    pytest.param("sync", KeyboardInterrupt, "KeyboardInterrupt", id="sync-ctrl-c"),
+]
+
+
+def _outcome(call):
+    """
+    ``(result, raised)`` of ``call``, one of them ``None``. Caught inside the
+    loop, because ``asyncio.run`` replaces a cancellation or a Ctrl-C with an
+    exception of its own making, and these tests ask for **the same object**.
+    """
+    async def main():
+        try:
+            result = call()
+            if inspect.isawaitable(result):
+                result = await result
+        except BaseException as exc:  # noqa: BLE001 — the test's own question
+            return None, exc
+        return result, None
+
+    return asyncio.run(main())
+
+
+def _fake_repository(monkeypatch, flavour, *, run=True, call=True):
+    """
+    Replace the flavour's repository with one whose two writes answer ``run``
+    and ``call``, raising an answer that is an exception. Returns what was
+    asked of it, in order.
+    """
+    asked = []
+
+    def answer(name, outcome):
+        asked.append(name)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    class FakeAsyncLog:
+        async def record_run(self, row):
+            return answer("run", run)
+
+        async def record_call(self, row):
+            return answer("call", call)
+
+    class FakeSyncLog:
+        def record_run(self, row):
+            return answer("run", run)
+
+        def record_call(self, row):
+            return answer("call", call)
+
+    if flavour == "async":
+        monkeypatch.setattr(recorder, "AsyncCallLog", FakeAsyncLog)
+    else:
+        monkeypatch.setattr(recorder, "SyncCallLog", FakeSyncLog)
+    return asked
+
+
+_RECORDERS = {"async": recorder.record_call, "sync": recorder.record_call_sync}
+
+
+def _a_real_repository_that_raises(monkeypatch, flavour, exc):
+    """The real repository, over a connection whose ``execute`` raises ``exc``."""
+    class Connection:
+        def execution_options(self, **options):
+            return self
+
+        def execute(self, statement):
+            raise exc
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    class AsyncConnection:
+        async def execution_options(self, **options):
+            return self
+
+        async def execute(self, statement):
+            raise exc
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    connection = {"async": AsyncConnection, "sync": Connection}[flavour]
+    monkeypatch.setattr(
+        engine_module, f"get_{flavour}_engine", lambda: SimpleNamespace(connect=connection)
+    )
+
+
+def _writes_said_lost(caplog):
+    """The ledger's warnings, up to the target: which row each one names."""
+    return [
+        r.getMessage().partition(" at ")[0]
+        for r in caplog.records if r.name == "src.call_log.repos.ledger"
+    ]
+
+
+@pytest.fixture
+def gate_open(monkeypatch):
+    """The log enabled, on a URL nothing here connects to."""
+    monkeypatch.setattr(engine_module, "_under_pytest", lambda: False)
+    monkeypatch.setattr(
+        engine_module, "registered",
+        lambda: SimpleNamespace(db_url=lambda: "postgresql://h/d"),
+    )
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupted_call_write_is_counted_and_the_interrupt_propagates(
+    monkeypatch, fake_run, caplog, flavour, interrupt, name,
+):
+    """
+    The repository absorbs an ``Exception`` and nothing wider, so this passed
+    it uncounted, and with no other write the report said none was attempted.
+    """
+    raised = interrupt()
+    asked = _fake_repository(monkeypatch, flavour, call=raised)
+
+    with caplog.at_level(logging.WARNING):
+        _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    assert asked == ["run", "call"]
+    assert _writes_said_lost(caplog) == ["Call log write failed (call)"]
+    assert LEDGER.failed == 1
+    assert LEDGER.failures == {name: 1}
+    assert LEDGER.report() == f"Call log: 0 of 1 writes landed; 1 failed (1× {name})."
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupted_run_open_is_counted_once_and_the_call_is_not_tried(
+    monkeypatch, fake_run, caplog, flavour, interrupt, name,
+):
+    """Named a call, the row that was being written: the run is opened again later."""
+    raised = interrupt()
+    asked = _fake_repository(monkeypatch, flavour, run=raised)
+
+    with caplog.at_level(logging.WARNING):
+        _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    assert asked == ["run"]
+    assert _writes_said_lost(caplog) == ["Call log write failed (call)"]
+    assert context_module.RUN.written is False
+    assert LEDGER.report() == f"Call log: 0 of 1 writes landed; 1 failed (1× {name})."
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_an_interrupt_while_a_failed_call_is_logged_carries_the_original(
+    monkeypatch, fake_run, gate_open, flavour, interrupt, name,
+):
+    """
+    The case #393 was filed on: a cancelled call is being logged when a second
+    interrupt lands. The caller gets the second, with the first as its context
+    and shown in its traceback, which a ``raise … from`` would replace or hide.
+    """
+    first, second = interrupt("first"), interrupt("second")
+    _fake_repository(monkeypatch, flavour, call=second)
+    runnable = _FakeRunnable(raises=first)
+    call = {"async": llm_call, "sync": llm_call_sync}[flavour]
+
+    _, caught = _outcome(
+        lambda: call(runnable, "the prompt", model_params=MODEL_PARAMS, stage="A2")
+    )
+
+    assert caught is second
+    assert caught.__context__ is first
+    assert caught.__suppress_context__ is False
+    assert LEDGER.failures == {name: 1}
+
+
+def test_a_deadline_that_fires_during_the_write_is_still_a_timeout(
+    monkeypatch, fake_run, gate_open,
+):
+    """
+    ``asyncio.timeout`` turns its own cancellation back into ``TimeoutError``
+    only if what arrives is a cancellation. The task's count of cancellations is
+    read as well, because the ``TimeoutError`` alone cannot show an extra
+    ``uncancel()``: that one loses a second cancellation pending beside the
+    deadline's, and a lone deadline still times out. That it is the same object
+    is the identity tests' to pin.
+    """
+    class SlowLog:
+        async def record_run(self, row):
+            return True
+
+        async def record_call(self, row):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(recorder, "AsyncCallLog", SlowLog)
+
+    pending = []
+
+    async def run():
+        async with asyncio.timeout(0.05):
+            try:
+                await llm_call(
+                    _FakeRunnable(a_payload(parsed=_Parsed())), "the prompt",
+                    model_params=MODEL_PARAMS, stage="A2",
+                )
+            except asyncio.CancelledError:
+                pending.append(asyncio.current_task().cancelling())
+                raise
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+
+    assert pending == [1]
+    assert LEDGER.failures == {"CancelledError": 1}
+
+
+@pytest.mark.parametrize(("flavour", "interrupt", "name"), INTERRUPTS)
+def test_a_count_that_fails_does_not_replace_the_interrupt(
+    monkeypatch, fake_run, caplog, flavour, interrupt, name,
+):
+    """
+    A cancellation that arrives above as an ``OSError`` is one nobody honours.
+    The loss is logged by type, and the message that could quote a secret is not.
+    """
+    raised = interrupt()
+    _fake_repository(monkeypatch, flavour, call=raised)
+    # Built here, because the log quotes the source line that raises.
+    fault = OSError("a secret")
+
+    def broken(self, exc, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(WriteLedger, "record_failed", broken)
+
+    with caplog.at_level(logging.ERROR):
+        _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    (record,) = caplog.records
+    assert record.getMessage().startswith(
+        f"Call log: a call was lost ({name}) and could not be counted (OSError), at:\n"
+    )
+    assert "a secret" not in caplog.text
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_ordinary_write_failure_is_counted_once_and_not_raised(
+    monkeypatch, fake_run, gate_open, flavour,
+):
+    """
+    The real repository, over a connection whose ``execute`` raises: it counts
+    an ``Exception`` itself, so a recorder that counted it too would say 2.
+    """
+    _a_real_repository_that_raises(monkeypatch, flavour, OSError("reset by peer"))
+    context_module.RUN.written = True
+
+    result, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert (result, caught) == (False, None)
+    assert LEDGER.failures == {"OSError": 1}
+    assert LEDGER.failed == 1
+
+
+@pytest.mark.parametrize("run_written", [False, True], ids=["run-row", "call-row"])
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ctrl_c_while_a_failed_row_is_being_counted_is_counted_on_top_of_it(
+    monkeypatch, fake_run, gate_open, flavour, run_written,
+):
+    """
+    A known miscount, pinned as it is and not as it should be (#550): one
+    write, and two in the report. The repository has counted the failure when
+    the Ctrl-C lands in the warning that says so, and the recorder cannot see
+    that. A fix changes this test's literal.
+    """
+    _a_real_repository_that_raises(monkeypatch, flavour, OSError("reset by peer"))
+    context_module.RUN.written = run_written
+    raised, said = KeyboardInterrupt(), []
+
+    def interrupted_once(message, *args, **kwargs):
+        said.append(message)
+        if len(said) == 1:
+            raise raised
+
+    monkeypatch.setattr(ledger_module.logger, "warning", interrupted_once)
+
+    _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is raised
+    assert LEDGER.report() == (
+        "Call log: 0 of 2 writes landed; 2 failed (1× KeyboardInterrupt, 1× OSError)."
+    )
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_a_ctrl_c_while_the_row_is_being_built_is_counted_nowhere(
+    monkeypatch, fake_run, gate_open, flavour,
+):
+    """
+    The other known miscount, also pinned as it is: the call was made, and has
+    neither a row nor a count. The write had not begun, so the recorder's net
+    was not yet entered. The failure being logged is still the context.
+    """
+    first, raised = OSError("reset by peer"), KeyboardInterrupt()
+    asked = _fake_repository(monkeypatch, flavour)
+
+    def interrupted(**kwargs):
+        raise raised
+
+    monkeypatch.setattr(recorder, "build_call_row", interrupted)
+    call = {"async": llm_call, "sync": llm_call_sync}[flavour]
+
+    _, caught = _outcome(
+        lambda: call(_FakeRunnable(raises=first), "the prompt", model_params=MODEL_PARAMS)
+    )
+
+    assert caught is raised
+    assert caught.__context__ is first
+    assert asked == []
+    assert LEDGER.attempted == 0
+
+
+@pytest.mark.parametrize("flavour", ["async", "sync"])
+def test_an_exception_that_escapes_the_repository_is_neither_counted_nor_absorbed_here(
+    monkeypatch, fake_run, flavour,
+):
+    """
+    Only an interrupt is this net's. The repository counts every ``Exception``
+    it takes, so one arriving here is a defect, and goes on as it always did.
+    """
+    defect = RuntimeError("repository defect")
+    _fake_repository(monkeypatch, flavour, call=defect)
+
+    _, caught = _outcome(lambda: _RECORDERS[flavour](build()))
+
+    assert caught is defect
+    assert LEDGER.attempted == 0

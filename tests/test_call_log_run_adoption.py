@@ -27,7 +27,7 @@ same reason. Every other computation over the trees at import is held to the
 same "never": ``_read_the_tree`` is the one function that computes anything
 over the trees at import, and ``_send_patchers`` reports a file it cannot read
 as an error too (#494 review round 4, N11). The other import-time computation,
-``_ASYNCIO_MODULES``, reads the installed asyncio and not the tree. ``tests/test_db_pin_read.py`` still runs ``git`` at import, a
+``_ASYNCIO_MODULES``, reads the installed asyncio and not the tree. ``tests/test_log_analysis_pin_read.py`` still runs ``git`` at import, a
 recorded trade of #444's, so a git-less ``pytest tests/`` still stops there.
 
 **Which seam is derived too**: a file that calls ``asyncio.run`` runs a loop and
@@ -41,7 +41,7 @@ the literal ``asyncio.run(...)``, through the name ``asyncio``, is read as a
 loop; a file that ran one through ``from asyncio import run``, an alias,
 ``run_until_complete`` or ``anyio.run`` used to be read as sync, told to
 ``with call_log_run_sync()``, and passed — and the sync seam cannot dispose an
-async engine built on that loop (``src/call_log_run.py``). The classifier now
+async engine built on that loop (``src/call_log/run.py``). The classifier now
 has a third answer. A file is *unrecognised* when it imports ``asyncio`` under
 an alias, imports anything ``from asyncio``, imports ``anyio``, ``trio`` or
 ``uvloop``; names ``run_until_complete``, ``run_forever`` or ``Runner``, or
@@ -213,7 +213,7 @@ that file, unless a second seam elsewhere in it calls into the file.
 **A probe that wraps ``send`` says which side of the seam's patch it wants.**
 The seam's patch is installed before ``main()``, so it sits inside any wrapper
 a probe puts on ``httpx``'s ``send``: right for a fault injector, wrong for a
-probe that measures the wire (``src/call_log_run.py`` has the measurement). So
+probe that measures the wire (``src/call_log/run.py`` has the measurement). So
 a file that writes ``send`` must pass ``capture_attempts=`` to its seam
 explicitly — the default is not a decision anybody made — and which files say
 ``False`` is pinned as a literal, because that set is the decision.

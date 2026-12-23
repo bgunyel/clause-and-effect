@@ -4634,3 +4634,245 @@ the share's level.
 **Written before the first acquisition call**, with zero provider-attributed rows
 in hand. This file is carried by a commit, and that commit can be ordered
 against the commit of any acquisition row, as with the rest of this document.
+
+---
+
+# Amendment — an unknown regime in the control's family withholds its verdict
+
+| | |
+|---|---|
+| amended | 2026-12-18 |
+| branch | `dev-09` |
+| commit at amendment | `3af84fdb4db9` |
+| decided in | [#477 — Positive control gives a verdict over a family the pin read would refuse for an unknown regime](https://github.com/bgunyel/clause-and-effect/issues/477) |
+| written by | [#477](https://github.com/bgunyel/clause-and-effect/issues/477) |
+| amends | the second and third rows of [§8](#8-what-each-outcome-means-registered-in-advance)'s outcome table, *agrees in rank and direction* and *disagrees* |
+| status of the data | no acquisition is on record, and no acquisition row has been read by this repository's code. What was checked, and what was not, is under *Verified against* |
+
+**This is an amendment, not a registration**, under the guard in [§The two kinds
+of append](#the-two-kinds-of-append). §8 gives the control a verdict whenever
+the invariants pass and the reproduction agrees or disagrees. After this
+amendment some of those cases have no verdict, so both rows would have meant
+something different, and they owe old values. The new outcome is a row §8 did
+not have, but it takes its cases from those two.
+
+**An unknown regime**, as used here, is an OpenRouter attempt whose routing
+request cannot be read, or whose request carries an empty `only`. What
+OpenRouter does with an empty `only` has not been observed. A request that can
+be read and is neither organic nor a measurement pin is *another routing*, and
+not an unknown regime. **The control's family** is every attempt in the runs the
+control is given, for its `(model, channel)`, whichever provider served it.
+
+**What stands unamended**, each with its reason:
+
+- **§6, both checks and their order.** The control still reads the invariants
+  first, and broken attribution is still reported as broken, whatever the
+  family's regimes are.
+- **§6's *"A reproduction that fails after the invariants pass then has one
+  surviving explanation by elimination, rather than by argument."*** An
+  unread routing request was a second explanation. After this amendment a
+  family that holds one gives no failed reproduction, so the sentence holds of
+  every failure the control does report.
+- **§7, whole.** The expected output, agreement in rank and direction only, the
+  unpinned acquisition and the scope of what a pass buys do not move. No rate
+  changes: an unknown regime was in no rate before this amendment, and is in
+  none after it.
+- **§8's first row, *"Invariants fail"*, its fourth, *"Parasail never appears in
+  the acquisition"*, and the two paragraphs below the table.** Both outcomes
+  are read before the new one, so neither loses a case to it. The new outcome
+  follows the reason the first paragraph gives for *not run*: a control must not
+  be quietly counted as a pass.
+- **The meanings in the second and third rows.** What an agreement licenses, and
+  what a disagreement records, are as §8 wrote them. What changes is when each
+  is reached.
+- **The earlier appends that say §8's outcome table stands.** Each is true as
+  history.
+
+Everything else in this entry stands, as the latest append left it.
+
+## The old value
+
+§8's second and third rows, verbatim:
+
+> | Invariants pass, reproduction agrees in rank and direction | The log resolves provider attribution well enough for the pin query. Nothing is concluded about the bypass count, cost reconciliation, joint refusal, or difficulty. |
+> | Invariants pass, reproduction disagrees | **"The 2026-08-25 finding does not reproduce at n=X."** An appended finding, recorded as it stands. It is **not** a licence to keep debugging until the log agrees. |
+
+The words that change are the first cell of each. Neither says what happens when
+the family holds an attempt whose regime is unknown. As built, such an attempt
+was left out of the rates and counted beside the verdict, and the verdict was
+given.
+
+## The new value
+
+The two rows now read, and a fifth row joins the table:
+
+> | outcome | registered meaning |
+> |---|---|
+> | Invariants pass, no attempt in the control's family is of an unknown regime, reproduction agrees in rank and direction | The log resolves provider attribution well enough for the pin query. Nothing is concluded about the bypass count, cost reconciliation, joint refusal, or difficulty. |
+> | Invariants pass, no attempt in the control's family is of an unknown regime, reproduction disagrees | **"The 2026-08-25 finding does not reproduce at n=X."** An appended finding, recorded as it stands. It is **not** a licence to keep debugging until the log agrees. |
+> | Invariants pass, an organic call ended on every named provider, and at least one attempt in the control's family is of an unknown regime | **Regime unknown** — the verdict is withheld. The control neither agrees nor disagrees, and nothing is concluded about attribution or about any provider. The rates and the count of unknown-regime attempts are printed, so a reader can see what was withheld and why. |
+
+- **It is read last.** It replaces only *agrees* and *disagrees*. Broken
+  attribution, attribution that could not be checked, and *not run* are each
+  reported as before when an unknown regime is present too.
+- **One attempt is enough, and any provider's counts**, a provider outside the
+  comparison included.
+- **Another routing decides nothing.** It is counted beside the outcome, as
+  before. Its request was read, and it was read as a different condition.
+
+**The trade, recorded.** An unknown-regime attempt that a provider outside the
+comparison served withholds the verdict, though it could not have changed the
+rates. What is given up is a verdict that such a stray row does not touch.
+
+## The reason
+
+**The rows left out can decide the verdict, in either direction.** The control
+compares rank and direction only. An attempt whose request cannot be read may
+have been organic, and then its call belonged in a rate. Measured at
+`3af84fdb4db9` on constructed rows, not on data, each family beside a planted
+pin that agrees. Rates are failed calls of all calls:
+
+| organic rates | unknown-regime rows | verdict before this amendment | verdict had those rows been organic |
+|---|---|---|---|
+| Parasail 2/4, Venice 0/4, CoreWeave 0/4 | 1 clean, served by Parasail | agrees | agrees |
+| Parasail 0/4, Venice 0/4, CoreWeave 0/4 | 1 failure, served by Parasail | disagrees | agrees |
+| Parasail 1/4, Venice 0/4, CoreWeave 0/4 | 2 failures, served by CoreWeave | agrees | disagrees |
+| Parasail 2/4, Venice 0/4, CoreWeave 0/4 | 1 clean, served by Baidu | agrees | agrees |
+
+So a verdict beside such a row rests on an assumption about a request nobody
+could read. The second line would have recorded a false *"does not reproduce"*,
+and the third a false agreement.
+
+**The pin read already refuses.** One unknown-regime attempt in a family makes
+every pin read of that family inadmissible. The control is what licenses the pin
+query, so it should not pass where the pin read may not.
+
+**Why the scope is the family and not the named providers.** It is the pin
+read's scope, so the two reads agree on consequence as well as on
+classification. The cost is the trade above.
+
+One alternative is not taken: **keep the verdict, and report the count beside
+it.** #477 rejected it. The verdict is what gets quoted, and a count beside it
+does not say that the verdict could be the other one.
+
+**Not decided here.**
+
+- **What follows a withheld verdict**, whether a new acquisition or something
+  else. §8 does not say it for *not run* either.
+- **Attempts the control cannot see**, those made outside a wrapper and those
+  whose call row never landed.
+  [#540](https://github.com/bgunyel/clause-and-effect/issues/540) holds them.
+- **What OpenRouter does with an empty `only`.** If it is observed, an empty
+  `only` may stop being an unknown regime.
+
+**Verified against.** This amendment does not repeat the earlier appends' row on
+the status of the data. They said `record_attempt` had no caller in `src/`, and
+since `636cc05` (2026-11-30) the socket patch calls it. So ordinary runs may
+have written `llm_attempt` rows. The table was not queried for this amendment,
+and no claim is made about what it holds. What was checked, at `3af84fdb4db9`:
+in `src/` and `scripts/`, nothing calls either repository's `positive_control`
+or builds a pin declaration, and a search of the history of every ref in the
+clone found no commit there that did. No report in `docs/eval-reports/`, no
+dev-log entry and no issue was found that records an acquisition. A read made by
+hand, outside the repository, would not show in any of these.
+
+**Written before any acquisition row is read**, as #477 requires, and before the
+code that implements it. This file is carried by a commit, and that commit can
+be ordered against the commit of any acquisition row, as with the rest of this
+document.
+
+**Corrections to this amendment, 2026-12-18**, found in review of the branch that
+carries it, before it was merged. This file is append-only, so the text above is
+left as written and these four points correct it. None changes the new value.
+
+- **On §6's *"one surviving explanation by elimination"*.** The bullet under *What
+  stands* says the sentence now holds of every failure the control reports. That
+  claims too much. This amendment removes one other explanation, an unread
+  routing request. Attempts made outside a wrapper, and attempts whose call row
+  never landed, are still unseen by the control, and they can skew the
+  comparison too. [#540](https://github.com/bgunyel/clause-and-effect/issues/540)
+  holds them. §6's sentence is not amended here.
+- **On the two verdicts called false.** *The reason* says the table's second line
+  *"would have recorded a false"* disagreement and its third *"a false
+  agreement"*. Each is false only if those rows were organic, as the table's last
+  column supposes. Whether they were is what nobody can know, and that is why
+  the verdict is withheld.
+- **On *"Written before any acquisition row is read"*.** That is inferred from what
+  *Verified against* lists, and was not observed. Nothing checked there would
+  show a read made by hand.
+- **On the new row's *"an organic call ended on every named provider"*.** This
+  describes the control as built, which reports *not run* when any named provider
+  ended no organic call. §8's fourth row names only Parasail. The wider reading
+  came with the control, not with this amendment, and it is not registered here
+  either.
+
+**A fifth correction, 2026-12-18**, found in review of the pull request that
+carries this amendment, before it was merged. It does not change the new value
+either.
+
+- **On *"The trade, recorded"*.** It names only an attempt that a provider outside
+  the comparison served. The cost is wider. A rate counts a call under the
+  provider that served its last attempt, so no unknown-regime call that ended
+  elsewhere could have changed the rates, and each one withholds the verdict all
+  the same. That includes a call whose last attempt no provider served, as after
+  a transport failure or a timeout. The new value already covers these: the
+  control's family is every attempt, whichever provider served it, and one is
+  enough.
+
+---
+
+# Correction, 2026-12-22 — why the gate reads `http_status`, after #383
+
+This changes no rule, threshold, count or bucket. It corrects a reason given
+under R-g, in *Why the gate reads `http_status` and not `llm_call.status`*. The
+file is append-only, so the text there is left as written.
+
+**The old text.** *"No timeout the stack raises is a `TimeoutError` (#383), so
+every real timeout is logged as `TRANSPORT_PROBLEM` and `CallStatus.TIMEOUT` is
+unreachable."*
+
+**What holds now.** [#383](https://github.com/bgunyel/clause-and-effect/issues/383)
+is fixed, and not by making `TIMEOUT` reachable. The status was retired. Every
+call that raised is logged as `TRANSPORT_PROBLEM`, a timeout included, and
+`llm_call.error_type` now holds the exception's full class name, as
+`llm_attempt.error_type` already did. Whether that name is a timeout, a
+cancellation or anything else is decided when the row is read, by
+`failure_kind` in `src/db/error_types.py`.
+
+**Why the gate is unaffected.** Its conclusion stands, on the reason the same
+paragraph gives last: R-g's *no response* bucket is defined on the attempt row's
+null `http_status`, which does not depend on how the exception was classified.
+`llm_call.status` still cannot say that a call timed out, now by design. The
+gate does not call `failure_kind`, and a cancellation is not declared to be a
+timeout here either.
+
+**Verified against.** The code on the branch that fixes #383. The call log's
+tables were not queried for this correction, and no claim is made about what
+they hold.
+
+**What kind of append this is, 2026-12-22**, added in review of the branch that
+carries the correction, before it was merged. The text above does not classify
+itself, and [§The two kinds of append](#the-two-kinds-of-append) allows no third
+kind.
+
+| | |
+|---|---|
+| amended | 2026-12-22 |
+| branch | `worktree-issue-383`, into `dev-09` |
+| decided in | [#383](https://github.com/bgunyel/clause-and-effect/issues/383) |
+| written by | [#383](https://github.com/bgunyel/clause-and-effect/issues/383) |
+| amends | the first sentence of *Why the gate reads `http_status` and not `llm_call.status`*, under R-g |
+| status of the data | no acquisition is on record. What was checked is below |
+
+**It is an amendment**, the less friendly of the two labels: a sentence already
+written means something different after it, and it owes an old value. *The old
+text* above is the old value, *What holds now* is the new one, and *Why the gate
+is unaffected* and the fix itself are the reason. It is a small amendment,
+because the sentence was a reason and not a rule. No number is read differently
+for it.
+
+**On the timing rule.** At `639ec81`, nothing in `src/` or `scripts/` calls
+either repository's `positive_control` or builds a pin declaration, and
+`docs/eval-reports/` and `docs/dev-log/` have gained no report or entry since
+the amendment of 2026-12-18, which found no acquisition on record. A read made
+by hand, outside the repository, would not show in either.

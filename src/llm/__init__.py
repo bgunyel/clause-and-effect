@@ -23,11 +23,9 @@ module             holds
 ``attribution``    the app attribution every OpenRouter request carries
                    (``APP_URL``, ``APP_TITLE``); two constants
 ``channels``       how a model is asked to return a schema; three constants
-``structured``     ``build_structured_llm``, ``StructuredPayload`` — the
+``structured``     ``build_structured_llm``, ``payload_from_tool_call`` — the
                    tier's only ``ai_common`` touchpoint, and its only
                    expensive import
-``call``           ``llm_call`` / ``llm_call_sync`` — invoke, time, log,
-                   unwrap; ``CallRecord``, ``LlmResponse``, ``sum_costs``
 =================  =========================================================
 
 **This file exports nothing**, for the reason
@@ -40,5 +38,6 @@ path::
 
     from src.llm.channels import JSON_SCHEMA
     from src.llm.structured import build_structured_llm
-    from src.llm.call import llm_call, sum_costs
+
+Invoking, timing and logging a call is the call log's, in :mod:`src.call_log.call`.
 """

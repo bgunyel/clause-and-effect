@@ -36,7 +36,7 @@ from typing import List, Tuple
 
 from scripts.probe_spend import format_spend
 from src.eval.sufficiency.stage_a2 import A2_INSTRUCTIONS, tag_claims
-from src.db.capture.context import with_case, without_deadline
+from src.call_log.capture.context import with_case, without_deadline
 from src.llm_config import get_llm_config
 from src.call_log_run import call_log_run
 

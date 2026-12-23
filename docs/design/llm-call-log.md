@@ -7,8 +7,8 @@
 >
 > | | |
 > |---|---|
-> | **Built** | the engines and the `DB_URL` gate (`src/db/engine.py`), the three tables at the map's column set (`src/db/models/`), Alembic and three revisions (`alembic.ini`, `migrations/`), the repository layer (`src/db/repos/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/db/capture/`), the async `llm_call()` wrapper (`src/llm/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/db/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log_run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/db/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
-> | **Applied** | two revisions of three, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance; the third, `9e4a467c0d21` (#467, the pending index's header arm), is **not applied**. Until it is, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 14 (rev-agent-467) and 17.4 (both statements), empty table, `enable_seqscan` off, the widened query read a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`; with `enable_seqscan` on, 17.4 read a `Seq Scan` (footer, 2026-12-07). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging #467 and applying the revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
+> | **Built** | the engines and the `DB_URL` gate (`src/call_log/engine.py`), the three tables at the map's column set (`src/call_log/models/`), Alembic and four revisions (`alembic.ini`, `migrations/`), the repository layer (`src/call_log/repos/`), the analysis over it (`src/log_analysis/`) with the descriptive acceptance reads (`reads.py`) and the pin read, positive control, acceptable set and failure rate against difficulty (`pin_read.py`), the pinned case text (`src/eval/pinned.py`), the contexts and the recorder (`src/call_log/capture/`), the async `llm_call()` wrapper (`src/call_log/call.py`), wired at all five judge stages, and its sync twin `llm_call_sync()` (#434), wired at the product path's one call (`Generator.generate()`, `stage='generate'`), the socket patch and its wire readers (`src/call_log/capture/socket_patch.py`, `response.py`, #432), tested over `httpx.MockTransport`, and the entry-point seam (`src/call_log/run.py`, #433) that installs it, finishes the run with `llm_run.seam_*` and logs the exit report, entered by all 27 entry points under `src/` and `scripts/`; case attribution (`with_case`, at all 15 judge and probe stage call sites, held by a scoped AST test) and the deadline declaration (`deadline_in_force`, declared by two coroutine wrappers — `without_deadline` at the root of all 11 judged entry points, and `with_deadline`, which imposes the bound too, at each of the 5 outer deadlines in scope — held by the same test), each with a register of judge calls that forgot it and an exit-report line (#435); the enrichment sweep (`src/call_log/sweep.py`, #436), one pass at every seam's normal exit and as the standalone command `src/scripts/enrichment_sweep.py`, tested over `httpx.MockTransport` and run once against a throwaway Postgres 17; no seamed run has yet been observed live, and no live row has been swept (*Known gaps*) |
+> | **Applied** | two revisions of four, `f5c1763874f3` and `6c0e1d2a9b47`, are live on the Supabase instance. The other two are **not applied**: `9e4a467c0d21` (#467, the pending index's header arm) and `b7d3e1a5c942` (#520, its 200), written 2026-12-23. Until both are, the sweep's widened query is correct on the live table, but its `WHERE` no longer implies the live index's predicate. The planner can still use that index, for the body-id arm alone: on a throwaway Postgres 17.4, empty table, the query as of #520 read `pending_enrichment` as a `BitmapOr` of `ix_llm_attempt_pending_enrichment` and `ix_llm_attempt_generation_id` (`generation_id IS NULL`), the whole rule rechecked in `Filter`, with `enable_seqscan` on and off; `newest_pending` read a `Seq Scan` with it on and the same `BitmapOr` with it off. `9e4a467c0d21`'s predicate alone gave the same plans (footer, 2026-12-23). Supabase's major version was not checked. Either plan reads in proportion to the table, not to pending rows: the `Seq Scan` reads every row, and the `BitmapOr`'s second arm reads every row with no body id, on every server and stamped or not. That is the cost of the window between merging a predicate change and applying its revision, and the case for applying it with the merge. The two live revisions hold three tables at the map's column set. **0 rows in all three when last counted**, 2026-11-30, after the second revision's apply, its `alembic check` and a read-only `EXPLAIN` (#431). That is a snapshot: every probe deleted its own rows, but a judged run with `DB_URL` set should now write `llm_run` and `llm_call` rows that nothing deletes — reasoned from the code, not yet observed live (*Known gaps*) |
 >
 > So the document is part description and part specification, and the two are
 > marked: a section describing code that exists names the file. Where the build
@@ -99,8 +99,8 @@ states and this document does not restate.
 
 The MiniMax table above has a second job under that registration: reproducing it
 from the log's own rows — in rank and direction, on terms the entry fixes — is the
-**positive control** for provider attribution. It is prospective, because
-`record_attempt` has no caller in `src/` yet.
+**positive control** for provider attribution. It is prospective: the read is
+built, and no acquisition for it to run over is on record.
 
 ### A second reason arrived on 2026-08-26
 
@@ -358,11 +358,12 @@ them. The same mechanism works unchanged on the synchronous product path.
 
 **An attempt row with a null call id is a feature, not a gap.** It means a
 request was made outside any wrapper — which is exactly the bypass that trap 8
-worries about, and this way the log reports it instead of missing it.
+worries about — or inside one whose own set-up failed (#491, §*Failure policy*),
+and this way the log reports it instead of missing it.
 
 ### The case is named by whoever iterates the inputs — `with_case`
 
-Built in `src/db/capture/context.py` (#435), on the decisions of
+Built in `src/call_log/capture/context.py` (#435), on the decisions of
 [#21](https://github.com/bgunyel/clause-and-effect/issues/21). The stage
 functions take a question and an answer, not a case id, so the case reaches
 `llm_call()` through a contextvar that the caller sets and the wrapper reads.
@@ -442,7 +443,7 @@ scope call `tag_claims` — which is accepted, because the static test names the
 
 ### One wrapper, at every call site
 
-`src/llm/call.py`. The five judge stages used to repeat the same two lines —
+`src/call_log/call.py`. The five judge stages used to repeat the same two lines —
 `build_judge_llm(...)` followed by
 `require_response(await llm.ainvoke(prompt), stage=...)`. The wrapper replaces
 both: it sets the context, invokes, times the invocation, writes the row, and
@@ -455,9 +456,14 @@ that both halves of the project can reach, together with everything else in that
 module that encoded a fact about LangChain and OpenRouter rather than about the
 judge: `build_structured_llm` (renamed — nothing about it judges),
 `StructuredPayload`, `payload_from_tool_call`, `sum_costs`, `CallRecord`,
-`LlmResponse`, and the classification of the four statuses.
+`LlmResponse`, and the classification of the three statuses.
 `src/eval/sufficiency/llm.py` is now an adapter holding the judge's vocabulary:
 `JudgeResponseError`, `StageResponse`, and the `stage=` labels.
+
+On 2026-12-23 the wrapper moved once more, into the log itself (#588): what
+invokes, times, logs and unwraps a call is `src/call_log/call.py`, with
+`StructuredPayload`, the shape it unwraps. What builds a model stayed in
+`src/llm/`.
 
 **Sequencing, and it is not the obvious one** — Bertan, 2026-08-26. Promoting
 code after it works is usually cheaper than promoting it during, but the socket
@@ -466,7 +472,7 @@ lifting afterwards would mean touching the patch too. The lift went first.
 
 The product path is **synchronous**: `generator.py` calls `.invoke()`, and
 `ComplianceAgent.ask()` is a sync method. So the wrapper has two entry points,
-`llm_call()` and `llm_call_sync()` (`src/llm/call.py`, #434), sharing one
+`llm_call()` and `llm_call_sync()` (`src/call_log/call.py`, #434), sharing one
 recording path — `recorder.build_call_row` for the row, and
 `recorder.record_call_sync` for the sync one's write. The two bodies differ only
 by `await` and the names it forces — `ainvoke` against `invoke`, `record_call`
@@ -678,7 +684,7 @@ log, not the condition.
 
 ### The entry-point seam
 
-**Built in `src/call_log_run.py`** (#433, decided on #12): `async with
+**Built in `src/call_log/run.py`** (#433, decided on #12): `async with
 call_log_run()` in an entry point that runs `asyncio.run`, `with
 call_log_run_sync()` in one that does not. It owns the run's lifecycle — a
 fresh run at entry, the finish at a normal exit — the patch install, the exit
@@ -689,33 +695,40 @@ first row was built, not when the seam was entered, and
 `finished_at - started_at` runs from the first model write to the normal exit;
 whatever `main()` did before it — loading data, the warm-up — is outside it.
 Stamping it at entry instead was considered and not done (#450 review round
-2): it would give the column two meanings, one on each side of the change. It sits beside `logging_setup.py` because logging is its only output
-channel, and every heavy import in it is deferred, so importing it costs the
+2): it would give the column two meanings, one on each side of the change.
+Every heavy import in it is deferred, so importing it costs the
 standard library.
 
-- **Enter.** `setup_logging()`; then, when the depth goes from 0 to 1,
+**Entry points import it through `src/call_log_run.py`** (#588), which calls
+`setup_logging()` and then enters the log's seam. Logging is the exit report's
+only channel, and configuring it is the application's to do, not the log's.
+
+- **Enter.** When the depth goes from 0 to 1,
   `reset_run()` and `reset_ledger()`, so a second lifecycle in one process
   starts fresh, and the gate `is_enabled()` is read. That set-up is guarded
   (#451): if an import, a reset or the gate raises, the seam logs one warning,
   *Call log: setting up the run failed (…)*, yields `False`, warms up and
   installs nothing and does nothing at exit — and the body runs, so an entry
   point that never calls a model does not depend on the storage layer
-  importing. One that does now fails at its first model call instead, after
-  whatever work came before it, because `llm_call` and `llm_call_sync` import
-  the same layer and ask the same gate unguarded (#491). Then the warm-up;
+  importing. One that does call a model runs too, unlogged while the fault
+  lasts: `llm_call` and `llm_call_sync` import the same layer and ask the same
+  gate behind the same guard (#491), so each call logs one warning, *Call log:
+  setting up a model call's row failed (…)*, and is made as with the log off. If
+  the fault clears mid-run, the calls after it are logged, under a run that no
+  exit finishes or reports (#562). After a set-up that worked, the warm-up;
   then `socket_patch.install()` **if
   `is_enabled()`**, unless the entry point passed `capture_attempts=False`
   because its own wrapper of `send` measures the wire: the patch would sit
   inside that wrapper, writing the metadata header and awaiting the attempt
-  row there (`src/call_log_run.py`'s module docstring has the measurement). An
+  row there (`src/call_log/run.py`'s module docstring has the measurement). An
   opt-out cannot take off a patch an earlier lifecycle in the same process
   installed, and warns instead. The install is never gated on the warm-up's result, which
   is false for *enabled but unreachable* too, so one transient failure at
   process start cannot leave a whole run uncaptured. With the log disabled the
   seam installs nothing and logs exactly one INFO line of its own, *Call log
   disabled (no DB_URL, or a test run) — capture not installed.*, and HTTP is
-  left as the caller made it. The logging it configured on entry is the
-  process's, though: root at INFO on stdout, so on an entry point that
+  left as the caller made it. The logging that `src/call_log_run.py` configured
+  on entry is the process's, though: root at INFO on stdout, so on an entry point that
   configured none of its own and `print`s its report, library INFO records —
   `httpx`'s line per request — land beside that report, enabled or not
   (`src/logging_setup.py`; open question 1 of #450). The exit sweep's own
@@ -726,21 +739,51 @@ standard library.
   went on, because nobody counted and a 0 would say somebody had (#450 review
   round 2). Then one pass of the enrichment sweep (§*The enrichment sweep*,
   #436), after `finish_run` so that a Ctrl-C during it still leaves a
-  finished run. Its fetches pass through the socket, so the exit report's
-  *passed through* counts them and the stamped `seam_unmatched` does not.
-- **`finally`.** Two INFO lines, `LEDGER.report()` and the seam counters' —
-  *Call log seam: N requests matched, M passed through, K attempt rows
-  written.*, with *J matched requests have no attempt row.* appended when K is
-  below N; when the patch never went on, *Call log seam: the socket patch was
-  not installed, so no request was counted and no attempt row written.* in
-  place of zeros — then the two forgotten-context registers' lines (#435),
-  each in one of three forms: *Call log: no judge call was made, so no case
-  was checked.*, *Call log: every judge call named its case (12 of 12).*, or
-  *Call log: 3 of 12 judge calls named no case (A2: 2, C: 1), written with a
-  null case_id.*; and the same three for the outer deadline, the last
-  ending *written as undeclared.* — then dispose.
-  Each step is guarded, so a failing report costs the report and not the
-  dispose. The registers are reset on entry with the run and the ledger.
+  finished run. An interrupt that lands in the finishing write, or in a read or
+  a write pass of the sweep, propagates and is in the exit report, counted once
+  (#526, §*Failure policy*, which says where that stops holding). Just before
+  the pass, `_mark_sweep()` snapshots the ledger
+  (`WriteLedger.snapshot()`) and the socket's passed-through count, so that
+  the exit report can state the sweep's work apart from the run's. The
+  sweep's fetches pass through the socket, but neither the stamped
+  `seam_unmatched` nor the exit report's *passed through* counts them. The
+  report gives them a clause of their own (below).
+- **`finally`.** The exit report, written by `_report()` at INFO, in this
+  order:
+  1. **The run's ledger line**, *Call log: …*. On a normal exit it is printed
+     from the snapshot taken before the exit sweep, so it holds the run's own
+     writes and reads and none of the sweep's. When no snapshot was taken, as
+     on an exit by exception, which does not sweep, the line is
+     `LEDGER.report()`, which then holds only the run's.
+  2. **The exit sweep's line**, the same report over what the ledger counted
+     since that snapshot (`WriteLedger.since()`), labelled with
+     `SWEEP_LEDGER_LABEL`: *Call log, the exit sweep: …*. It prints only when
+     there was a snapshot and the sweep attempted a write or a read of it
+     failed (#436's review round 5, C9; #440). A sweep whose reads all ran and
+     that wrote nothing prints no line.
+  3. **The seam counters' line**, *Call log seam: N requests matched, M passed
+     through, K attempt rows written.* *J matched requests have no attempt
+     row.* is appended when K is below N, and *The exit sweep's S fetches
+     passed through besides.* is appended when S is above zero. M is the run's
+     own passed-through count. On a normal exit it is the count at the
+     snapshot, which is the value `seam_unmatched` was stamped with, if
+     `finish_run` landed. A run row whose `finish_run` failed holds no stamped
+     value: the repository counts the failure in the ledger, and the sweep
+     runs all the same. With no snapshot it is the count at the report. S is
+     what was passed through after the snapshot, the sweep's fetches among
+     it. When the patch never went on, *Call log seam:
+     the socket patch was not installed, so no request was counted and no
+     attempt row written.* replaces the zeros.
+  4. **The two forgotten-context registers' lines** (#435), case attribution
+     first, then the outer deadline. Each takes one of three forms: *Call log:
+     no judge call was made, so no case was checked.*, *Call log: every judge
+     call named its case (12 of 12).*, or *Call log: 3 of 12 judge calls named
+     no case (A2: 2, C: 1), written with a null case_id.* The outer deadline
+     has the same three, and its last ends *written as undeclared.*
+
+  Then dispose. Each step is guarded, so a failing report costs the report
+  and not the dispose. The registers are reset on entry with the run and the
+  ledger.
 - **An exceptional exit is not finished.** The body's exception, `SystemExit`
   and `KeyboardInterrupt` included, skips `finish_run` and the sweep, still
   reports and disposes, and is re-raised. So an entry point calls `sys.exit`
@@ -804,7 +847,7 @@ reports itself.
 
 ### When `send` raises, and the deadline it raised under
 
-**The attempt half is built** in `src/db/capture/socket_patch.py`
+**The attempt half is built** in `src/call_log/capture/socket_patch.py`
 ([#432](https://github.com/bgunyel/clause-and-effect/issues/432)), to the
 specification [#385](https://github.com/bgunyel/clause-and-effect/issues/385)
 wrote from the decision taken in
@@ -825,8 +868,7 @@ deadline in force goes on the call.
    is a probe's `asyncio.wait_for`, which reaches the socket as
    `asyncio.CancelledError`, and that class is not an `Exception`. A handler on
    `Exception` would log the library's own timeouts and miss every outer-deadline
-   one. `llm_call()` already draws the line at the same place
-   (`src/llm/call.py:483`).
+   one. `llm_call()` already draws the line at the same place.
 2. **The original exception is re-raised unchanged.** That means a bare
    `raise`: never wrapped, never `raise … from`. The task's cancellation state is
    not touched either (no `uncancel()`), because `asyncio.timeout` turns a
@@ -834,17 +876,18 @@ deadline in force goes on the call.
    it left. Nothing above the socket can tell that the row was written.
 3. **A write failure never raises** (*Failure policy*). The repository catches,
    returns a bool, and counts itself in `LEDGER`. **Found while specifying:**
-   `WriteLedger` counts a write only as written or failed, and the repositories
-   catch `Exception`. So if a *second* `BaseException` arrives during the
-   roughly 47 ms insert, the write is counted nowhere. That second exception
-   could be a further cancellation or a Ctrl-C. The socket counts that case as a
+   `WriteLedger` counts a write only as written or failed, and the repositories'
+   `_write` catches `Exception`. So if a *second* `BaseException` arrives during
+   the roughly 47 ms insert, the repository does not count the write. That second
+   exception could be a further cancellation or a Ctrl-C. The socket counts that case as a
    failed write and lets the interrupting exception propagate, because
    swallowing a cancellation is worse than losing the row. The original
-   exception rides as its `__context__`. `llm_call()`'s own failure path has the
-   same gap:
-   [#393](https://github.com/bgunyel/clause-and-effect/issues/393).
+   exception rides as its `__context__`. `llm_call()`'s own failure path does the
+   same for the call row, in the recorder
+   ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)). §*Failure
+   policy* says where each kind of statement is counted.
 4. **What the row carries is every phase-1 column the request alone determines.**
-   - `call_id` comes from the contextvar, null outside a wrapper as for any
+   - `call_id` comes from the contextvar, null outside a call as for any
      attempt.
    - `seq`, `llm_server`, `started_at` and #26's `run_id` are recorded as on any
      attempt. `seq` is the call's own count of matched requests; outside a
@@ -879,10 +922,17 @@ deadline in force goes on the call.
    stored as the name and never classified at write time, on `served_provider`'s
    directionality argument: a mapping applied in a read can be revised, and one
    applied in a write cannot.
-   [#383](https://github.com/bgunyel/clause-and-effect/issues/383) shows how a
-   write-time classification fails silently: `llm_call.status` cannot hold
-   `TIMEOUT`, because no timeout the stack raises is a `TimeoutError`. The
-   column joins the `llm_attempt` table in
+   [#383](https://github.com/bgunyel/clause-and-effect/issues/383) showed how a
+   write-time classification fails silently: until 2026-12-22 the wrapper wrote
+   `llm_call.status` as `TIMEOUT` when the exception was a `TimeoutError`, and
+   no client timeout that reaches the wrapper from a call that does not stream
+   is one, so every real timeout was written as `TRANSPORT_PROBLEM`. The status
+   was retired, `llm_call.error_type` now follows this same rule through the
+   same function
+   (`src/call_log/error_types.py`, `qualified_name`), and `failure_kind` beside it
+   draws the distinction in a read. It keeps a library's timeout, a cancellation
+   and anything else apart, and does not say whether a cancellation counts as a
+   timeout. The column joins the `llm_attempt` table in
    [#24](https://github.com/bgunyel/clause-and-effect/issues/24)'s replacement,
    and rides the same migration.
 
@@ -903,13 +953,13 @@ the same way, with `read()` and `close()`. A caller that asked for
 headers say (`http_status`, `generation_id_header`) and no body column. Those
 nulls are *not read*, not *not reported*, and nothing on the row marks it as
 streamed; its `request_seconds` is the time to the headers. The generation
-endpoint holds most of what the body carried, under `generation_id_header`.
-The sweep does **not** fetch such a row: since
-[#467](https://github.com/bgunyel/clause-and-effect/issues/467) it falls back
-to the header id only on a row with `http_status` null, which is the raised
-body read this section is about, and a streamed row keeps its status. Widening
-the working set for a streaming caller is a new issue's decision. No caller
-streams today, and a streaming caller is the trigger for a marker column
+record holds most of what the body carried, and the sweep asks for it by
+`generation_id_header`: since
+[#520](https://github.com/bgunyel/clause-and-effect/issues/520) it falls back
+to the header id on a row with a 200, as on one with `http_status` null, and it
+cannot tell a streamed 200 from a body that carried no `id` (§*The enrichment
+sweep*). Whether the endpoint answers a header-only id is **unobserved**. No
+caller streams today, and a streaming caller is the trigger for a marker column
 ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)).
 
 Whether OpenRouter sends the headers before the body on a non-streamed
@@ -939,7 +989,7 @@ other's.
 `probe_a2_panel.run_cell` bounds `tag_claims` with a deadline, frames above
 `llm_call()`, and asyncio offers no public way to read a task's enclosing
 timeout. So the caller that imposes the deadline declares it, through a context
-manager beside `call_context` in `src/db/capture/context.py`,
+manager beside `call_context` in `src/call_log/capture/context.py`,
 `deadline_in_force(seconds)`, which sets a contextvar that the wrapper reads;
 and a bound is imposed and declared together through `with_deadline(seconds,
 coro)`, which is built on it (*Where each declaration is entered*, below).
@@ -984,7 +1034,7 @@ httpx stamps the effective value on every request as
 request after the original `send` returns or raises, because `_set_timeout`
 fills it inside `send` when the builder did not. It publishes the value into the
 call's context, the way it increments `seam_matched` — both on the call's
-`CallTally` (`src/db/capture/context.py`, #432). The wrapper's row writes the
+`CallTally` (`src/call_log/capture/context.py`, #432). The wrapper's row writes the
 **distinct values seen across the call's matched attempts**: a list, normally
 holding one dict. An empty list means no matched request reached the socket,
 which is not the same fact as *no limit*. A null inside the dict is httpx's own
@@ -1024,7 +1074,7 @@ rather than a value the check could read.
 
 **Where each declaration is entered.** Every declaration in `src/eval/` and
 `scripts/` is made by one of two coroutine wrappers in
-`src/db/capture/context.py`, built on `deadline_in_force`, which is named
+`src/call_log/capture/context.py`, built on `deadline_in_force`, which is named
 nowhere there. Each wrapper declares inside the coroutine it returns, so the
 declaration holds wherever that coroutine runs, however it was built and
 passed around. A `with` block declares only for code written inside it, while
@@ -1111,7 +1161,7 @@ net:
     may be a namespace attribute. A plain `getattr(obj, k)` is refused with
     it.
   - a str or bytes literal that begins with the name of such a module
-    followed by a separator or nothing (`'asyncio'`, `'src.llm.call'`,
+    followed by a separator or nothing (`'asyncio'`, `'src.call_log.call'`,
     `'asyncio:wait_for'`, and the other spellings the resolvers accept, such
     as `'asyncio:'` or `'asyncio..wait_for'`), or a path to anything under
     `src/` or `scripts/`, whatever it is given to:
@@ -1308,30 +1358,74 @@ the arrangement this section originally proposed. The cost is that integration
 tests against a scratch database now need that one line changed, deliberately
 and with its own review.
 
-### Where the code lives — `src/db/`
+### Where the code lives — `src/call_log/`
 
 `src/` has two peers, `clause_and_effect/` (product) and `eval/` (instrument),
 plus a shared tier sitting directly in `src/`: `config.py`, `llm_config.py`,
 `logging_setup.py`. The log spans both peers, so it cannot live inside either.
 
 ```
-src/db/
+src/call_log/
+  settings.py        # what the application registers (#588); stdlib only
+  run.py             # the entry-point seam (#433); stdlib only
+  call.py            # llm_call() and llm_call_sync(), the wrapper
   engine.py          # async engine, session factory, the DB_URL gate
+  counting.py        # the guard around counting a loss (#526); stdlib only
+  error_types.py     # the name an exception is stored under, and what a stored
+                     # name says about the failure (#383); stdlib only
   models/            # SQLAlchemy declarative models
   repos/             # the repository layer the rest of the code talks to
+  capture/           # the write side: contexts, recorder, response readers, socket patch
+  sweep.py           # the enrichment sweep (#436)
+  quiet.py           # keeps httpx's line per fetch out of a sweep's output (#466)
+
+src/call_log_run.py  # registers this repository's settings, and wraps the seam
+                     # in its logging setup; what every entry point imports
+
+src/log_analysis/    # what the log is read for; imports src/call_log/, never the reverse
+  reads.py           # the descriptive acceptance reads (#429)
+  pin_read.py        # the pin read and the reads beside it (#430)
+  queries.py         # one method per read, through the log's public `read`
 ```
 
+**The analysis is outside the log** (#587, 2026-12-23). The log is to move to
+`ai-common`, where other projects use it, and what this repository asks of its
+rows stays here (Bertan, 2026-12-22). Until #587 the ten reads
+were methods of the two repositories, and the log imported the git check of the
+pinned cases for one of them.
+
+**The log knows nothing of the repository around it** (#588, 2026-12-23). It
+imports nothing under `src/` but itself and counts no path from its own files,
+which `tests/test_log_boundary.py` holds. What it needs, the application
+registers once per process as a `CallLogSettings`:
+
+| setting | here | used for |
+|---|---|---|
+| `project` | `clause-and-effect` | `application_name` on every connection |
+| `db_url` | `Settings.DB_URL` | the gate, the engines, the redactor, the migrations |
+| `openrouter_api_key` | `Settings.OPENROUTER_API_KEY` | the enrichment sweep |
+| `code_version` | `chunk_store.git_state` on the repository's root | `llm_run`'s commit and dirty paths |
+
+All but the name are functions, asked where the log is already guarded, so a
+setting that cannot be read costs a warning and the rows and never the call, and
+registering costs nothing. With nothing registered the log is off, and the seam
+warns. **Registered rather than passed** (Bertan, 2026-12-23): `llm_call` and the
+socket patch need them too, so passing them would have been an argument at every
+model call. The commit is the case that made the last row necessary: `context.py`
+found the repository by counting three folders up from itself, and from an
+installed package that is the environment's folder, with no error raised.
+
 **The dependency runs one way only.** `config.py` declares `DB_URL` and knows
-nothing about `src/db/`; `src/db/` reads config. That module's docstring carries
+nothing about `src/call_log/`; `src/call_log_run.py` stands between the two. That module's docstring carries
 an explicit contract — no LLM dependency, 0.21s import, paid by all eight modules
 that import it — and inverting the dependency would put SQLAlchemy on every one
 of them.
 
-### The repository layer — `src/db/repos/`
+### The repository layer — `src/call_log/repos/`
 
-**Built 2026-08-26.** Three modules, and the split between the first two is what
-makes the layer checkable: `statements.py` builds SQLAlchemy Core constructs and
-never executes them, `call_log.py` executes them and carries the failure policy,
+**Built 2026-08-26**, as three modules. One split is what makes the
+layer checkable: `statements.py` builds SQLAlchemy Core constructs and never
+executes them, `call_log.py` executes them and carries the failure policy,
 `ledger.py` counts the writes that landed and did not, and the reads that ran
 and did not. A repository that built and executed in one method could only be
 checked against a database; this way the SQL the log is
@@ -1340,11 +1434,18 @@ and no rows — which is the only way to see the two properties below at all.
 
 `AsyncCallLog` serves the judge path and `SyncCallLog` the product path, written
 out separately rather than sharing a base. The duplication is deliberate: the
-bodies differ only by `await`, save the async `_read`'s `off_loop`, which shapes
-the pin read in a worker thread where the sync side has no loop to keep it off
-(#443). Both alternatives — a base class with a hook per statement, or one
+bodies differ only by `await`, save two stated differences. The async `read`'s
+`off_loop` shapes the pin read in a worker thread where the sync side has no
+loop to keep it off (#443), and only the async class raises a cancellation that
+was lost on its way out (#550, §*Failure policy*). Both alternatives — a base class with a hook per statement, or one
 class branching on a flag — hide which path a reader is on, in the layer whose
 whole purpose is that a failure on one path must not reach the other.
+
+**Each class has one public `read`** (#587), for any caller that brings
+statements and a shaping function. It runs them in one `REPEATABLE READ`
+snapshot, counts the read in the ledger, and returns `None` for a read that
+failed or did not run, so that neither can pass for an empty answer. The
+analysis is its caller today.
 
 **Three rules live here rather than in the callers.** A rule a caller has to
 remember is a rule that holds until the next call site is written, and all three
@@ -1398,13 +1499,14 @@ retrofitting Alembic onto a table with rows in it is worse than starting with it
 `f5c1763874f3`, applied to the live instance. A second, `6c0e1d2a9b47`, brings
 the tables to the map's column set (#428), and was applied on 2026-11-30 (#431).
 A third, `9e4a467c0d21`, gives `ix_llm_attempt_pending_enrichment` the header
-arm of the sweep's working set (#467). It is written by hand, because
-autogenerate does not compare a partial index's predicate, and it is not yet
-applied to the live instance.
+arm of the sweep's working set (#467). A fourth, `b7d3e1a5c942`, widens that
+arm to a 200 (#520). Both are written by hand, because autogenerate does not
+compare a partial index's predicate, and neither is yet applied to the live
+instance.
 Four properties of that setup are load-bearing rather than incidental.
 
 **The constraint naming convention had to exist before the first migration**, and
-it does — on `Base.metadata` in `src/db/models/base.py`. Without it Postgres
+it does — on `Base.metadata` in `src/call_log/models/base.py`. Without it Postgres
 invents the names, the invented names land in the first migration, and every
 later `op.drop_constraint` quotes a string nobody chose. Adding the convention
 afterwards means a migration that renames every constraint in the database to
@@ -1437,13 +1539,22 @@ someone can forget; `tests/test_migrations.py` covers the part that is visible
 in the text — every table, column and index in `Base.metadata` appears in the
 migration chain and the reverse — without Alembic and without a connection. It
 folds the chain over the six operations a column revision uses and **refuses any
-other**, rather than skipping it. It compares every index's predicate between
-model and migration, not only the names. For the second revision it also pins
-literals: every added column as its whole `sa.Column(...)` call, so type
+other**, rather than skipping it. It compares every index between model and
+migration on table, key columns, uniqueness, predicate and any other option,
+not only the name, and pins the set standing at the head as literals, so the two
+cannot agree on a unique one. For the second revision it also pins literals:
+every added column as its whole `sa.Column(...)` call, so type
 arguments, server default and nullability are all read, plus `routing_chain`'s
 explicit `USING` cast in both directions and the partial index's predicate as
 unchanged. What it cannot see is whether any of it was ever applied, and types
 for any revision but the one it pins.
+
+**`env.py` refuses an untrusted `DB_URL`**, as it refuses a missing one, in
+both modes: an error that reaches the command's traceback can quote a part of
+the password (§*Failure policy*,
+[#566](https://github.com/bgunyel/clause-and-effect/issues/566)). The refusal is
+`refuse_untrusted_url` in `src/call_log/engine.py`, so that a test can drive it
+without Alembic.
 
 ---
 
@@ -1462,8 +1573,10 @@ logged; 2 writes failed"*.
 
 The statement and connect timeouts above are what make the first rule
 achievable: an unreachable database must cause skipped writes, not a stalled run.
+Neither timeout bounds the lookup of the database's host, so a stalled resolver
+can still stall one (#573: observed with a patched `getaddrinfo` only).
 
-**Built in `src/db/repos/ledger.py`**, as a process-wide `WriteLedger` counting
+**Built in `src/call_log/repos/ledger.py`**, as a process-wide `WriteLedger` counting
 attempted, written and failed, plus a count per exception type — and, apart
 from those, the same for reads: attempted, ran and failed, with their own count
 per exception type (#440). A read never moves a write count. One ledger and one
@@ -1473,28 +1586,298 @@ documents. The name stayed `WriteLedger` though it now counts reads, because the
 rename would be churn the fix did not need. It is per process rather than per
 run, because that is what a process can honestly claim:
 `llm_run` is a database row, and a run whose writes all failed has no row to
-attach a count to. `LEDGER.report()` is the first of the two lines the
-entry-point seam logs at the end of every enabled run (§*The entry-point seam*,
-#433), and a run that attempted nothing says so rather than reporting *0 of 0*,
+attach a count to. The ledger's report opens the exit report the entry-point
+seam logs at the end of every enabled run, as the run's line (on a normal exit,
+printed from the ledger's snapshot taken before the exit sweep); §*The
+entry-point seam* has the whole report, the sweep's own line included (#433,
+#436). A run that attempted nothing says so rather than reporting *0 of 0*,
 which reads as success to someone skimming.
 
-**Departure 5 — the first failure of each kind is logged, not every failure.**
-The draft said each failure goes through `logging` at warning level, and that is
+**Departure 5 — the first write failure of each kind is logged, not every one.**
+It holds for writes; reads left it in #546, below. The draft said each failure
+goes through `logging` at warning level, and that is
 wrong at the scale this operates on: an unreachable database fails every write
 in the run, and 150 identical warnings bury the output the run exists to
 produce, including the findings themselves. So the first of each exception type
 is a warning naming `safe_target()` and the redacted exception; the rest are
 counted and appear in the report. Redacted means without the DSN, the
-statement's parameters and Postgres's detail fields
-([#464](https://github.com/bgunyel/clause-and-effect/issues/464)). The main
-error line is kept, and any value it quotes with it. Three things still pass,
-each under *Known gaps*: that value, a value that spells SQLAlchemy's own
-lines, and a field whose label a non-English libpq translated. Which row
+statement's parameters
+([#464](https://github.com/bgunyel/clause-and-effect/issues/464)) and what the
+driver's text holds after its main line, which is where Postgres's detail
+fields are
+([#509](https://github.com/bgunyel/clause-and-effect/issues/509)).
+SQLAlchemy's statement line and background link stay. The main error line is
+kept too, and any value it quotes with it, which *Known gaps* records. A
+value that spells SQLAlchemy's own lines passes too, only where `redact` is
+given a string, which no caller in `src` does
+([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Which row
 failed is no longer said. Settings that cannot be read give a
 placeholder target and a withheld message rather than raising, since a settings
 defect is also what makes the gate raise, and its count asked for both
-([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). The total is the number that matters, and it
-is never suppressed. Bertan's call, 2026-08-26.
+([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). A message
+that cannot be rendered, from an exception whose `__str__` raises, is withheld
+too: `redact` does not raise on it, so neither does the repository's failure
+path or the warm-up
+([#493](https://github.com/bgunyel/clause-and-effect/issues/493)). The total is
+the number that matters, and it is never suppressed. Bertan's call,
+2026-08-26.
+
+**What `redact` strips as a password**
+([#565](https://github.com/bgunyel/clause-and-effect/issues/565)) is the
+userinfo one and every value of a `password` query parameter, in every
+spelling: each character as itself or as its percent-encoded UTF-8 bytes (an
+environment variable's undecodable byte as that byte), hex in either case, in
+any mixture, and a space also as `+`. A byte the URL itself percent-encodes and
+that is not UTF-8 is the exception: it is matched as written only inside the URL
+as configured. No driver error has been captured quoting the password, in any
+spelling `[NEEDS OBSERVATION]`. It over-matches, by a few characters of a line:
+a password with a space also strips the same text with `+`, one that itself
+looks encoded is stripped as it reads and as it encodes, and a userinfo password
+the drivers are not handed is stripped too. Letter case is not relaxed.
+
+**An untrusted `DB_URL` is not described and not quoted around**
+([#566](https://github.com/bgunyel/clause-and-effect/issues/566)). A non-empty
+one is untrusted when `make_url` rejects it, when it holds more than one literal
+`@`, or when a userinfo was read and either of two signs says there may be
+none: the text reads as a host, perhaps with a port in digits, and a `/` or a
+`?` behind it; or a query had already begun at the `@`, a `?` with a `=` between
+it and the `@`, or with a `&` behind the `@` and no new `?` before that.
+`safe_target()` then returns
+`<unparseable DB_URL>`, `redact()` withholds the whole message as `<message
+withheld: DB_URL may not be read as written, so it cannot be redacted; a
+literal @ in it must be written %40, and a / or ? in its username or password
+%2F or %3F>`, and the migration environment refuses to run, online and `--sql`.
+One helper, `_trusted_url` in `src/call_log/engine.py`, holds the rule for all three.
+Whether the call log connects is not changed: the engines still try the URL.
+
+The conditions are there because each misses what the others catch. A
+rejected URL's parse error quotes a part of the password
+(`postgresql://user:hunter2`, the host missing). An unescaped `@` in the
+password can parse, with the password's tail read as the host, and that host
+need not hold an `@`: of `user:hun@ter2/x@host` it is `ter2`. And one `@` is
+enough where there is no userinfo: `make_url` lets a password run on over a `/`
+and a `?`, so it takes the host and the port for a username and a password, and
+what follows the `@` for the host. Of
+`h:5432/db?application_name=a@b&password=secret` the host read is
+`b&password=secret`. The two signs ask about that misreading and not about what
+the query names: asking for a `password` named there, as the rule first did,
+logs the tail of an `sslpassword` and lets a migration use the wrong host.
+**Neither sign does without the other.** `h:5432/d@b` has no query to have
+begun. `h:${PORT}/db?password=p@ss`, the port never substituted, has no netloc
+that reads well, and the sign of the netloc alone logged `ss` there, and the
+whole password with an `@` in an earlier parameter (both from the review of
+[#586](https://github.com/bgunyel/clause-and-effect/pull/586)). The `&` is for
+an `@` typed for a `=`: of `h:${PORT}/db?sslmode@require&password=secret` the
+host read is `require&password=secret`.
+
+**What that gives up**, each a URL that parses as meant and is untrusted all the
+same, and each trusted once that character is percent-encoded:
+
+- more than one literal `@`, as with one in the username,
+  `user@server:pw@host`, or one after the host of a URL with a userinfo,
+  `…/db?application_name=a@b`;
+- a password that opens with digits and then a `/` or a `?`:
+  `usr:12/secret@h/db` is also how a host `usr`, a port `12` and a database
+  `secret@h/db` are written;
+- a username holding a `?`, which is also how a query starts;
+- a password holding a `?` with a `=` after it, `usr:a?x=b@h/db`, or with a `&`
+  behind the `@` and no `?` before it, `usr:a?b@h/p&q`, which is how a query
+  goes on.
+
+The call log still connects with these and loses the target and the message from
+its lines. **Alembic refuses them, so there the rule stops a URL that works.**
+
+**What it does not see**, accepted because nothing in the text tells these from
+a URL that means what it reads as:
+
+- with the host missing, a password with no `@` whose part before its first `/`
+  or `?` is a number as `int` reads one, so digits, and also `+12` or `1_2`:
+  `postgresql://user:12345` reads as host `user`, port `12345`, and
+  `postgresql://user:12/secret` as port `12`, database `secret`, so
+  `safe_target()` logs it;
+- with the host missing, a password holding one `@` and neither sign:
+  `postgresql://user:hun@ter2` reads as password `hun`, host `ter2`, so the
+  password's tail is logged as the target;
+- with no userinfo and one `@`, a URL that shows neither sign: it does not read
+  as a host, perhaps with a port in digits, and a `/` or a `?` (an empty port, a
+  `${PORT}` never substituted, a list of hosts, an IPv6 address with no
+  brackets), and no `=` or `&` stands where the second sign looks for one. What
+  follows the `@` is read as the host, so it is logged as the target and Alembic
+  goes on with it. Of `h:/d@b` that is `b`, no password. It is password text
+  where a second slip puts some behind the `@`: `h:/db&password=p@ss`, a `&`
+  typed for the `?`, logs `ss`, and `h:/db?password@secret`, an `@` typed for
+  the `=` of the last parameter, logs `secret`;
+- an unescaped `&` ends a query's password early, and what follows is read as
+  another parameter. Of `?password=ab&cd` the password read is `ab`; `cd`,
+  having no `=`, is dropped, so no driver is handed it, and it stays where a
+  message quotes the URL rewritten. Of `?password=ab&cd=1` the driver is handed
+  `cd`, and both warm-ups log an error that names it, the sync one where the
+  host resolves. Written `%26` the whole of it is stripped.
+
+**One more is open, and the rule does not cover it**
+([#585](https://github.com/bgunyel/clause-and-effect/issues/585)): an unescaped
+`/` in the username ends the netloc early, so of `postgresql://corp/usr:pw@h/db`
+the database read holds the password, and `safe_target()` logs it. Reported
+there too, and with no `@` at all: a `&` typed for the `?`,
+`usr:pw@h/db&password=secret`, leaves the parameter in the database name.
+
+The model call's own failure path withholds an unrenderable message the same
+way; its `error_message` is otherwise unredacted. See §*Schema*
+([#563](https://github.com/bgunyel/clause-and-effect/issues/563)).
+
+**Every failed read is a warning with its own message**
+([#546](https://github.com/bgunyel/clause-and-effect/issues/546)). One exception
+type covers unlike causes. A pin read whose git does not know a commit and one
+whose git timed out both raise `ValueError`: the first says the clone lacks a
+commit, the second that the machine or the filesystem is stuck. Once per type,
+only whichever came first was explained, and the report's *2× ValueError* could
+not say which happened, or that both did. So each failed read logs one warning,
+`Call log read failed (<what>) at <target> — <type>: <message>.`, redacted as
+above and without the sentence about further failures. An interrupted read is
+one failed read (#526) and is warned of each time too; its message is usually
+empty. Writes, interrupted writes included, are as above, and a failed read does
+not use up a write's first warning. Counting and the report line did not change.
+Bertan's call, 2026-12-23. **What it gives up:**
+
+- With the database down, a script that runs all ten acceptance reads logs ten
+  similar warnings where it logged one. A warning is not one line: the message
+  `redact` returns keeps SQLAlchemy's statement and background link. Over the
+  seven descriptive reads and the sweep's two, a statement refused over a fake
+  engine logged 5 to 8 lines each; the identity floor's refused connection, on a
+  closed port, logged 3 (2026-12-23).
+- Whatever the line lets through, every failed read lets through, not only
+  the first of a type. That is the password text of the accepted gaps above
+  ([#566](https://github.com/bgunyel/clause-and-effect/issues/566)), the open
+  one ([#585](https://github.com/bgunyel/clause-and-effect/issues/585)), and a
+  value the main error line quotes (*Known gaps*).
+- The exit report still says only the type and its count. The warnings above it
+  tell two causes apart only where what `redact` keeps differs: two errors that
+  differ after the driver's main line read the same, and an interrupted read's
+  message is usually empty.
+- The sweep can repeat itself. A failed `pending_enrichment` ends the sweep, so
+  that is one line. A failed `newest_pending` is read again at the next need.
+  Measured over a fake log in which that read always fails and an endpoint that
+  fails every fetch, sync and async, 2026-12-23: a pass of 100 rows with ids
+  read it once, and a pass whose rows after the first two have blank generation
+  ids read it 99 times. Since #469 no new row carries a blank id.
+
+Two other choices were on the table and were not taken: keying *first of its
+kind* on the act as well as the type, which does not separate two causes inside
+the pin read, and a `ValueError` subclass for the timeout, which fixes only that
+pair.
+
+**A model call whose own set-up failed is logged every time too**
+([#491](https://github.com/bgunyel/clause-and-effect/issues/491)). When the
+storage layer does not import, or the gate raises, `llm_call` and
+`llm_call_sync` warn once per call and make the call unlogged. The ledger may be
+the module that did not import, so nothing counts these calls, and the lines are
+the total. No call row is written. If only the recorder failed to import, the
+seam's set-up succeeds, and the socket patch, unless the entry point opted out of
+it, still writes the call's attempt rows, with a null `call_id`, so the bypass
+count includes them. **The exit report then reads as
+complete.** Its ledger line counts the writes that were attempted, and these
+call rows never were: three model calls that lost all three rows reported *5 of
+5 writes landed* (measured over a faked engine, on both seams). The
+forgotten-context registers count judge calls and not rows, so their lines say
+*written* of these calls too. The warnings are the only thing in the run's
+output that says otherwise.
+
+**An interrupt that lands in a statement is counted once, and propagates**
+([#526](https://github.com/bgunyel/clause-and-effect/issues/526)). A
+cancellation or a Ctrl-C is a `BaseException` and not an `Exception`, so the
+nets of rule 1 do not take it, and must not: swallowing a cancellation is worse
+than losing the row. One that reaches a net is re-raised as it arrived, with a
+bare `raise`; one that was lost on the way there is the subject of the last
+paragraphs of this section. Rule 2
+still holds of what it interrupted, and until #526 it did not for reads, the
+sweep's passes and the run's finish: the report said that no read or write had
+been attempted. Where the count is made depends on the statement, so that no
+two layers both count an interrupted one:
+
+| interrupted | counted | where |
+|---|---|---|
+| a read, its shaping included | one failed read | the repository |
+| an enrichment pass, before its commit or in its retry | one failed write, never retried | the repository |
+| an enrichment pass, at its first commit | the same, after the line saying it *may have landed* (#465) | the repository |
+| the attempt row, or the run row opened before it | one failed write | the socket |
+| the run's finish | one failed write | the entry-point seam |
+| the call row, or the run row opened before it | one failed write | the recorder ([#393](https://github.com/bgunyel/clause-and-effect/issues/393)) |
+
+**Decision — Bertan, 2026-12-15.** Counting every write in the repository's
+`_write` was rejected: every interrupted attempt would be counted twice unless
+the socket's handlers were removed, and every test that fakes at the repository
+boundary would bypass it. The price is that a new caller of a single-row write
+has to bring its own count. An interrupted write is counted as failed whether or
+not the server applied it, since nobody can confirm it. And the counting is
+guarded (`src/call_log/counting.py`): if it raises, the loss is logged by exception
+type and frames, and the interrupt still propagates.
+
+**A Ctrl-C can still be miscounted, because the nets cover the statements and
+not the bookkeeping around them**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Measured on
+2026-12-21, by raising one at every line of the sync repository, the ledger, and
+the seam and the socket where they count a write (the last row is #550's own
+measurement), and on 2026-12-22 the same way through `llm_call_sync` and the
+recorder:
+
+| where it lands | what the report says |
+|---|---|
+| after a pass or a read has ended, well or not, and before the ledger has it, or between a pass's two tries | nothing of it, or part of the pass; no other fault is needed |
+| after a model call has ended, and before the recorder has its row | nothing of the call, which was made and has no row |
+| while the ledger is counting the outcome of the run's finish, of an attempt row or a call row, or of the run row opened before either | two writes for the one made |
+| on the sync path, between two statements or while SQLAlchemy compiles one inside an `execute`, when the `ROLLBACK` that follows raises | the interrupt is swallowed, and a sweep pass is tried again; in the retry, a healthy row can be set aside as refused |
+
+The first window is a few lines wide. The log writes that stood in it, before
+the retry and before a failed commit's count, are now inside a net or a
+`finally`, and a pass's landed writes are counted before its refused rows, whose
+count logs. The second is the building of the call's row, which touches no
+database. A cancellation reaches none of the first three, since there is no
+`await` in them. Under `asyncio.run` the first Ctrl-C is a cancellation, and
+only a second one is raised where it lands.
+
+**The last row is accepted on the sync path** (Bertan, 2026-12-23). It takes a
+Ctrl-C there and a failing `ROLLBACK` at once, and the remedy is to press Ctrl-C
+again. The interrupt inside an `execute` and the row set aside were reproduced
+on 2026-12-23, with the real `SyncCallLog` over SQLAlchemy and a wrapped
+`sqlite3` connection. An interrupt while the driver runs a statement or a commit
+is not lost: SQLAlchemy invalidates the connection and sends no `ROLLBACK`.
+
+**A cancellation lost the same way is raised again, on the async path**
+([#550](https://github.com/bgunyel/clause-and-effect/issues/550)). Over
+`asyncpg`, SQLAlchemy loses one in two places: the pool's pre-ping, which rolls
+back in a `finally` and reconnects when that fails, so that the method would
+return success with nothing raised; and the `ROLLBACK` that closes a read, whose
+failure replaces the cancel. `asyncio.timeout` and `wait_for` cancel once, so
+the deadline was then spent and the judged call ran on without one. Every method
+of `AsyncCallLog` reads the task's `cancelling()` on entry and raises
+`CancelledError` if it has grown, whether the database work ended normally or
+with an `Exception`. A cancel requested
+before the method does not count, so the recorder still writes the row of a
+cancelled call, and `uncancel()` is never called, so an outer deadline still
+raises `TimeoutError`. The counts are those of the table of #526 above: one
+failed read, and not also the error that replaced the cancel; one failed pass,
+never retried, said as *may have landed* if it is noticed only after every write
+of the first try executed; and nothing for a single-row write, whose caller
+counts it.
+
+**A count that grew does not say the cancel was lost.** `cancelling()` grows
+when a cancel is asked for, not when it arrives. One asked for from synchronous
+code with no `await` left, as `asyncio.run`'s SIGINT handler can, is still
+pending at the check, and raising by hand then delivered it twice: once from the
+method and again at the caller's next `await`, which may be in its cleanup. The
+first version of #550's fix did that in all five methods, after the `await` that
+closes the connection, and while a read shapes on the loop (found by #578's review,
+2026-12-23). So the check now gives a pending cancel an `await` to arrive at,
+`asyncio.sleep(0)`, and raises by hand only if nothing came. One asked for after
+the check, while the method counts its outcome, is not raised by the method: it
+is not lost, and arrives at the caller's next `await`.
+
+The deadline's error then arrives late rather than never. Nothing here shortens
+the wait inside the log's own database operation, and a cancel request the
+server never answers still blocks. The two places were found on 2026-12-23
+(SQLAlchemy 2.1.10, asyncpg 0.32.0, Python 3.13), with fake connections and a
+toy wire-protocol server on loopback, neither of them Postgres or the Supabase
+pooler and with no TLS, so **there is no figure for how often this happens**.
 
 Two things about the boundary are worth stating, because both were wrong in the
 first implementation and neither is visible from the outside. **The statement is
@@ -1518,8 +1901,8 @@ a long-lived server is not a script invocation.
 |---|---|
 | `run_id` | generated uuid; the join key |
 | `entry_point` | caller, e.g. `probe_a2_stability.py` |
-| `commit_sha` | `chunk_store.git_state` |
-| `git_dirty_paths` | `chunk_store.git_state`; JSONB, **departure 1** — the paths, not a boolean |
+| `commit_sha` | the registered `code_version`: here `chunk_store.git_state` |
+| `git_dirty_paths` | the registered `code_version`; JSONB, **departure 1** — the paths, not a boolean |
 | `started_at` | the first row's build: the first call or attempt row of the run, not the seam's entry (§*The entry-point seam*) |
 | `finished_at` | the entry-point seam, at a normal exit |
 | `hostname` | for when runs come from more than one machine |
@@ -1541,20 +1924,41 @@ NOTHING`), so no entry point has to remember to open one.
 | `model`, `channel` | the config entry | `channel` is the `structured_output` mode |
 | `llm_server` | the config entry | `LlmServers.value` — who we bought the call from, **not** who ran it |
 | `requested_provider` | the config entry | the routing constraint we sent, as JSON |
-| `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TIMEOUT` / `TRANSPORT_PROBLEM` |
+| `status` | wrapper | `OK` / `STRUCTURE_PROBLEM` / `TRANSPORT_PROBLEM`, the last for every invocation that raised, a timeout included. A row written before 2026-12-22 can hold `TIMEOUT`, which is no longer in the vocabulary ([#383](https://github.com/bgunyel/clause-and-effect/issues/383)) |
 | `call_seconds` | wrapper | the bare invocation, timer stopped before the write, less the socket's attempt-write seconds (#432), floored at 0 with a warning ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)) |
 | `started_at` | wrapper | **departure 2** — places the call against the clock, not merely inside its run |
 | `generation_id`, `cost`, `finish_reason` | `response_metadata` | **what the caller believed** — the last attempt only |
 | `prompt_tokens`, `completion_tokens`, `reasoning_tokens` | `usage_metadata` | |
 | `prompt_sha256` | wrapper | see *what is not stored* |
 | `raw_output` | wrapper | failures only, **in full** |
-| `error_type`, `error_message` | wrapper | |
+| `error_type` | wrapper | the raised exception's qualified class name, verbatim, by `llm_attempt.error_type`'s rule; null on an `OK` call. A row written before 2026-12-22 holds the bare class name ([#383](https://github.com/bgunyel/clause-and-effect/issues/383)). `failure_kind` reads either |
+| `error_message` | wrapper | on a failed call, `str()` of the raised exception, unredacted; `<message withheld: it could not be rendered as text>` where that raises; null on an `OK` call ([#563](https://github.com/bgunyel/clause-and-effect/issues/563)) |
 | `metadata` | call site | JSONB, for whatever a site knows that has no column |
 | `seam_matched` | the socket, through the call's context | `NOT NULL` — requests matched while this call was active; 0 is a real zero, and `llm_server = 'openrouter' AND seam_matched = 0` is headerless ([#34](https://github.com/bgunyel/clause-and-effect/issues/34)) |
 | `outer_deadline_seconds` | `deadline_in_force` | the declared outer bound; null when declared none or undeclared, never 0 ([#385](https://github.com/bgunyel/clause-and-effect/issues/385)) |
 | `outer_deadline_declared` | `deadline_in_force` | `NOT NULL` — `False` is *undeclared*, so a forgotten declaration never reads as *no deadline* |
 | `request_timeouts` | the socket, through the call's context | JSONB `NOT NULL` — the distinct `request.extensions["timeout"]` values across the call's matched attempts; `[]` means no matched request |
 | `created_at`, `updated_at` | the database | **departure 4** |
+
+**Rendering a failure cannot replace it**
+([#563](https://github.com/bgunyel/clause-and-effect/issues/563)). An
+exception's `__str__` and `__repr__` are its own code, run here in a failure
+path. `llm_call` and `llm_call_sync` render `error_message` inside a guard and
+only when the log is on, so the exception that comes out is the one that was
+raised and the failed call still has its row. That exception's message may not
+render, so a caller that does a bare `str(exc)` on it raises in its own handler
+([#581](https://github.com/bgunyel/clause-and-effect/issues/581)). The text for
+a message that cannot be rendered is `redact`'s, restated in `src/call_log/call.py` because the wrappers
+have to work when the storage layer does not import (#491): null would read as
+an `OK` row and an empty string as an exception with no message.
+`require_payload` quotes `parsing_error` in the message of the
+`LlmResponseError` it is about to raise, so that rendering is not conditional on
+the log; where its `repr` raises, the placeholder stands in its place and the
+error is raised with the call's cost, generation id and reasoning tokens. The
+two failure lines that name a module out of an `ImportError`, `_failed` and the
+seam check in `src/llm/structured.py`, leave the module out where its name
+cannot be read, truth-tested or formatted. All these guards catch `Exception`,
+so an interrupt still propagates.
 
 **Decision — Bertan, 2026-09-05: `stage` names the call site, not a position in
 the judge's protocol** ([#8](https://github.com/bgunyel/clause-and-effect/issues/8)).
@@ -1708,7 +2112,7 @@ and not said so, and the two must not average together.
 **On a JSONB column that null has to be SQL NULL and not the JSON value
 `null`**, and SQLAlchemy defaults to the second. Bare `JSONB()` binds Python
 `None` as `'null'::jsonb`, which is a present value, so `IS NULL` does not find
-it. Every JSONB column in `src/db/models/llm_log.py` is therefore built by
+it. Every JSONB column in `src/call_log/models/llm_log.py` is therefore built by
 `_jsonb()`, which is `JSONB(none_as_null=True)`. On the two `NOT NULL` columns
 the flag makes a stray `None` get refused rather than stored as `null`. Found in
 review of #428: `enrich_attempt`'s absent `routing_chain` was processed to
@@ -1882,8 +2286,8 @@ has four doors instead of two.
 
 The second row was read off the installed enum on 2026-11-30 —
 `ModelNames.DEEPSEEK_V_4_FLASH_0731.value` is `deepseek-v4-flash-0731` — rather
-than inherited from the two code comments that said so; `llm_call` itself has
-never held a row.
+than inherited from the two code comments that said so. It was not read off an
+`llm_call` row: none had been written when this was recorded.
 
 ### Cost is read, never computed
 
@@ -1943,8 +2347,8 @@ observations it lists have been made.
 A row is written immediately with everything the socket saw, and completed
 later — at the end of the script, or the next day, or never — by a sweep that
 fetches `GET /api/v1/generation?id=<generation_id>` for attempts whose
-enrichment is still null. **Built (#436)**: `src/db/sweep.py`, over the
-statement builders in `src/db/repos/statements.py` and the repositories'
+enrichment is still null. **Built (#436)**: `src/call_log/sweep.py`, over the
+statement builders in `src/call_log/repos/statements.py` and the repositories'
 `pending_enrichment` and `enrich_attempts`. The query form is the one that
 resolves: the path form `/generation/{id}` answered 404, live on 2026-12-01,
 for an id the query form found — so the observations README's
@@ -1958,19 +2362,22 @@ SELECT attempt_id,
  WHERE enriched_at IS NULL
    AND (generation_id IS NOT NULL
         OR generation_id IS NULL AND generation_id_header IS NOT NULL
-           AND http_status IS NULL)
+           AND (http_status IS NULL OR http_status = 200))
    AND llm_server = 'openrouter'
    AND (last_enrich_attempt_at IS NULL
         OR last_enrich_attempt_at < now() - interval '60 seconds')
  ORDER BY last_enrich_attempt_at ASC NULLS FIRST, started_at LIMIT 100
 ```
 
-**Body first, header as fallback** (#467). A row is pending when it carries a
-body id, or when it carries only the `x-generation-id` header's and got no
-response: the status line and headers arrived and the body read raised, so the
-socket wrote `http_status` null (§*Headers on a raised body read*). Such an
-attempt may have been billed, and until #467 it was never fetched, stamped or
-counted. The id fetched is the body's when both are present. Writes are keyed
+**Body first, header as fallback** (#467, #520). A row is pending when it
+carries a body id, or when it carries only the `x-generation-id` header's and
+either got no response or got a 200. *No response*: the status line and headers
+arrived and the body read raised, so the socket wrote `http_status` null
+(§*Headers on a raised body read*). Such an attempt may have been billed, and
+until #467 it was never fetched, stamped or counted. *A 200 with no usable
+body id*: a non-streamed body with no `id`, or with an empty or blank one, which
+#469 reads as absent. Until #520 its header id was never asked. The id
+fetched is the body's when both are present. Writes are keyed
 by `attempt_id`, so stamping and deferring are unchanged, and so are the floor,
 the order and the give-up bound. The control (`newest_pending`) uses the same
 rule and the same id.
@@ -1983,47 +2390,62 @@ id's format, the two having agreed on all 7 attempts carrying both on #23 §7's
 evidence (`reads.IdAgreement`). The row is then deferred inside the give-up
 bound and stamped `ABSENT` past it, a true record where there was none. Were
 it answered in some other shape, a pass whose control of last resort
-(`newest_pending`) was a header-only row would stop as if at an outage,
-deferring and stamping nothing: a trade taken with #467's brief, on the loud
-side. Observing it needs a paid
-call made to raise mid-body, which is a probe of its own.
+(`newest_pending`) was a header-only row, a 200 among them since #520, would
+stop as if at an outage, deferring and stamping nothing: a trade taken with
+#467's brief, on the loud side. Observing it needs a paid call whose row carries
+the header id alone, which is a probe of its own.
 
-**A header-only row is taken exactly when it got no response**, and
-`http_status IS NULL` is the term that decides it, in both directions. Every
-header-only row that kept a status stays out — a 400, a 429, a 502, a
-non-streamed 200 whose body carried no `id` — and two of them have a reason
-recorded, the trades taken knowingly:
+**A header-only row is taken when it got no response or a 200**, and
+`http_status IS NULL OR http_status = 200` is the term that decides it. 200
+exactly, not the 2xx range. Two decisions are recorded, the trades taken
+knowingly:
 
-1. **A 400.** It carries a header id, but #23's paired control measured that
-   the endpoint holds nothing for a 400'd generation. Taking it in would
-   re-fetch a measured negative every sweep for 24 h.
-2. **A future `stream=True` caller's 200**, which the socket writes with a
-   status and the header id and no body id. No caller under `src/` streams
-   today.
+1. **A 400 stays out.** It carries a header id, but #23's paired control
+   measured that the endpoint holds nothing for a 400'd generation. Taking it
+   in would re-fetch a measured negative every sweep for 24 h.
+2. **A 200 is taken, streamed or not** (#520). A future `stream=True` caller's
+   200 has a status, the header id and no body id, the shape a non-streamed
+   body with no `id` leaves, and nothing on the row marks it as streamed
+   ([#449](https://github.com/bgunyel/clause-and-effect/issues/449)). So a
+   rule keyed on 200 takes both. A streamed 200 has the header id as its only
+   id too. No caller under `src/` streams today.
 
-The rest stay out by the same term, with no reason recorded for any of them.
-**A 200 whose body `id` was empty or blank joins them since #469**, which reads
-such an id as null at capture. Before, the row was pending by `''`, took
-`NO_ID` and was stamped `UNREACHABLE` past the bound. Now it is never fetched
-or stamped, and only `reads.generation_id_agreement`'s `n_header_only` counts it:
-the trade #469 took knowingly. Whether a 200 should be taken by its header id
-is #520's question.
-The other direction: **a 400 whose body read raised is taken in.** The socket
-writes `http_status` null whenever the body read raised, status line or not,
-so that row is the shape a raised 200 is, and taking the 200 takes it. It is
-fetched every sweep for 24 h and then stamped `ABSENT`: a true record, at the
-cost trade 1 avoids for a 400 that got its body. None has been seen live.
+Every other header-only row that kept a status stays out — a 429, a 502, any
+status that is not 200 — with no reason recorded for any of them; taking one in
+would be a decision of its own.
+
+**Why the 200 is taken** (#520, decided at triage, 2026-12-15). #467 took the
+raised-body row in because it may have been billed and was never fetched,
+stamped or counted, and a completion answered 200 has the stronger claim. The
+one exclusion with a recorded reason, the 400, rests on a measured negative,
+and nothing comparable has been measured for a 200. If the header id does not
+resolve, the row is stamped `ABSENT` past the give-up bound. **Before #520** a
+200 with no body `id` was never fetched or stamped, and only
+`reads.generation_id_agreement`'s `n_header_only` counted it. One whose body
+`id` was `''` was the same from #469; before that it was pending by the `''`,
+took `NO_ID` and was stamped `UNREACHABLE` past the bound. No 200 with a
+missing or blank body `id` has been seen on the wire.
+
+**A 400 whose body read raised is taken in.** The socket writes `http_status`
+null whenever the body read raised, status line or not, so that row is the
+shape a raised 200 is, and taking the 200 takes it. It is fetched every sweep
+for 24 h and then stamped `ABSENT`: a true record, at the cost trade 1 avoids
+for a 400 that got its body. None has been seen live.
 
 The query's `WHERE` **implies** `ix_llm_attempt_pending_enrichment`'s rather
 than equalling it: the floor is query-only, because `now() - interval` is not
 immutable and Postgres refuses it in an index predicate, so the index keeps the
 predicate it was created with. The id disjunction is in both since revision
-`9e4a467c0d21` (#467), equivalent rather than spelled alike: the compiled query
-renders the `OR` without inner parentheses, and the index text wraps the `AND`
-arm in them. That implication holds once the revision is applied; until then,
-the *Applied* row says what the live index does. Both constants are spelled inline, so a
-compiled-SQL test reads them and a 60 s → 60 h or 24 h → 24 s mutation goes
-red.
+`9e4a467c0d21` (#467), and its 200 since `b7d3e1a5c942` (#520), equivalent
+rather than spelled alike: the compiled query renders the outer `OR` without
+inner parentheses, and the index text wraps the `AND` arm in them. That
+implication holds once both revisions are applied; until then, the *Applied*
+row says what the live index does. The floor's and the bound's constants are
+spelled inline, so a compiled-SQL test reads them and a 60 s → 60 h or
+24 h → 24 s mutation goes red. The status 200 is inline for that reason and for
+a second one: a partial index is used only where the planner can prove the
+query implies its predicate, and in a generic plan it cannot from a bind
+parameter (footer, 2026-12-23).
 
 **Least recently looked at first** — never-looked rows ahead of every looked
 one, then by the last look, then oldest — so that every row a pass writes goes
@@ -2040,8 +2462,10 @@ normal exit (§*The entry-point seam*), and `python -m src.scripts.enrichment_sw
 [--passes N]`, which enters the seam itself, mops up rows still inside the lag
 and any backlog one pass did not reach. The working set is **global**, not per
 run, so any exit sweeps any process's pending rows. The sweep is idempotent
-and interruptible: an interrupted pass never commits, so it degrades to *run it
-again*, and a row that is never enriched is still a true record of what was
+and interruptible: a pass interrupted before its commit never commits, so it
+degrades to *run it again*; one interrupted at its commit may have landed, and
+is counted as failed (#526, as #465 counts a commit that failed). And a row that
+is never enriched is still a true record of what was
 known at call time — which, since 2026-08-26, includes the served provider.
 
 **The exit pass runs under a wall-clock budget, the command under none**
@@ -2088,12 +2512,38 @@ fetch takes, because `httpx`'s sync client has no total deadline, so a server
 that trickles bytes holds a sync exit past the budget. The judge's entry points
 are async and do not have that gap.
 
+**The second trade, taken knowingly: a name lookup is bounded on neither path**
+(#518). The endpoint's host is resolved while connecting, and neither the phase
+timeout nor the budget reaches the `getaddrinfo` doing it, so what bounds it is
+the resolver. On the sync path it blocks the connect, and the sweep returns
+late. On the async path it runs on the loop's default executor: the await is
+abandoned, by the connect timeout or by the budget, and the sweep returns, but
+a lookup still running then runs on until the process joins it. `asyncio.run`
+waits up to 300 s for it, and `concurrent.futures` then joins it again as the
+interpreter shuts down, with **no timeout**, so the judge's exit is held for
+the lookup's whole duration and 300 s is no cap. A Ctrl-C does not free either
+path at once: the sync path acts on it when the lookup ends, however many are
+sent, and stops the sweep there; the async path takes three to leave during the
+sweep, and two once it has returned. Measured on 2026-12-23
+(`docs/eval-reports/2026-12-23-sweep-name-resolution`) against a real resolver
+asking one nameserver that never answered. All of `resolv.conf` sets how long a
+lookup takes, the search list too: at glibc's default `timeout:5 attempts:2`,
+10 s with no search domain and 20 s with one; at `timeout:30 attempts:2` with
+none, 60 s. A patched `getaddrinfo` held an async exit 330 s. It is narrow
+because the client is one per sweep with keep-alive, so a healthy sweep looks
+up once and once more per reconnect, and a resolver that caches should answer
+an exit that follows the run's own calls to the host — expected, not measured.
+No stall at a real exit has been observed. A lookup that *fails* is paid again
+by every fetch, three in an outage: a sync exit pays 30 s for three 10 s
+lookups, inside the budget, and 60 s for three 20 s ones, past it. Fixing it is
+not decided; #518's measurement is what a decision would start from.
+
 **Its fetches log no `httpx` line below WARNING** (#466). `httpx` logs one
 `HTTP Request:` line at INFO per request, so under `setup_logging()` a pass
 over 100 pending rows printed 101 lines — measured at #466's triage, with a
 fake log and `httpx.MockTransport` — between the entry point's output and the
 exit report. Both the exit pass and the standalone command run the sweep
-inside `quiet_httpx()` (`src/logging_setup.py`), which holds the module-global
+inside `quiet_httpx()` (`src/call_log/quiet.py`), which holds the module-global
 `httpx` logger at WARNING or above and puts its level back afterwards, raised
 or not; `httpx` has no logger per client to configure instead. `httpcore` is
 left alone: it is its own logger, not a child of `httpx`, and it logs at DEBUG
@@ -2220,9 +2670,12 @@ none. Before, one row the database could not take rolled back every pass it
 was in, for good. A deferral binds only the row's id, so a refused deferral is
 the database's fault, not the row's, and loses the pass; a pass that did not
 land ends the sweep, since the next would fail alike. So does one whose commit
-was not confirmed, below, though its next pass may well land: both report
-`written` 0, and the sweep cannot tell them apart (#511). The savepoints cost
-two round trips a write, paid only after a failure.
+was not confirmed, below, though its next pass may well land. Both report
+`written` 0; the repository marks the unconfirmed one, and the sweep's
+*Stopped:* line says which of the two it was (#511). The standalone command
+takes the failure behind either as accounted for, and does not warn of it a
+second time. The savepoints cost two round trips a write, paid only after a
+failure.
 
 **A pass whose commit fails is not tried again** (#465). The retry above starts
 only on a failure before every write has executed — a write's execute, or its
@@ -2237,6 +2690,19 @@ commit did apply, the ledger reports a failure for a pass that landed, on
 purpose, because an outcome nobody can confirm must not read clean. When it
 truly failed, nothing was stamped, and its rows are left pending for a later
 sweep — unless an overlapping sweep stamped them first (#463).
+
+Two limits of that, both taken knowingly (#511). **A `COMMIT` the server itself
+refused is reported the same way**, *may have landed*, though its refusal may
+have proved that nothing applied: it costs one stopped sweep, with the rows
+left pending. Routing on SQLSTATE was not taken. The case is practically
+unreachable here (default isolation level, no deferred constraints; read from
+the code, not measured), nothing under `src/` classifies an exception by
+SQLSTATE, and an error that carries one can still leave the outcome unknown — a
+class-08 connection exception, or `57P01` in answer to the `COMMIT`; that last
+point is reasoned and **not measured**. **And the retry's own failed commit is
+not marked unconfirmed**: it is counted as a lost pass, and its *Stopped:* line
+says the pass failed on both tries. That claims no rollback, and does not say it
+may have landed, though it may have.
 
 **The bound is the age of the attempt, not a try count.** A count makes the
 terminal state a function of how often someone runs the sweep: once at exit gives
@@ -2373,8 +2839,8 @@ for years. It is recorded as a decision rather than left as an oversight.
 
 ### The descriptive acceptance reads
 
-Built in `src/db/repos/reads.py` (#429), with one method each on both
-repositories. There are seven: attempts per logical call, the bypass count by
+Built in `src/log_analysis/reads.py` (#429), with one method each on
+`AsyncLogAnalysis` and `SyncLogAnalysis` (`queries.py`). There are seven: attempts per logical call, the bypass count by
 `(entry_point, model)`, true cost per run on both levels, joint refusal per
 candidate set, provider variance within a run, generation-id agreement and the
 identity floor. They were written against revision `6c0e1d2a9b47` before any row
@@ -2403,8 +2869,8 @@ Four rules hold across all seven:
   `pending_enrichment`, whose empty list is harmless when it is wrong. An empty
   bypass count is a clean bill of health, and a read that did not run must not
   be able to issue one. Every read is counted in `LEDGER` **as a read**, apart
-  from the writes: once as attempted, and as ran or failed, with a failure's
-  first warning of a kind saying *read*. `pending_enrichment` and
+  from the writes: once as attempted, and as ran or failed, with every failure
+  a warning that says *read* (§*Failure policy*, #546). `pending_enrichment` and
   `newest_pending` count the same way. The run's line reports the two apart —
   for example *no writes were attempted; 6 of 7 reads ran; 1 failed (1×
   OSError)* — and a process that wrote and did not read gets the write-only
@@ -2436,16 +2902,16 @@ Reported on #429. Whether `only` accepts display names is **not observed**.
 
 ### The pin read
 
-Built in `src/db/repos/pin_read.py` (#430), beside the descriptive reads and in
+Built in `src/log_analysis/pin_read.py` (#430), beside the descriptive reads and in
 their shape: a statement builder, a pure shaping function, and one method on
-each repository. Four reads live there. The **pin read** judges one acceptance
+each of the two analysis classes. Four reads live there. The **pin read** judges one acceptance
 cell. The **positive control** is the pre-registration's §7 reproduction. The
 **acceptable set** is R-d's read over a family's pin reads, one read per
 cell: two reads of one cell are refused, since which is current is the
 caller's to say. **Failure rate
 against difficulty** is #7's read 7. Each implements the provider-acceptance
-pre-registration **as amended through its latest dated append, 2026-11-25**
-(#425), and cites it. None restates its numerals.
+pre-registration **as amended through its latest dated append, 2026-12-18**
+(#477), and cites it. None restates its numerals.
 
 - **Every numeral is declared.** α, the tolerance in force, R1's m, the
   reserve slot j, R2's n, the case list and its registered sha256 arrive in a
@@ -2471,40 +2937,54 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   `call_log.py` would otherwise import on the judge path. The bound itself is
   printed, by bisection, and no decision reads it.
 - **`regime` has no default**, on the shaping and on both repository methods.
-  It is read off the **contents** of `only`. *Forced* is one provider with
-  `allow_fallbacks` false, as §6 plants it. *Organic* is no `only`, and a
-  null `requested_provider` is organic, since the recorder, its only writer,
-  writes null for a call that sent no `provider` object. That
-  `model_args["provider"]` reaches the body as `provider`, and that removing
-  it from `model_args` sends no `provider`, was observed by
-  `scripts/probe_wire_params.py` and its control (dev-log 2026-08-25 session
-  1, item 2), on the judge's construction path to OpenRouter; the recorder's
-  copy into the column is read off the code. `model_args` is not the body as a
-  whole: `reasoning_effort` arrives as `reasoning.effort`. Pooling
-  null is a trade: a null request did not send `require_parameters`, which is
-  what keeps a provider that ignores `response_format` out, and organic pools
-  it with requests that did. No row should be null, since every config has
-  sent the object since before the recorder's first row (derived from git
-  history, not counted); #473 owns whether organic should split on it.
-  Anything else is another routing, counted and never pooled. That includes a
-  config pin and an `only` of one provider that allows fallbacks. An empty
-  `only` is not another routing but an unknown regime, alongside a request
-  that cannot be read, because what OpenRouter does with `only: []` has not
-  been observed; an observed probe could relax that (#439). The pin read
-  counts an unknown regime family-wide, so one such call makes every pin read
-  of its family inadmissible. A null is the recorder's only where the attempt
-  reached a call row: an attempt whose call row never landed reads
-  null from the join. Provider variance, joint refusal and the difficulty read
-  count it as unattributed before they read `requested_provider` (#471
-  round 1); the pin read and the positive control never see it, because their
-  join to the call is inner, and #474 owns counting it there. Every read that
-  classifies a regime takes `only` from one reader, `reads._only_of`.
-  `only` is not the whole regime: `allow_fallbacks` is read by
-  `pin_read._routing`, through which the pin read, the positive control and
-  the difficulty read classify, and not by provider variance or joint refusal.
-  So variance groups a forced pin with a one-provider `only` that allows
-  fallbacks, and the pin read does not. That is older than #439 and is
-  #473's.
+  It is read off the call's `llm_server` and its **whole** `requested_provider`
+  by one classifier, `reads._routing`, through which every regime read
+  classifies: the pin read, the positive control, the difficulty read,
+  provider variance and joint refusal (#473, ADR 0009). *Forced* is, on
+  OpenRouter, an `only` of one provider with `allow_fallbacks` false, as §6
+  plants it, read by `only`'s contents and not by the key's presence.
+  *Organic* is, on OpenRouter, exactly `{"require_parameters": true}`, the
+  request every config sends: without `require_parameters` OpenRouter may route
+  to a provider that ignores `response_format`, and its prose reply is the
+  `STRUCTURE_PROBLEM` these reads measure. It is a closed shape, because the
+  `provider` object has other keys that narrow the pool (`quantizations`,
+  `data_collection`, `max_price`, `zdr`) and an open rule would pool each into
+  organic. Anything else is another routing, counted and never pooled: a call
+  on any other server, whatever its request holds, since no other server
+  applies the `provider` object; a null `requested_provider`, which the
+  recorder, the column's only writer, writes for a call that sent no
+  `provider` object (observed on the wire by `scripts/probe_wire_params.py`
+  and its control, dev-log 2026-08-25 session 1, item 2); a request without
+  `require_parameters` true, or with `order`, `ignore` or any other key beside
+  it; a config pin; and an `only` of one provider that allows fallbacks. #439
+  and #471 read a null request as organic, and ADR 0009 reverses that. It is
+  counted as another routing, not refused as an unknown regime, so it blocks
+  only what it touches: served, the cell of the provider that served it; not
+  served and with no `only` in force, every pin read of its family, forced
+  or organic, since nothing places it (#536 round 1). An `only` in force
+  places an unserved call on the assumption, unobserved where fallbacks are
+  allowed, that `only` is a hard allowlist (#539). No recorded row should be null or another shape today,
+  since every config is OpenRouter and sends the organic request and the
+  recorder is the column's only writer; that is derived, not counted. An empty `only` is not another routing but an unknown regime,
+  alongside a request that cannot be read, because what OpenRouter does with
+  `only: []` has not been observed; an observed probe could relax that (#439).
+  The pin read counts an unknown regime family-wide, so one such call makes
+  every pin read of its family inadmissible. A null is the recorder's only
+  where the attempt reached a call row: an attempt whose call row never landed
+  reads null from the join. Provider variance, joint refusal and the
+  difficulty read count it as unattributed before they read the regime (#471
+  round 1). The pin read's join to the call is inner, so its attempt rows
+  never hold one, and it counts the orphans in its scope by a statement of
+  their own, under `orphan_clean` (#474). The positive control shares that
+  inner join and has no such statement, so an orphan in its scope is still
+  counted nowhere, and so is a bypass (#540). `only` is read by
+  one reader, `reads._only_of`, which the classifier calls. Provider variance
+  and joint refusal key their groups on the classifier's class as well as on
+  `only`, so a forced pin and a one-provider `only` that allows fallbacks are
+  two groups, and so are organic and another routing with no `only`. The
+  positive control counts the channel's other routings in `n_other_routing`,
+  and decides nothing on it. Its `n_unknown_regime` does decide: above zero, it
+  withholds the verdict (#477, ADR 0010).
 - **The read is sequential**, one row per attempt in time order. The rule-in
   point is the attempt that brings the cell to n. Rule-out is a run of
   consecutive failures whose uncorrected lower bound is above t (R5), which is
@@ -2529,7 +3009,8 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   qualifier on the label and not an outcome, because the rate stays. R-d reads
   only the pools the router chose from, never a pool under a measurement pin,
   which our own `only` shaped. The control's *not run* is its own outcome,
-  beside *attribution broken* and *attribution not checked*, and the control
+  beside *attribution broken*, *attribution not checked* and *regime unknown*,
+  and the control
   counts structure failures only, §7's quantity, per **call** on both sides
   of its rate: a call counts under the provider that served its last attempt,
   so a provider's transport retries cannot dilute its rate.
@@ -2539,20 +3020,27 @@ pre-registration **as amended through its latest dated append, 2026-11-25**
   predicate holding. Those are #430's five, regime uniform and no unknown
   regime, bypass clean, n exactly the declared n (and under a pin, no further),
   cases matching the case list, and both invariants passed. Two more come from
-  R-g and #34: one declared deadline, and the header carried. The last is
-  `commits_known`: every row the read had to place against a cause has a
-  commit to place it by.
+  R-g and #34: one declared deadline, and the header carried. The last two
+  are failed writes the read does not guess past: `commits_known`, every row
+  the read had to place against a cause has a commit to place it by, and
+  `orphan_clean`, no attempt in scope names a call with no row (#474), which
+  blocks on a call still in flight as well, by the trade below.
 - **Scope is the caller's runs, and ancestry is git's.** Each read takes
   `run_ids`, the acquisition window, whose bound is still open on map #6. R-i,
   and a cause's place against the rows, are read by
   `src.eval.pinned.git_is_ancestor`, which raises rather than read *cannot
   tell* as *does not descend*. A git that cannot answer about a full hash
-  costs the read. Within one shaping git is asked once per distinct cause and
-  commit, and never again for the same pair. Nothing is kept between reads.
+  costs the read, and so does one that hangs: each call is killed after
+  `src.eval.pinned.GIT_TIMEOUT_SECONDS` and raises (#482), except in the two
+  hangs `src.eval.pinned._git` names, which no timeout reaches. Within one
+  shaping git is asked once per distinct cause and commit, and never again for
+  the same pair. Nothing is kept between reads.
   A raise from git ends the shaping, and the cache ends with it, so a pair git
   cannot place is never answered. The async repository shapes this read, and
   no other, in a worker thread, so git's subprocesses do not block the event
-  loop (#443). A row whose run names no full hash has nothing to ask git
+  loop (#443). A cancel while it shapes there ends the await and not the
+  thread, and the read is counted as failed (#526). A row whose run names no
+  full hash has nothing to ask git
   of. That is a null `commit_sha`, which a failed `llm_run` write leaves, or
   the `"unknown"` that `git_state` writes into the `NOT NULL` column when git
   is unavailable. Such a row is counted in `n_no_commit` and, where a cause
@@ -2598,9 +3086,34 @@ Decided here, and flagged on the pull request rather than settled silently:
   `commits_known` fails when the read asked a row's descent and the row had
   no commit. With no cause and no re-test, nothing is asked, and the row is
   counted in `n_no_commit` and blocks nothing.
+- **An orphan is its own count, and any orphan blocks a pass** (#474). An
+  orphan is an attempt whose `call_id` matches no `llm_call` row, which
+  departure 3a allows and a failed call write leaves. It is not a bypass: it
+  names a call. The pin read's inner join to the call used to drop it uncounted;
+  `scope_orphans` now counts it by run and slug, scope-wide like the bypass
+  statement, and `orphan_clean` fails on any. The bypass read reports it as
+  `Bypass.n_orphaned`, in no group and not in `n_attributed`. The trade: an
+  attempt in a run still in flight, whose call row has not landed *yet*,
+  blocks too, because the read cannot tell it from one that never will.
+  Read after the run finishes. There is no `finished_at` gate. The bypass
+  read shares the cause and takes no run scope, so `n_orphaned` counts the
+  attempts of a call in flight in any process; it gates nothing, and is read
+  when nothing is running.
 - **The positive control is not run when no organic call ended on one of the
   named providers**, not only the reference. A comparison that never appeared did not
   create the condition either.
+- **An unknown regime withholds the positive control's verdict** (#477, ADR
+  0010). Unlike its neighbours here, this one is Bertan's decision and is
+  registered, as the pre-registration's amendment of 2026-12-18. Where the
+  control would agree or disagree, one unknown-regime attempt anywhere in its
+  `(model, channel)` family makes the outcome *regime unknown*. The control
+  leaves such a row out of its rates, and the row may have been an organic call
+  that would have turned the verdict. It is read last, so broken attribution,
+  attribution not checked and *not run* are reported as before. The rates and
+  both counts are returned all the same. The trade: an unknown-regime call that
+  did not end on a named provider, because another provider or none served its
+  last attempt, withholds the verdict too, though it could not have changed the
+  rates.
 - **Handoff is not bounded.** The lapsed-pass amendment lapses a pass on a cause
   recorded *before the acceptance read is handed off*, and where handoff falls is
   open on map #6. Until it is decided, every declared cause after the pass
@@ -2685,8 +3198,8 @@ someone inspects the table and finds fixture data in it, which is why the
 argument that it was already covered was worth checking rather than accepting.
 
 **6. `DB_URL` is a secret** and contains a password. It is a `SecretStr`, and it
-must not reach a log line, an exception message or a committed report. Connection
-errors love to quote the URL; log host and database name only.
+must not reach a log line, an exception message or a committed report. A
+connection error may quote the URL; log host and database name only.
 
 **7. `llm_server`, `requested_provider` and `served_provider` are three columns
 for a reason, and two of them can hold the same word.** Once providers are pinned
@@ -2727,7 +3240,7 @@ makes this visible; it does not fix it, and the fix belongs in `todo.md`.
 | 1 | Remote Supabase Postgres, **session** pooler on 5432 | Bertan, 26th |
 | 2 | SQLAlchemy + asyncpg, **repository pattern**, `models/` and `repos/` | Bertan, 26th |
 | 3 | **Alembic from the first commit** | Bertan, 26th |
-| 4 | Code lives in `src/db/`, config dependency one-way | assistant, 26th |
+| 4 | Code lives in `src/call_log/`, config dependency one-way | assistant, 26th |
 | 5 | Scope is **every LLM call**, product path included | Bertan, 26th |
 | 6 | **Both capture levels**: call-site wrapper + socket patch | Bertan, 26th |
 | 7 | Patch `httpx` **here**; extending `ai_common` stays open | Bertan, 26th |
@@ -2755,7 +3268,7 @@ makes this visible; it does not fix it, and the fix belongs in `todo.md`.
 Collected here so that a reader who knows the original design can find every
 difference in one place. The corrections are marked at the sections they
 correct; the departures are marked at the columns they affect and argued in
-`src/db/models/llm_log.py`, which is where someone reversing one would be.
+`src/call_log/models/llm_log.py`, which is where someone reversing one would be.
 
 **Two corrections. Both are cases where a decision was recorded and then
 silently not in force**, which is this project's recurring defect class rather
@@ -2767,9 +3280,9 @@ than a coincidence.
 | 2 | the empty `DB_URL` default makes the suite hermetic | it does not on a machine whose `.env` has a real URL; the gate is structural instead |
 
 **Six departures**, all deliberate, none of which changes what the log is for.
-The fifth is in §Failure policy — the first failure of each kind is logged
-rather than every failure — and is argued there. The rest are column departures,
-argued in `src/db/models/llm_log.py`.
+The fifth is in §Failure policy — a write's failures are logged once per kind
+rather than each one, though every failed read is logged — and is argued there.
+The rest are column departures, argued in `src/call_log/models/llm_log.py`.
 
 1. **`llm_run.git_dirty_paths` rather than a `git_dirty` boolean.**
    `chunk_store.git_state` argues against the boolean in its own docstring: it
@@ -2796,7 +3309,8 @@ argued in `src/db/models/llm_log.py`.
    attempt because the sweep's own filter needs it (`WHERE enriched_at IS NULL
    AND generation_id IS NOT NULL AND llm_server = 'openrouter'` as #436 wrote
    it; since #467 the id term is a disjunction, a body id or a header id with
-   `http_status` null — §*The enrichment sweep*; plus a 60 s floor on
+   `http_status` null or, since #520, 200 — §*The enrichment sweep*; plus a
+   60 s floor on
    `last_enrich_attempt_at`) and it cannot come from a join: the rows
    that most need filtering are exactly the ones with a null `call_id`.
 
@@ -2846,8 +3360,8 @@ match, and no number was spent.
   seam (§*The entry-point seam*, #433), so a run with `DB_URL` set should
   install the socket, write an `llm_run` row, `llm_call` rows from the five
   judge stages and `llm_attempt` rows from every OpenRouter completion, stamp
-  `finished_at` and `llm_run.seam_*` on a normal exit, and log the ledger's and
-  the seam counters' lines. That is **reasoned** from the code and tested over
+  `finished_at` and `llm_run.seam_*` on a normal exit, and log the exit report
+  (§*The entry-point seam*). That is **reasoned** from the code and tested over
   fakes and `httpx.MockTransport`, not observed: a wrapper-built `llm_call` row
   has landed at head only on the throwaway Postgres 17 (#428), the live
   repository writes were observed on 2026-08-26 at the first revision's column
@@ -2876,8 +3390,9 @@ match, and no number was spent.
 - **The sweep's index is proven eligible, not chosen at scale.** The live
   `EXPLAIN` of `pending_enrichment` (2026-11-30, #431) ran on an empty
   `llm_attempt`. It shows that the query's `WHERE` implies the partial index's
-  predicate — the body-id query of that date; the widened query of #467 does
-  not imply the live index until `9e4a467c0d21` is applied (*Applied* row).
+  predicate — the body-id query of that date; the widened query of #467 and
+  #520 does not imply the live index until `9e4a467c0d21` and `b7d3e1a5c942`
+  are applied (*Applied* row).
   That `EXPLAIN` does not show what the planner picks once the table holds
   rows and statistics. Nor does it bound the `Sort`: the index is keyed on
   `llm_server` alone, so every pending row for that server is read and sorted
@@ -2921,7 +3436,8 @@ match, and no number was spent.
   the *Stopped:* reason on the exit line is how to notice it. A judged panel
   run leaves far more than one pass, which is the standalone command's to
   clear, and the command runs with no budget. A sync exit's fetch that
-  trickles bytes is still unbounded (§*The enrichment sweep*).
+  trickles bytes is still unbounded, and so is a stalled name lookup on either
+  path (§*The enrichment sweep*).
 - **A row whose write the database refuses is never enriched.** It no longer
   blocks the sweep — the write is set aside as a deferral (§*The enrichment
   sweep*) — but nothing about the row changes, so it is fetched once a sweep,
@@ -2933,19 +3449,16 @@ match, and no number was spent.
   holding a `\u0000`, which JSONB refuses; none has been seen live. The
   set-aside path was run once on a throwaway Postgres 17 (footer), not on the
   live instance.
-- **A header-only id is swept only on a row that got no response** (#467).
-  The working set falls back to `generation_id_header` when `http_status` is
-  null, a raised body read, and nowhere else (§*The enrichment sweep*). Every
-  header-only row that kept a status stays out; two have a reason recorded: a
-  400, whose generation the endpoint was measured to hold nothing for (#23),
-  and a future streaming caller's 200, which is a new issue's decision. Since
-  #469 a 200 whose body `id` was blank is one of them, where before it was
-  stamped `UNREACHABLE` past the bound (#520 asks whether a 200 should be
-  taken by its header id). A 400
-  whose body read raised has a null status and is taken in, then stamped
-  `ABSENT` past the bound. Whether a header-only id resolves at the
-  endpoint is **unobserved**; one that does not is stamped `ABSENT` past the
-  give-up bound. No header-only row has been seen in a live table.
+- **A header-only id is swept only on a row with no response or a 200** (#467,
+  #520). The working set falls back to `generation_id_header` when
+  `http_status` is null, a raised body read, or 200, a body that gave no usable
+  `id` or a streamed one, which the row cannot tell apart (§*The enrichment
+  sweep*). Every header-only row with any other status stays out; a 400 has the
+  recorded reason, that the endpoint was measured to hold nothing for its
+  generation (#23). A 400 whose body read raised has a null status and is taken
+  in, then stamped `ABSENT` past the bound. Whether a header-only id resolves
+  at the endpoint is **unobserved**; one that does not is stamped `ABSENT` past
+  the give-up bound. No header-only row has been seen in a live table.
 - **Concurrent sweeps fetch the same rows.** The floor bounds sequential
   re-fetching only (§*The enrichment sweep*). Overlap needs two processes; one
   panel run is one process and cannot show it. Since #463, `FOUND` or `ABSENT`
@@ -2955,35 +3468,46 @@ match, and no number was spent.
   fetches at exit, with a pending row's deferral counted twice. It is accepted
   and unmeasured.
 - **A value the main error line quotes reaches the log.** `redact` withholds
-  a statement's bound parameters and Postgres's `DETAIL:`, `HINT:`, `QUERY:`
-  and `CONTEXT:` fields and `LINE n:` pointer, and both engines hide
-  parameters (#464), but it keeps
-  the exception's main line, because that line is the error. Postgres's
+  a statement's bound parameters and what the driver's text holds after its
+  main line, and both engines hide parameters (#464, #509), but it keeps
+  that main line, because that line is the error. Postgres's
   `invalid input syntax for type integer: "abc"` quotes the value it refused
   there, and so does asyncpg's client-side `invalid input for query argument
   $1: 'abc'`. A test pins that it survives, so this is a recorded trade and
-  not a silent gap. The enrichment sweep logs its write failures by type
-  only, so its `workspace_id` is not exposed to it.
-- **A value that spells SQLAlchemy's own lines can pass for them.** `redact`
-  finds where the server's text ends by reading the text, and Postgres quotes
-  a value raw, newlines included. Three shapes were captured in which a
-  value's forged `[SQL:` line or background link is kept, and what it
-  carries with it: a wrapped error with no statement (one at connect, COMMIT
-  or rollback, such as a deferred constraint, of which the schema has none),
-  and two driver errors SQLAlchemy did not wrap. `_withhold_bound_values`
-  names them and a test pins each; telling them apart needs the exception
-  rather than its text, which is
-  [#508](https://github.com/bgunyel/clause-and-effect/issues/508).
-- **A translated field label is not cut.** `redact` matches libpq's English
-  labels. libpq translates them on the client, through gettext, so a libpq
-  built with NLS under a non-English `LC_MESSAGES` writes `DÉTAIL :`,
-  `CONTEXTE :` and the like, and none of the server's fields is withheld.
-  The libpq psycopg bundles, which is what loads here
-  (`psycopg.pq.__impl__` is `binary`), imports no gettext function, so it
-  always writes English. The system libpq does, and is reached under
-  `PSYCOPG_IMPL=python` or `c`. A test pins the gap with the labels from
-  libpq's own French catalog; it is
-  [#509](https://github.com/bgunyel/clause-and-effect/issues/509).
+  not a silent gap. A value holding a newline is kept up to it. The
+  enrichment sweep logs its write failures by type only, so its
+  `workspace_id` is not exposed to it.
+- **The cut after the main line withholds text that names no value.** It asks
+  no line what it says, because libpq translates its field labels on the
+  client: one built with NLS under a non-English `LC_MESSAGES` writes
+  `DÉTAIL :`, `CONTEXTE :` and the like, and a cut that matched the English
+  ones withheld nothing there
+  ([#509](https://github.com/bgunyel/clause-and-effect/issues/509)). The
+  labels in the tests are SYNTHETIC, read from libpq's French and Turkish
+  catalogs: no live error through an NLS libpq has been captured. The cost is
+  diagnostic. psycopg's refused connection loses its second line, the hint
+  that asks whether the server is running. Where psycopg made more than one
+  attempt, one for each address a host name resolves to, only the last
+  attempt's main line is left, and an earlier address that failed for another
+  reason is not logged. Given a string, a `StatementError`
+  under `hide_parameters=True` loses its statement, and an error a
+  Query-invoked autoflush raised loses the driver's main line, which stands
+  behind SQLAlchemy's `detail` line; the exception, the form every caller
+  passes, keeps both. A password or URL holding a newline would be split by
+  the cut and match neither replacement, so the cut moves back to where it
+  starts, and the rest of the main line goes too.
+- **A string that spells SQLAlchemy's own lines can pass for them.** Postgres
+  quotes a value raw, newlines included. Given an exception, `redact` asks it
+  where the server's text ends: a `StatementError`'s own lines stand around
+  its `args[0]`, its detail lines in front and the rest after, and any other
+  exception has none of its own
+  ([#508](https://github.com/bgunyel/clause-and-effect/issues/508)). Given a
+  string it still reads the text, and three shapes were captured in which a
+  value's forged `[SQL:` line or background link is kept, and what it carries
+  with it: a wrapped error with no statement (one at connect, COMMIT or
+  rollback, such as a deferred constraint, of which the schema has none), and
+  two driver errors SQLAlchemy did not wrap. `_withhold_from_text` names
+  them and a test pins each. Every caller in `src` passes the exception.
 - **How often retries actually fire in a real run is unknown.** The probe forced
   them. Whether the published cost totals are 1% low or 60% low is exactly what
   the first logged panel run will answer.
@@ -3059,8 +3583,8 @@ What was checked on the live instance:
 
 The full commands and their output are on the ticket.
 
-**Verified against:** `dev-04` at the commit that added `src/db/repos/` — the
-storage half only, covered by 183 tests (`src/db/engine.py` 37, the models 104,
+**Verified against:** `dev-04` at the commit that added `src/call_log/repos/` — the
+storage half only, covered by 183 tests (`src/call_log/engine.py` 37, the models 104,
 the migration environment 9, the repositories 33), each file mutation-swept with
 no survivors. At that commit the capture half did not exist. Its logical-call
 half — the wrapper, the contexts and the recorder — has been built since, and is
@@ -3187,7 +3711,8 @@ index's predicate; `newest_pending` read `Index Scan using
 ix_llm_attempt_pending_enrichment` too. With five rows written — a body id, both
 ids, a header id with no status 30 h old, a header-only 400 and a header-only
 streamed 200 — the working set held three: `gen-raised` past the bound, then
-`gen-body` and `gen-both-body`. The 400 and the streamed 200 were left out, the
+`gen-body` and `gen-both-body`. The 400 and the streamed 200 were left out (the
+rule of that date; #520 has since taken the 200 in), the
 row carrying both ids was asked by its body id, and `newest_pending` named
 `gen-both-body`. `downgrade -1` restored the body-id predicate in `pg_indexes`,
 and `upgrade head` applied again. Seven single-edit mutations of the rule, the
@@ -3220,6 +3745,40 @@ the rest, which the earlier text here, reasoned and not observed, said the plann
 could not do. With `enable_seqscan` on, 17.4 read a `Seq Scan` with the whole rule
 in `Filter`, where at head it read the index scan above. Neither is a reading of a
 populated table, and Supabase's major version was not checked.
+
+**The header arm's 200 (#520) was checked on 2026-12-23** against a throwaway
+local Postgres 17.4 whose `data_directory` was read back as the session's own
+before anything was written. `upgrade 9e4a467c0d21:head --sql` printed, between
+its `BEGIN;` and `COMMIT;`:
+
+```
+DROP INDEX ix_llm_attempt_pending_enrichment;
+
+CREATE INDEX ix_llm_attempt_pending_enrichment ON llm_attempt (llm_server) WHERE enriched_at IS NULL AND (generation_id IS NOT NULL OR (generation_id IS NULL AND generation_id_header IS NOT NULL AND (http_status IS NULL OR http_status = 200)));
+
+UPDATE alembic_version SET version_num='b7d3e1a5c942' WHERE alembic_version.version_num = '9e4a467c0d21';
+```
+
+At head, `alembic check` reported *No new upgrade operations detected*,
+`downgrade -1` restored the `9e4a467c0d21` predicate in `pg_indexes`, and
+`upgrade head` applied again. On an empty table, `EXPLAIN` of
+`pending_enrichment` and of `newest_pending`, as `statements.py` compiles them,
+read `Index Scan using ix_llm_attempt_pending_enrichment` under the planner's
+defaults and with `enable_seqscan` off, the id disjunction absent from
+`Filter`. With `plan_cache_mode = force_generic_plan`, the same predicate
+prepared with `200` as a literal read that index, and with `$1` read a
+`Seq Scan`. At `6c0e1d2a9b47` and at `9e4a467c0d21`, each on its own empty
+table, the two statements read the plans the *Applied* row gives. With ten rows
+written, the working set held four: the header id with no status 30 h old, past
+the bound, then the body id, both ids and the header-only 200. Header-only 201,
+400, 429 and 502 rows and two rows with no id were left out, and
+`newest_pending` named the header-only 200. None of this is a reading of a
+populated, analyzed table. Neither `9e4a467c0d21` nor `b7d3e1a5c942` is
+applied to the live instance. This document's statements of the header arm were
+checked against the code at `a093d9b`; eight single-edit mutations of the arm,
+its inline literal, the model's predicate and the revision were each caught by
+`tests/test_db_sweep.py`, `test_db_repos.py`, `test_db_models.py` or
+`test_migrations.py`.
 
 What was checked against the live Supabase instance on 2026-08-26, rather than
 reasoned about: the connection parameters as the server reports them, the DDL
