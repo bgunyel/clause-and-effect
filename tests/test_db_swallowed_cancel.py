@@ -227,7 +227,7 @@ def write(log):
 
 
 def read(log):
-    return log._read(lambda: [text("SELECT 1")], lambda rows: "shaped", what="r")
+    return log.read(lambda: [text("SELECT 1")], lambda rows: "shaped", what="r")
 
 
 def pending(log):
@@ -646,7 +646,7 @@ def test_a_cancel_asked_for_while_a_read_shapes_arrives_once(run_over, ends):
         return "shaped"
 
     def shaping_read(log):
-        return log._read(lambda: [text("SELECT 1")], shape, what="r")
+        return log.read(lambda: [text("SELECT 1")], shape, what="r")
 
     outcome = run_over(script, lambda log: cancelled_and_then(log, shaping_read))
 

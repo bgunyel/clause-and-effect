@@ -32,7 +32,9 @@ from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
-from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, reads, reset_ledger
+from src.db.repos import LEDGER, reset_ledger
+from src.log_analysis import reads
+from src.log_analysis.queries import AsyncLogAnalysis, SyncLogAnalysis
 
 
 def sql(statement) -> str:
@@ -1153,7 +1155,7 @@ def resolve(result):
     return result
 
 
-@pytest.fixture(params=[SyncCallLog, AsyncCallLog], ids=["sync", "async"])
+@pytest.fixture(params=[SyncLogAnalysis, AsyncLogAnalysis], ids=["sync", "async"])
 def flavour(request):
     return request.param
 
@@ -1213,7 +1215,7 @@ class _AsyncRows(_Rows):
 
 
 def answering(monkeypatch, flavour, answers):
-    is_async = flavour is AsyncCallLog
+    is_async = flavour is AsyncLogAnalysis
     connection = (_AsyncRows if is_async else _Rows)(answers)
     monkeypatch.setattr(
         engine_module,
@@ -1308,7 +1310,7 @@ def test_a_row_the_shaping_cannot_read_fails_the_read_and_never_the_caller(
     flavour, enabled, monkeypatch
 ):
     """
-    The shaping runs inside ``_read``'s ``try``. A row of the wrong width is
+    The shaping runs inside the log's ``read``'s ``try``. A row of the wrong width is
     a ``ValueError`` in the unpacking, and it costs the read, counted.
     """
     answering(monkeypatch, flavour, [[(200, 0)]])
@@ -1376,7 +1378,7 @@ def test_candidate_sets_given_as_a_generator_are_read_and_not_used_up(
 
 
 # Each read's shaping function and its statement count, written out (#443,
-# #481 review round 1, W1): the async repository shapes every one of these on
+# #481 review round 1, W1): the async class shapes every one of these on
 # the event loop. Only the pin read is shaped off it, and a default that sent
 # every shaping to a worker thread, or one read that opted in, is red here.
 SHAPES = {
@@ -1391,9 +1393,9 @@ SHAPES = {
 
 
 @pytest.mark.parametrize("method, kwargs", READ_METHODS)
-def test_the_async_repository_shapes_every_read_on_the_event_loop(enabled, monkeypatch, method, kwargs):
+def test_the_async_class_shapes_every_read_on_the_event_loop(enabled, monkeypatch, method, kwargs):
     name, statements = SHAPES[method]
-    answering(monkeypatch, AsyncCallLog, [[] for _ in range(statements)])
+    answering(monkeypatch, AsyncLogAnalysis, [[] for _ in range(statements)])
     threads = []
 
     def shape(*row_sets, **_):
@@ -1403,7 +1405,7 @@ def test_the_async_repository_shapes_every_read_on_the_event_loop(enabled, monke
     monkeypatch.setattr(reads, name, shape)
 
     async def read_on_a_loop():
-        return threading.get_ident(), await getattr(AsyncCallLog(), method)(**kwargs)
+        return threading.get_ident(), await getattr(AsyncLogAnalysis(), method)(**kwargs)
 
     loop_thread, result = asyncio.run(read_on_a_loop())
 

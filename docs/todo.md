@@ -2506,8 +2506,8 @@ per the priority order above.
   not answer that; two steps do, each in `docs/design/llm-call-log.md`:
   1. The run. What it should write, and how to read its exit report against
      the rows it wrote: *Known gaps*.
-  2. The true cost per run, `true_cost_per_run()` on `SyncCallLog` or
-     `AsyncCallLog`, which sets `SUM(llm_attempt.cost)` beside the sum of
+  2. The true cost per run, `true_cost_per_run()` on `SyncLogAnalysis` or
+     `AsyncLogAnalysis`, which sets `SUM(llm_attempt.cost)` beside the sum of
      `llm_call.cost` and counts the unpriced rows of each apart (§*The
      descriptive acceptance reads*). No command runs it yet, and it has never
      been run against real data. It does not wait on the enrichment sweep:

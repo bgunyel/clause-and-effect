@@ -58,8 +58,9 @@ from pydantic import SecretStr
 from sqlalchemy.dialects import postgresql
 
 from src.db import engine as engine_module
-from src.db.repos import LEDGER, AsyncCallLog, SyncCallLog, reset_ledger
-from src.db.repos import pin_read as pr
+from src.db.repos import LEDGER, reset_ledger
+from src.log_analysis import pin_read as pr
+from src.log_analysis.queries import AsyncLogAnalysis, SyncLogAnalysis
 from src.eval import pinned as pinned_module
 from src.eval.pinned import PinnedCase, PinnedCases
 
@@ -2112,7 +2113,7 @@ def resolve(result):
     return asyncio.run(result) if inspect.isawaitable(result) else result
 
 
-@pytest.fixture(params=[SyncCallLog, AsyncCallLog], ids=["sync", "async"])
+@pytest.fixture(params=[SyncLogAnalysis, AsyncLogAnalysis], ids=["sync", "async"])
 def flavour(request):
     return request.param
 
@@ -2160,7 +2161,7 @@ class _AsyncRows(_Rows):
 
 
 def answering(monkeypatch, flavour, answers):
-    is_async = flavour is AsyncCallLog
+    is_async = flavour is AsyncLogAnalysis
     connection = (_AsyncRows if is_async else _Rows)(answers)
     monkeypatch.setattr(
         engine_module,
@@ -3099,7 +3100,7 @@ def test_an_ancestry_raise_reaches_the_caller_at_the_first_ask():
 
 
 def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatch):
-    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), [], []])
+    answering(monkeypatch, AsyncLogAnalysis, [cell(commit_sha=AFTER), [], []])
     threads = []
 
     def ask(ancestor, descendant):
@@ -3108,7 +3109,7 @@ def test_the_async_pin_read_asks_ancestry_off_the_event_loop(enabled, monkeypatc
 
     async def read_on_a_loop():
         loop_thread = threading.get_ident()
-        result = await AsyncCallLog().pin_read(
+        result = await AsyncLogAnalysis().pin_read(
             declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
         )
@@ -3138,14 +3139,14 @@ def test_the_async_difficulty_read_counts_tokens_on_the_event_loop(enabled, monk
     ``count_tokens``, whose blocking is not measured, on the loop as before
     #443.
     """
-    answering(monkeypatch, AsyncCallLog, [[served("gdpr_art6_case1")]])
+    answering(monkeypatch, AsyncLogAnalysis, [[served("gdpr_art6_case1")]])
     threads = []
 
     def counted(quote):
         threads.append(threading.get_ident())
         return words(quote)
 
-    loop_thread, result = on_the_loop(lambda: AsyncCallLog().failure_rate_against_difficulty(
+    loop_thread, result = on_the_loop(lambda: AsyncLogAnalysis().failure_rate_against_difficulty(
         regime=pr.Regime.ORGANIC, run_ids=[RUN], cases=QUOTES, count_tokens=counted,
     ))
 
@@ -3155,7 +3156,7 @@ def test_the_async_difficulty_read_counts_tokens_on_the_event_loop(enabled, monk
 
 def test_the_async_positive_control_shapes_on_the_event_loop(enabled, monkeypatch):
     """The same mirror for the third read that shares the pin read's module."""
-    answering(monkeypatch, AsyncCallLog, [[]])
+    answering(monkeypatch, AsyncLogAnalysis, [[]])
     threads = []
 
     def shape(rows, **_):
@@ -3164,7 +3165,7 @@ def test_the_async_positive_control_shapes_on_the_event_loop(enabled, monkeypatc
 
     monkeypatch.setattr(pr, "shape_positive_control", shape)
 
-    loop_thread, result = on_the_loop(lambda: AsyncCallLog().positive_control(
+    loop_thread, result = on_the_loop(lambda: AsyncLogAnalysis().positive_control(
         model=MODEL, channel=CHANNEL, reference=PARASAIL, comparisons=[VENICE], run_ids=[RUN],
     ))
 
@@ -3184,7 +3185,7 @@ def test_a_pin_read_cancelled_while_it_shapes_is_one_failed_read_and_its_thread_
     failed, once, for the cancel** (#526); until then it was counted neither
     way, an exception to the call log's *never silent* rule.
     """
-    answering(monkeypatch, AsyncCallLog, [cell(commit_sha=AFTER), [], []])
+    answering(monkeypatch, AsyncLogAnalysis, [cell(commit_sha=AFTER), [], []])
     asked, release = threading.Event(), threading.Event()
     finished = []
 
@@ -3197,7 +3198,7 @@ def test_a_pin_read_cancelled_while_it_shapes_is_one_failed_read_and_its_thread_
         return ancestry(ancestor, descendant)
 
     async def cancel_while_shaping():
-        read = asyncio.create_task(AsyncCallLog().pin_read(
+        read = asyncio.create_task(AsyncLogAnalysis().pin_read(
             declaration=declaration(causes=(pr.Cause(sha=CAUSE, reaches=None),)),
             regime=pr.Regime.FORCED, run_ids=[RUN], ancestry=ask,
         ))

@@ -5,17 +5,17 @@ These are #7's reads 2 to 6, as amended, and #23's two: attempts per logical
 call, the bypass count, true cost per run, joint refusal, provider variance
 within a run, generation-id agreement and the identity floor. The pin read and
 failure rate against difficulty, #7's 1 and 7, are #430's, in
-:mod:`src.db.repos.pin_read`. These are written
+:mod:`src.log_analysis.pin_read`. These are written
 against the post-migration schema (revision ``6c0e1d2a9b47``) before any row
 exists, so the bar can be run before the first acquisition call (#427).
 
 Each read is a **statement builder** and a **shaping function**. The builder
 returns a Core ``Select`` that is never executed here. The shaping function is
 pure, over the row tuples that statement returns. The executors on
-:class:`~src.db.repos.call_log.AsyncCallLog` and
-:class:`~src.db.repos.call_log.SyncCallLog` do nothing but join the two. So the
+:class:`~src.log_analysis.queries.AsyncLogAnalysis` and
+:class:`~src.log_analysis.queries.SyncLogAnalysis` do nothing but join the two. So the
 SQL is asserted as a compiled literal, and the result logic over literal tuples,
-with no database (``tests/test_db_reads.py``).
+with no database (``tests/test_log_analysis_reads.py``).
 
 **No filter is silent.** Every read returns its value together with the counts
 it excluded. Where a read depends on a predicate, such as *header carried*,

@@ -115,6 +115,11 @@ call `sys.exit` after the block, not inside it, and parse arguments before it
 — the enrichment sweep (`src/db/sweep.py`) is built and has not yet swept a
 live row.
 
+**`src/log_analysis/`** — what the log is read for: the acceptance reads and the
+pin read, through the log's public `read`. It imports `src/db/` and never the
+reverse, because the log is to move to `ai-common` and the analysis stays
+(#587, `tests/test_log_boundary.py`).
+
 **Two DB drivers on purpose.** asyncpg serves the async judge path, psycopg the
 sync product path; an asyncpg connection is bound to the loop that opened it, so
 a sync caller cannot borrow the async pool. Only one is ever built per process,
