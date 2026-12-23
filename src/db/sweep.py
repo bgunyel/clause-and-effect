@@ -117,7 +117,8 @@ knowingly.** An outage costs three fetches before the sweep stops — two rows
 and a control — where it once cost one; at an exit whose fetches time out,
 that is three timeouts, each of them :data:`FETCH_TIMEOUT` per phase and not a
 deadline on the fetch. The exit's budget below bounds them on the async path,
-and on the sync path caps each phase, which leaves a trickle unbounded.
+and on the sync path caps each phase, which leaves a trickle unbounded. On
+neither path does it bound a name lookup (the second trade, below).
 A failure that nothing in reach can judge — a lone failure at the end of a
 pass with no answered id, or a pair that is the pass's tail and holds the
 newest pending row — is never stamped in that pass, and is fetched again at
@@ -230,6 +231,32 @@ after it (``test_the_sync_trade_a_fetch_that_outruns_the_budget_and_answers_is_t
 The async path has no such gap, and the judge, whose runs leave the most rows,
 exits through it.
 
+**The second trade, taken knowingly: a name lookup is bounded on neither
+path** (#518). ``httpx`` resolves the endpoint's host while connecting, and no
+timeout reaches the ``getaddrinfo`` that does it. What bounds it is the
+resolver, not the budget. **Sync:** ``socket.create_connection`` calls it with
+no timeout, so the sweep is held for as long as it takes. **Async:** it runs on
+the loop's default executor. The await is abandoned, by the connect timeout or
+by the budget, and the sweep returns, but the thread runs on. ``asyncio.run``
+joins it for up to 300 s, and when that gives up the interpreter's atexit join
+waits for it with **no timeout**: the process exits when the lookup ends, so
+300 s is no cap. Measured on 2026-12-23
+(``docs/eval-reports/2026-12-23-sweep-name-resolution``): against glibc's
+resolver asking a server that never answered, one lookup took 120 s and held
+the exit that long on each path; against a patched ``getaddrinfo``, a 330 s one
+held an async exit 330 s. **Why it is narrow:** a client is one per pass with
+keep-alive, so a healthy pass looks up once, and once more per reconnect; and
+where the resolver caches, as the development machine's local stub does, an
+exit just after the run's own calls to the host should be answered from the
+cache — expected, not measured, and not so for an exit that made no such call.
+No stall at a real exit has been observed. **A lookup that fails is not paid
+once:** it leaves no connection to keep, so every fetch looks up again, three
+in an outage before the control ends the pass. With glibc's default options and
+a resolver that never answers that is 20 s each and 60 s for a sync sweep, past
+the budget with no single lookup near it
+(``test_the_sync_trade_a_name_lookup_that_outruns_the_budget_holds_the_sweep``,
+``test_the_async_trade_a_stalled_lookups_thread_outlives_the_sweep_and_holds_the_exit``).
+
 The fetches go through ``httpx``, so the socket patch sees them and
 passes them through; the exit report states them apart from the run's own, and
 ``llm_run.seam_unmatched``, stamped before the sweep, does not count them.
@@ -272,10 +299,13 @@ EXIT_PASSES = 1
 # on the whole fetch, so a server that trickles bytes inside it holds a fetch
 # longer (#436's review round 4). Not derived from a timing: the slowest of the
 # 342 fetches timed on 2026-12-07 took 2.13 s, about a fifth of it. At an
-# exit the budget left caps it too (`EXIT_BUDGET`, #468).
+# exit the budget left caps it too (`EXIT_BUDGET`, #468). Neither reaches the
+# name lookup inside the connect (#518, module docstring).
 FETCH_TIMEOUT = 10.0
 # The exit sweep's wall-clock budget, in seconds, from the sweep's start on a
-# monotonic clock (#468). Derived from the timing in
+# monotonic clock (#468). It bounds neither a sync fetch that trickles nor a
+# name lookup on either path (#518; both trades are in the module docstring).
+# Derived from the timing in
 # docs/eval-reports/2026-12-07-generation-fetch-timing, 2026-12-07: an exit
 # pass fetches up to 100 rows on one client, each once, and they are costed as
 # first lookups; a record asked again is cached (about 0.04 s). An id asked a

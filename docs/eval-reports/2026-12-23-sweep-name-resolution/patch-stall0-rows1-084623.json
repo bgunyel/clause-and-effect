@@ -1,0 +1,61 @@
+{
+  "started_utc": "2026-12-23T08:46:23+00:00",
+  "resolver": "patch",
+  "stall": 0.0,
+  "rows": 1,
+  "python": "3.13.15",
+  "resolv_conf": [
+    "nameserver 127.0.0.53",
+    "options edns0 trust-ad",
+    "search ."
+  ],
+  "proxy_variables": [],
+  "results": [
+    {
+      "path": "sync",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 0.043,
+      "asyncio_run_returned": null,
+      "process_exited": 0.234,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 0.042,
+          "ended": 0.043,
+          "raised": "gaierror: [Errno -3] probe: the resolver gave up"
+        }
+      ],
+      "warnings": []
+    },
+    {
+      "path": "async",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 0.093,
+      "asyncio_run_returned": 0.094,
+      "process_exited": 0.301,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 0.09,
+          "ended": 0.092,
+          "raised": "gaierror: [Errno -3] probe: the resolver gave up"
+        }
+      ],
+      "warnings": []
+    }
+  ]
+}

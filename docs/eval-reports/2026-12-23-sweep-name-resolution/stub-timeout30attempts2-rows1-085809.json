@@ -1,0 +1,145 @@
+{
+  "started_utc": "2026-12-23T08:58:09+00:00",
+  "resolver": "stub",
+  "stall": null,
+  "rows": 1,
+  "python": "3.13.15",
+  "resolv_conf": [
+    "nameserver 127.0.0.1",
+    "search .",
+    "options timeout:30 attempts:2"
+  ],
+  "proxy_variables": [],
+  "results": [
+    {
+      "path": "sync",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 120.166,
+      "asyncio_run_returned": null,
+      "process_exited": 120.317,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "MainThread",
+          "started": 0.043,
+          "ended": 120.166,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "dns_queries": [
+        {
+          "at": 0.047,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.047,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 30.076,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 30.076,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 60.106,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 60.106,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 90.136,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 90.136,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    },
+    {
+      "path": "async",
+      "budget": 45.0,
+      "fetch_timeout": 10.0,
+      "sweep_returned": 10.072,
+      "asyncio_run_returned": 120.185,
+      "process_exited": 120.35,
+      "fetched": 1,
+      "stopped": null,
+      "writes": [
+        null
+      ],
+      "lookups": [
+        {
+          "host": "openrouter.ai",
+          "thread": "asyncio_0",
+          "started": 0.061,
+          "ended": 120.182,
+          "raised": "gaierror: [Errno -3] Temporary failure in name resolution"
+        }
+      ],
+      "warnings": [],
+      "dns_queries": [
+        {
+          "at": 0.062,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 0.062,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 30.091,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 30.091,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 60.122,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 60.122,
+          "name": "openrouter.ai",
+          "type": 28
+        },
+        {
+          "at": 90.152,
+          "name": "openrouter.ai",
+          "type": 1
+        },
+        {
+          "at": 90.152,
+          "name": "openrouter.ai",
+          "type": 28
+        }
+      ]
+    }
+  ]
+}

@@ -57,7 +57,8 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   ``finished_at`` and the run's ``seam_matched`` / ``seam_unmatched``; then the
   enrichment sweep (:mod:`src.db.sweep`, #436), one pass over the **global**
   working set, so any process's pending rows and not only this run's, under
-  ``sweep.EXIT_BUDGET`` seconds of wall clock for its fetches (#468). It runs
+  ``sweep.EXIT_BUDGET`` seconds of wall clock for its fetches (#468), which
+  does not bound their name lookup (#518, ``src.db.sweep``). It runs
   whatever warm-up said, for the reason the patch goes on whatever it said: an
   exit can come hours after a warm-up that failed once, and the database may be
   back by then. When it is not, the sweep's first read costs a connect timeout
@@ -520,9 +521,11 @@ async def _sweep_async() -> None:
     """
     The exit sweep (#436): ``EXIT_PASSES`` passes of :mod:`src.db.sweep`
     through the judge path's repository, under ``EXIT_BUDGET`` seconds of
-    wall clock (#468), so a slow generation endpoint cannot hold the exit;
-    what it does not reach is the standalone command's. Imported here, so
-    importing the seam loads neither ``httpx`` nor SQLAlchemy.
+    wall clock (#468), so that a slow generation endpoint does not hold the
+    exit; what it does not reach is the standalone command's. A stalled name
+    lookup can still hold it, and so can a trickling response on the sync path
+    (``src.db.sweep``, its two trades, #518). Imported here, so importing the
+    seam loads neither ``httpx`` nor SQLAlchemy.
 
     Under :func:`~src.logging_setup.quiet_httpx` (#466): ``httpx``'s line per
     fetch would land between the entry point's output and the exit report,
