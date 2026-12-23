@@ -1077,10 +1077,38 @@ def _raises_import_error(module, name: str, named: str | None):
     return fault
 
 
+class _Broke(Exception):
+    """
+    What a broken name raises here. A class of this file's own, straight under
+    ``Exception``, so a guard narrowed to any builtin lets it out. Not
+    ``AttributeError`` in particular: ``getattr``'s default takes that one, and
+    a read raising it would pass with no guard at all.
+    """
+
+
+class _Interrupt(BaseException):
+    """
+    An interrupt: under ``BaseException`` and not ``Exception``. Not
+    ``KeyboardInterrupt``, which pytest lets through when it renders a failing
+    test's values: a fixture raising that one can end the session instead of
+    failing the test.
+    """
+
+
+class _UntestableName:
+    """An ``ImportError``'s ``.name`` whose truth cannot be tested (#563)."""
+
+    def __init__(self, broke=_Broke):
+        self._broke = broke
+
+    def __bool__(self):
+        raise self._broke("bool broke")
+
+
 class _UnformattableName:
     """An ``ImportError``'s ``.name`` that cannot be put into a line (#563)."""
 
-    def __init__(self, broke=ValueError):
+    def __init__(self, broke=_Broke):
         self._broke = broke
 
     def __str__(self):
@@ -1090,7 +1118,7 @@ class _UnformattableName:
 class _UnreadableNameError(ImportError):
     """An ``ImportError`` whose ``.name`` cannot be read (#563)."""
 
-    broke = ValueError
+    broke = _Broke
 
     @property
     def name(self):
@@ -1100,7 +1128,7 @@ class _UnreadableNameError(ImportError):
 class _InterruptedNameError(_UnreadableNameError):
     """One whose read is interrupted, which no guard may take for a failure."""
 
-    broke = KeyboardInterrupt
+    broke = _Interrupt
 
 
 def _raises_an_import_error_with_no_readable_name(
@@ -1311,11 +1339,16 @@ WITHHELD_FAULTS = {
         "Call log: setting up the run failed (AttributeError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
-    # The two halves of naming the module can each raise (#563): reading
-    # `.name`, and formatting what was read into the line.
+    # The three steps of naming the module can each raise (#563): reading
+    # `.name`, testing its truth, and formatting it into the line.
     "a .name that cannot be read": (
         _raises_an_import_error_with_no_readable_name(context_module, "reset_run"),
         "Call log: setting up the run failed (_UnreadableNameError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
+    "a .name whose truth cannot be tested": (
+        _raises_import_error(context_module, "reset_run", _UntestableName()),
+        "Call log: setting up the run failed (ImportError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
     "a .name that cannot be formatted": (
@@ -1686,6 +1719,13 @@ SEAM_CHECK_FAULTS = {
         "Could not check for the call log seam (_UnreadableNameError: "
         "<message withheld: the redactor could not be loaded>).",
     ),
+    "a .name whose truth cannot be tested": (
+        _redactor_cannot_import_either(
+            _raises_import_error(seam, "entered", _UntestableName())
+        ),
+        "Could not check for the call log seam (ImportError: "
+        "<message withheld: the redactor could not be loaded>).",
+    ),
     "a .name that cannot be formatted": (
         _redactor_cannot_import_either(
             _raises_import_error(seam, "entered", _UnformattableName())
@@ -1737,8 +1777,11 @@ INTERRUPTED_NAMES = {
     "read": lambda module, name: _raises_an_import_error_with_no_readable_name(
         module, name, _InterruptedNameError
     ),
+    "truth test": lambda module, name: _raises_import_error(
+        module, name, _UntestableName(broke=_Interrupt)
+    ),
     "format": lambda module, name: _raises_import_error(
-        module, name, _UnformattableName(broke=KeyboardInterrupt)
+        module, name, _UnformattableName(broke=_Interrupt)
     ),
 }
 
@@ -1747,10 +1790,10 @@ INTERRUPTED_NAMES = {
 def test_an_interrupt_while_the_seam_check_names_a_module_propagates(
     secret_url, builds, monkeypatch, step
 ):
-    """The handler's guard catches ``Exception``, so a Ctrl-C is not taken (#563)."""
+    """The handler's guard catches ``Exception``, so an interrupt is not taken (#563)."""
     _redactor_cannot_import_either(INTERRUPTED_NAMES[step](seam, "entered"))(monkeypatch)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(_Interrupt):
         builds()
 
 
@@ -1762,7 +1805,7 @@ def test_an_interrupt_while_the_seam_names_a_module_propagates(
     INTERRUPTED_NAMES[step](context_module, "reset_run")(monkeypatch)
     monkeypatch.setitem(sys.modules, "src.db.engine", None)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(_Interrupt):
         run_seam("sync")
 
 

@@ -127,9 +127,9 @@ def _warn_outside_the_seam() -> None:
     is no redacted text the message is withheld in ``_failed``'s words, which
     say whether the redactor could not be loaded or loaded and raised, naming
     ``exc.name`` in the first case for an ``ImportError`` that carries one. Where
-    reading or formatting that name raises, the module is left out, under one
-    guard over both, as ``_failed`` has it (#563). The exception's class is
-    still named.
+    reading, truth-testing or formatting that name raises, the module is left
+    out, under one guard over all three, as ``_failed`` has it (#563). The
+    exception's class is still named.
     """
     global _warned_outside_the_seam
     if _warned_outside_the_seam:

@@ -930,6 +930,23 @@ def test_nothing_is_recorded_and_no_git_is_run_when_the_log_is_off(monkeypatch, 
 UNRENDERABLE = "<message withheld: it could not be rendered as text>"
 
 
+class _Broke(Exception):
+    """
+    What a broken ``__str__`` or ``__repr__`` raises here. A class of this
+    file's own, straight under ``Exception``, so a guard narrowed to any
+    builtin lets it out.
+    """
+
+
+class _Interrupt(BaseException):
+    """
+    An interrupt: under ``BaseException`` and not ``Exception``. Not
+    ``KeyboardInterrupt``, which pytest lets through when it renders a failing
+    test's values: a fixture raising that one ends the session where the code
+    under test never rendered it.
+    """
+
+
 class _Unprintable(RuntimeError):
     """A provider's exception whose message cannot be rendered."""
 
@@ -937,18 +954,13 @@ class _Unprintable(RuntimeError):
     # file under.
     __module__ = "a_provider"
 
-    def __init__(self, broke=ValueError):
+    def __init__(self, broke=_Broke):
         super().__init__()
         self.renders = 0
         self._broke = broke
 
     def __str__(self):
         self.renders += 1
-        # An interrupt is raised once. pytest renders a failing test's
-        # exceptions, and a second interrupt would end the session instead of
-        # failing the test.
-        if self.renders > 1 and self._broke is KeyboardInterrupt:
-            return "rendered"
         raise self._broke("str broke")
 
 
@@ -965,7 +977,7 @@ class _UnprintableResponseError(LlmResponseError):
 
     def __str__(self):
         self.renders += 1
-        raise ValueError("str broke")
+        raise _Broke("str broke")
 
 
 def _unprintable_from_the_model(monkeypatch):
@@ -1041,6 +1053,31 @@ def test_with_the_log_off_a_failures_message_is_never_rendered(
     assert raised.renders == 0
 
 
+class _Falsy(RuntimeError):
+    """A provider's exception that is false in a truth test."""
+
+    __module__ = "a_provider"
+
+    def __bool__(self):
+        return False
+
+
+def test_a_falsy_exception_still_has_its_text_and_its_class_in_the_row(wrapper):
+    """
+    Whether there was a failure is asked with ``is not None``. A truth test
+    would run the exception's own ``__bool__``, and here would write the row as
+    though nothing had been raised.
+    """
+    raised = _Falsy("it broke")
+
+    with pytest.raises(_Falsy) as caught:
+        wrapper.call(_FakeRunnable(raises=raised))
+
+    assert caught.value is raised
+    assert wrapper.rows[0].error_type == "a_provider._Falsy"
+    assert wrapper.rows[0].error_message == "it broke"
+
+
 def test_the_redactor_words_an_unrenderable_message_the_same_way():
     """The other side of the restated literal."""
     assert engine_module.redact(_Unprintable()) == UNRENDERABLE
@@ -1049,20 +1086,15 @@ def test_the_redactor_words_an_unrenderable_message_the_same_way():
 class _UnreprableError(ValueError):
     """A parsing error that cannot be rendered into the message quoting it."""
 
-    def __init__(self, broke=ValueError):
+    def __init__(self, broke=_Broke):
         super().__init__()
-        self.renders = 0
         self._broke = broke
 
     def __repr__(self):
-        self.renders += 1
-        # Once, for the reason `_Unprintable.__str__` gives.
-        if self.renders > 1 and self._broke is KeyboardInterrupt:
-            return "rendered"
         raise self._broke("repr broke")
 
 
-def _a_payload_with_an_unreprable_parsing_error(broke=ValueError):
+def _a_payload_with_an_unreprable_parsing_error(broke=_Broke):
     return a_payload(
         raw=a_message(content="I cannot answer that."),
         parsing_error=_UnreprableError(broke),
@@ -1121,20 +1153,20 @@ def test_a_wrapper_with_the_log_off_raises_an_unrenderable_parsing_error_as_any_
 
 
 def test_an_interrupt_from_a_parsing_errors_rendering_propagates():
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(_Interrupt):
         call_module.require_payload(
-            _a_payload_with_an_unreprable_parsing_error(broke=KeyboardInterrupt)
+            _a_payload_with_an_unreprable_parsing_error(broke=_Interrupt)
         )
 
 
 def test_an_interrupt_from_the_rendering_is_not_taken_for_a_failure_to_render(wrapper):
     """
-    The guard catches ``Exception``: a Ctrl-C while a failure is being logged
-    propagates, as ``llm_call`` says it does (#393).
+    The guard catches ``Exception``: an interrupt while a failure is being logged
+    propagates, as ``llm_call`` says a Ctrl-C does (#393).
     """
-    raised = _Unprintable(broke=KeyboardInterrupt)
+    raised = _Unprintable(broke=_Interrupt)
 
-    with pytest.raises(KeyboardInterrupt) as caught:
+    with pytest.raises(_Interrupt) as caught:
         wrapper.call(_FakeRunnable(raises=raised))
 
     assert caught.value.__context__ is raised

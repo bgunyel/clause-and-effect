@@ -1803,8 +1803,8 @@ the log; where its `repr` raises, the placeholder stands in its place and the
 error is raised with the call's cost, generation id and reasoning tokens. The
 two failure lines that name a module out of an `ImportError`, `_failed` and the
 seam check in `src/llm/structured.py`, leave the module out where its name
-cannot be read or formatted. All these guards catch `Exception`, so an
-interrupt still propagates.
+cannot be read, truth-tested or formatted. All these guards catch `Exception`,
+so an interrupt still propagates.
 
 **Decision — Bertan, 2026-09-05: `stage` names the call site, not a position in
 the judge's protocol** ([#8](https://github.com/bgunyel/clause-and-effect/issues/8)).
