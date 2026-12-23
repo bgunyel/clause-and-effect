@@ -720,6 +720,8 @@ def test_a_successful_call_carries_what_its_raw_message_reported(wrapper):
     assert row.generation_id == "gen-1787636121-eAEcEp3BID10rZPfqZgv"
     assert row.prompt_tokens == 287
     assert row.raw_output is None
+    assert row.error_type is None
+    assert row.error_message is None
 
 
 def test_the_row_carries_the_arguments_the_call_was_made_with(wrapper):
@@ -942,6 +944,11 @@ class _Unprintable(RuntimeError):
 
     def __str__(self):
         self.renders += 1
+        # An interrupt is raised once. pytest renders a failing test's
+        # exceptions, and a second interrupt would end the session instead of
+        # failing the test.
+        if self.renders > 1 and self._broke is KeyboardInterrupt:
+            return "rendered"
         raise self._broke("str broke")
 
 
@@ -1043,9 +1050,14 @@ class _UnreprableError(ValueError):
 
     def __init__(self, broke=ValueError):
         super().__init__()
+        self.renders = 0
         self._broke = broke
 
     def __repr__(self):
+        self.renders += 1
+        # Once, for the reason `_Unprintable.__str__` gives.
+        if self.renders > 1 and self._broke is KeyboardInterrupt:
+            return "rendered"
         raise self._broke("repr broke")
 
 
