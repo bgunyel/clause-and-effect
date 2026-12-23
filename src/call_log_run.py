@@ -62,8 +62,9 @@ needs at the edges of a process happens here, and nowhere else (#12, #433):
   whatever warm-up said, for the reason the patch goes on whatever it said: an
   exit can come hours after a warm-up that failed once, and the database may be
   back by then. When it is not, the sweep's first read costs a connect timeout
-  and one ledger failure, beside the run's own write failures, and fetches
-  nothing (#436's review round 4 asked; this is why). After
+  (which does not bound a lookup of the database's host, #573) and one ledger
+  failure, beside the run's own write failures, and fetches nothing (#436's
+  review round 4 asked; this is why). After
   ``finish_run`` and not before, so a Ctrl-C during the sweep still leaves a
   finished run. A Ctrl-C or a cancellation that lands in the finishing write,
   or in a read or a write pass of the sweep, propagates and is counted once,

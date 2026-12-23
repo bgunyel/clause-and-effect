@@ -28,9 +28,13 @@ in seconds from the sweep's start.
   DNS server on ``127.0.0.1:53`` that this script runs and that **never
   answers**, and gives up after whatever ``/etc/resolv.conf`` says.
   ``getaddrinfo`` is only wrapped, to time it. It needs a ``resolv.conf``
-  naming ``127.0.0.1`` alone, so it is run in a container with no network::
+  naming ``127.0.0.1`` alone, so it is run in a container with no network.
+  **How long a lookup takes is set by that whole file**, the search list too:
+  Docker copies the host's ``search`` line in unless told otherwise, and one
+  makes glibc ask the name again, doubling the time (#518's review).
+  ``--dns-search .`` leaves no search line, ``--dns-search lan`` one domain::
 
-      docker run --rm --network none --dns 127.0.0.1 \\
+      docker run --rm --network none --dns 127.0.0.1 --dns-search . \\
           --dns-option timeout:5 --dns-option attempts:2 \\
           --user "$(id -u):$(id -g)" -e DB_URL= -e PYTHONDONTWRITEBYTECODE=1 \\
           -v "$PWD:$PWD:ro" -v "$OUT:$OUT" \\
@@ -47,7 +51,15 @@ The patch mode, on the host:
         --resolver patch --stall 60 --rows 1 --out-dir <dir>
 
 **No database, no model API and no network**: the lookup stalls, then fails,
-before any request can be sent. Run it with the call log off; with it on, the
+before any request can be sent.
+
+**A Ctrl-C** is measured with ``--sigint AT [AT ...]``: the parent sends the
+child a SIGINT at each of those times that finds it still running, in either
+resolver mode. Use the stub for it. The patch's ``time.sleep`` in the main
+thread is interrupted by a signal and ``getaddrinfo`` is not, so the patch
+shows the sync path freed when it is not (#518's review).
+
+Run it with the call log off; with it on, the
 script refuses before it enters the seam. The seam is entered with
 ``capture_attempts=False``: nothing is sent for a patch to see.
 """
@@ -58,9 +70,11 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -85,6 +99,8 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
                     help="seconds the patched getaddrinfo sleeps; patch mode only")
     ap.add_argument("--rows", type=int, default=1, help="pending rows the fake log serves")
     ap.add_argument("--paths", nargs="+", choices=("sync", "async"), default=["sync", "async"])
+    ap.add_argument("--sigint", nargs="+", type=float, default=[], metavar="AT",
+                    help="send the child a SIGINT at each of these seconds")
     ap.add_argument("--out-dir", help="where the result's JSON is written")
     ap.add_argument("--child", choices=("sync", "async"), help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -243,21 +259,65 @@ def resolv_conf() -> List[str]:
         return [line.strip() for line in fh if line.strip() and not line.startswith("#")]
 
 
+def conf_name(conf: List[str]) -> str:
+    """
+    The part of a stub result's file name that says what set the lookup's time:
+    the ``options`` and the search list, both of them.
+    """
+    def words(keyword: str) -> str:
+        line = " ".join(line.split(None, 1)[1] for line in conf if line.startswith(keyword))
+        return "".join(c for c in line.replace(".", "dot") if c.isalnum())
+
+    search = words("search")
+    return (words("options") or "defaults") + (f"-search{search}" if search else "-nosearch")
+
+
+def run_child(command: List[str], sigint: List[float]) -> tuple[int, str, str, float, list]:
+    """
+    Run one child, sending it a SIGINT at each of ``sigint``'s times after its
+    sweep starts. Returns its exit code, output, errors, the time it was seen
+    to have exited, and the time of each signal sent: a child already gone is
+    sent none.
+    """
+    with tempfile.TemporaryFile("w+") as errors:
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
+        output, start, sent = [], None, []
+        for line in child.stdout:
+            output.append(line)
+            if EVENT in line and json.loads(line.split(EVENT, 1)[1])["event"] == "sweep_start":
+                start = json.loads(line.split(EVENT, 1)[1])["t"]
+                break
+        if start is not None:
+            for at in sorted(sigint):
+                try:
+                    child.wait(timeout=max(start + at - time.monotonic(), 0))
+                    break
+                except subprocess.TimeoutExpired:
+                    sent.append(time.monotonic())
+                    child.send_signal(signal.SIGINT)
+        output.append(child.stdout.read())
+        child.wait()
+        exited = time.monotonic()
+        errors.seek(0)
+        return child.returncode, "".join(output), errors.read(), exited, sent
+
+
 def measure(path: str, args: argparse.Namespace, stub: SilentResolver | None) -> Dict[str, Any]:
     command = [sys.executable, "-m", __spec__.name,
                "--child", path, "--resolver", args.resolver, "--rows", str(args.rows)]
     if args.stall is not None:
         command += ["--stall", str(args.stall)]
     queries_before = 0 if stub is None else len(stub.queries)
-    finished = subprocess.run(command, capture_output=True, text=True, check=False)
-    exited = time.monotonic()
+    returncode, stdout, stderr, exited, sent = run_child(command, args.sigint)
 
     events = [json.loads(line.split(EVENT, 1)[1])
-              for line in finished.stdout.splitlines() if EVENT in line]
+              for line in stdout.splitlines() if EVENT in line]
     by_name = {e["event"]: e for e in events}
-    if finished.returncode != 0 or "sweep_returned" not in by_name:
-        raise RuntimeError(f"the {path} child did not measure: exit {finished.returncode}\n"
-                           f"{finished.stdout}\n{finished.stderr}")
+    # An interrupted child may die with the sweep unreturned: that is a result.
+    if "sweep_start" not in by_name or (
+            not sent and (returncode != 0 or "sweep_returned" not in by_name)):
+        raise RuntimeError(f"the {path} child did not measure: exit {returncode}\n"
+                           f"{stdout}\n{stderr}")
     start = by_name["sweep_start"]["t"]
 
     def since(t: float) -> float:
@@ -272,28 +332,34 @@ def measure(path: str, args: argparse.Namespace, stub: SilentResolver | None) ->
         "raised": ends.get(e["call"], {}).get("raised"),
     } for e in events if e["event"] == "lookup_start"]
     ran = by_name.get("asyncio_run_returned")
+    returned = by_name.get("sweep_returned")
     result = {
         "path": path,
         "budget": by_name["sweep_start"]["budget"],
         "fetch_timeout": by_name["sweep_start"]["fetch_timeout"],
-        "sweep_returned": since(by_name["sweep_returned"]["t"]),
+        "sweep_returned": None if returned is None else since(returned["t"]),
         "asyncio_run_returned": None if ran is None else since(ran["t"]),
         "process_exited": since(exited),
-        "fetched": by_name["sweep_returned"]["fetched"],
-        "stopped": by_name["sweep_returned"]["stopped"],
+        "fetched": None if returned is None else returned["fetched"],
+        "stopped": None if returned is None else returned["stopped"],
         "writes": by_name.get("writes", {}).get("outcomes"),
         "lookups": lookups,
-        "warnings": [line for line in finished.stderr.splitlines() if "Warning" in line],
+        "warnings": [line for line in stderr.splitlines() if "Warning" in line],
+        "sigints": [since(t) for t in sent],
+        "returncode": returncode,
+        "keyboard_interrupt": "KeyboardInterrupt" in stderr,
     }
     if stub is not None:
         result["dns_queries"] = [{"at": since(t), "name": name, "type": qtype}
                                  for t, name, qtype in stub.queries[queries_before:]]
+    def seconds(value: float | None) -> str:
+        return "      -  " if value is None else f"{value:7.2f} s"
+
     logger.info(
-        "%-5s sweep returned %7.2f s | asyncio.run returned %s | process exited %7.2f s | "
-        "%d fetched, %d lookups",
-        path, result["sweep_returned"],
-        "      -  " if ran is None else f"{result['asyncio_run_returned']:7.2f} s",
-        result["process_exited"], result["fetched"], len(lookups),
+        "%-5s sweep returned %s | asyncio.run returned %s | process exited %7.2f s | "
+        "%d lookups, %d SIGINTs, exit %d",
+        path, seconds(result["sweep_returned"]), seconds(result["asyncio_run_returned"]),
+        result["process_exited"], len(lookups), len(sent), returncode,
     )
     return result
 
@@ -316,17 +382,22 @@ def main(args: argparse.Namespace) -> int:
         "resolver": args.resolver,
         "stall": args.stall,
         "rows": args.rows,
+        "sigint": args.sigint,
         "python": sys.version.split()[0],
         "resolv_conf": conf,
         "proxy_variables": sorted(k for k in os.environ if k.lower().endswith("_proxy")),
         "results": results,
     }
     os.makedirs(args.out_dir, exist_ok=True)
-    options = "".join(line.split(None, 1)[1] for line in conf if line.startswith("options"))
-    what = f"stall{args.stall:g}" if args.resolver == "patch" else (
-        "".join(c for c in options if c.isalnum()) or "defaults")
+    what = f"stall{args.stall:g}" if args.resolver == "patch" else conf_name(conf)
+    # The first time and how many, so that two schedules started in one second
+    # do not name one file.
+    interrupted = f"-sigint{min(args.sigint):g}x{len(args.sigint)}" if args.sigint else ""
     stamp = started[11:19].replace(":", "")
-    path = os.path.join(args.out_dir, f"{args.resolver}-{what}-rows{args.rows}-{stamp}.json")
+    path = os.path.join(
+        args.out_dir,
+        f"{args.resolver}-{what}-rows{args.rows}-{'-'.join(args.paths)}{interrupted}-{stamp}.json",
+    )
     with open(path, "x", encoding="utf-8") as fh:
         json.dump(record, fh, indent=2)
         fh.write("\n")
@@ -338,6 +409,10 @@ if __name__ == "__main__":
     # Parsed, and the call log refused, before the seam (#462); the seam sets up
     # logging.
     arguments = parse_args()
+    if arguments.child is not None:
+        # A terminal's Ctrl-C: a child started under an ignored SIGINT would
+        # otherwise keep ignoring it, and `--sigint` would measure nothing.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if arguments.child == "async":
         asyncio.run(child_async(arguments))
         # Stamped out here: what `asyncio.run` joins before returning is timed.
