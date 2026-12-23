@@ -657,10 +657,6 @@ def test_the_header_revision_downgrade_restores_the_body_id_predicate():
     assert len(_op_calls(_module(_revision_file(HEADER_REVISION)), "downgrade")) == 2
 
 
-def test_the_predicate_standing_after_the_chain_carries_the_header_arm():
-    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == HEADER_PREDICATE
-
-
 def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
     """
     What the chain up to the map revision builds, which is what the live
@@ -677,6 +673,51 @@ def test_the_predicate_standing_before_the_header_revision_is_the_body_id_one():
     upto_map = chain[: chain.index(_revision_file(MAP_REVISION)) + 1]
     standing = _fold([_op_calls(_module(path), "upgrade") for path in upto_map])[1]
     assert standing["ix_llm_attempt_pending_enrichment"] == BODY_ID_PREDICATE
+
+
+# --------------------------------------------------------------------------
+# The header-only 200's revision (#520), pinned against literals
+# --------------------------------------------------------------------------
+
+STATUS_200_REVISION = "b7d3e1a5c942"
+
+# Written out from #520's brief, never read off the model, for the reason
+# `HEADER_PREDICATE` is.
+STATUS_200_PREDICATE = (
+    "enriched_at IS NULL AND (generation_id IS NOT NULL "
+    "OR (generation_id IS NULL AND generation_id_header IS NOT NULL "
+    "AND (http_status IS NULL OR http_status = 200)))"
+)
+
+
+def test_the_status_200_revision_follows_the_header_revision():
+    module = _module(_revision_file(STATUS_200_REVISION))
+    assert _assignment(module, "down_revision") == HEADER_REVISION
+
+
+def test_the_status_200_revision_recreates_the_index_with_the_200():
+    """
+    #520: a header-only 200 joins the working set, so the index's predicate
+    takes the same term, or the query's `WHERE` would no longer imply it. The
+    index is dropped and created, and the revision does nothing else.
+    """
+    assert _index_ops(STATUS_200_REVISION, "upgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", STATUS_200_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(STATUS_200_REVISION)), "upgrade")) == 2
+
+
+def test_the_status_200_revision_downgrade_restores_the_header_predicate():
+    assert _index_ops(STATUS_200_REVISION, "downgrade") == [
+        ("drop_index", "ix_llm_attempt_pending_enrichment", STATUS_200_PREDICATE),
+        ("create_index", "ix_llm_attempt_pending_enrichment", HEADER_PREDICATE),
+    ]
+    assert len(_op_calls(_module(_revision_file(STATUS_200_REVISION)), "downgrade")) == 2
+
+
+def test_the_predicate_standing_after_the_chain_carries_the_200():
+    assert _schema()[1]["ix_llm_attempt_pending_enrichment"] == STATUS_200_PREDICATE
 
 
 def test_the_attempt_run_id_index_is_named_by_the_convention():

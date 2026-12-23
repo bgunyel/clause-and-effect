@@ -342,7 +342,8 @@ class AsyncCallLog:
         """
         The sweep's working set: ``(attempt_id, generation_id, past_bound)``,
         where ``generation_id`` is the id the row is fetched by — its body id,
-        or its header id on a row that got no response (#467). Returns an
+        or its header id on a row that got no response or a 200 (#467, #520).
+        Returns an
         empty list on failure, like a write.
 
         An empty list is also the correct answer when there is nothing pending,

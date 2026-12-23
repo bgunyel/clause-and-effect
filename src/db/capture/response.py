@@ -219,9 +219,9 @@ def generation_id_from_headers(headers: dict[str, str]) -> str | None:
     and no body id, a 401 carries neither. Matched case-insensitively, because
     a header name is, and the caller may not have normalised the mapping.
     An empty or blank value reads as ``None`` (:func:`as_generation_id`,
-    #469): since #467 the sweep takes a header-only row that got no response
-    (``http_status`` null, a raised body read), and ``''`` here would make
-    such a row pending.
+    #469): the sweep takes a header-only row that got no response
+    (``http_status`` null, a raised body read; #467) or a 200 (#520), and
+    ``''`` here would make such a row pending.
     """
     if not isinstance(headers, dict):
         return None
