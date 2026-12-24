@@ -75,7 +75,7 @@ re-adding it would look like a fix and would cost throughput for nothing.
 
 ## The network is 47 ms; the statement builder decides whether you pay it once or three times
 
-**Measured against the live instance**, `aws-0-eu-central-2`, against the
+**Measured against the live instance**, against the
 design's local-SQLite reference of 0.012 ms:
 
 | | | |
