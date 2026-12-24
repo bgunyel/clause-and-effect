@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from fake_db import FAKE_TARGET, FAKE_URL
 from src.call_log import engine as engine_module
 from src.call_log.repos import LEDGER, reset_ledger
 from src.log_analysis import reads
@@ -1115,7 +1116,6 @@ def test_a_bare_string_is_refused_as_a_candidate_set():
 # The repository methods: execute, shape, and never raise
 # --------------------------------------------------------------------------
 
-FAKE_URL = "postgresql://postgres.abcdefghijkl:hunter2@aws-0-eu-central-2.pooler.supabase.com:5432/postgres"
 
 READ_METHODS = [
     ("attempts_per_call", {"llm_server": "openrouter"}),
@@ -1254,7 +1254,7 @@ def test_a_failed_read_is_none_and_counted_never_raised_or_empty(
         assert resolve(getattr(flavour(), method)(**kwargs)) is None
     assert [r.getMessage() for r in caplog.records] == [
         f"Call log read failed ({READ_LABELS[method]}) at "
-        "aws-0-eu-central-2.pooler.supabase.com:5432/postgres — OSError: connection refused."
+        f"{FAKE_TARGET} — OSError: connection refused."
     ]
     assert (LEDGER.reads_failed, LEDGER.attempted, LEDGER.written, LEDGER.failed) == (1, 0, 0, 0)
 

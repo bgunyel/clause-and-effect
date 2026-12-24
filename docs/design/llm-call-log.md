@@ -567,7 +567,7 @@ SQLite file with a realistic 19-column row:
 shape of the argument.
 
 **The remote figure, measured 2026-08-26** once the engine existed, from this
-machine against `aws-0-eu-central-2`. It is four orders of magnitude larger than
+machine against the live instance. It is four orders of magnitude larger than
 the SQLite row, and **how the time is spent turns out to matter more than the
 network**:
 
