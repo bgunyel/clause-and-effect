@@ -31,7 +31,7 @@ a one-provider pool removes is the pin's choice, not the rate.
 _Avoid_: selection rate, routing propensity
 
 **Active dev branch**:
-Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.3.0/docs/agent-rules.md), under Terms, with the
 guards that use it; not restated here, so the two cannot drift. Here it is the highest `dev-NN`, which Bertan merges.
 
 **Case list**:
@@ -174,7 +174,7 @@ or an acquisition a cause ended passes it on unspent (#397, #414, #422).
 _Avoid_: retry (an attempt within one call), re-run
 
 **Reserved act**:
-Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.3.0/docs/agent-rules.md), under Terms, with the
 guards that use it; not restated here, so the two cannot drift.
 
 **Testable cell**:
@@ -194,6 +194,6 @@ router offers or picks next — a limit the offered count shares (#367).
 _Avoid_: offered, in the pool
 
 **Worktree branch**:
-Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md), under Terms, with the
+Defined in agent-guards' [`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.3.0/docs/agent-rules.md), under Terms, with the
 guards that use it; not restated here, so the two cannot drift.
 
