@@ -278,7 +278,7 @@ a claim without a number is a claim to re-measure.
 ## What an unattended agent may do to this repository
 
 The rules are agent-guards':
-[`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.2.1/docs/agent-rules.md)
+[`docs/agent-rules.md`](https://github.com/bgunyel/agent-guards/blob/agent-guards--v0.3.0/docs/agent-rules.md)
 holds the working policy, the boundary (what an agent may push, and what it may
 do to a pull request or a release), where a worktree branch starts, the terms
 those use, and what the hooks deliberately leave open. They are not restated
